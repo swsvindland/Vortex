@@ -3,11 +3,21 @@ name = "vortex-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Vortex RS desktop app (GPUI)."
 
 [[bin]]
-name = "vortex"
+name = "vortex-rs"
 path = "src/main.rs"
 
 [dependencies]
 gpui-kit.workspace = true
+vortex-core.workspace = true
 anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"

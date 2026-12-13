@@ -95,7 +95,16 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(paths: &AppPaths) -> Self {
-        read_json(&paths.settings()).ok().flatten().unwrap_or_default()
+        match read_json(&paths.settings()) {
+            Ok(s) => s.unwrap_or_default(),
+            Err(e) => {
+                // Defaults get saved over it later: keep the user's file.
+                tracing::error!(error = %e, "settings unreadable; using defaults (copy kept as settings.json.corrupt)");
+                let p = paths.settings();
+                let _ = std::fs::copy(&p, p.with_extension("json.corrupt"));
+                Self::default()
+            }
+        }
     }
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
         write_json_atomic(&paths.settings(), self)

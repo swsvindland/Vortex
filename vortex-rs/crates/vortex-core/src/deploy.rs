@@ -316,6 +316,26 @@ fn link_or_copy(source: &Path, target: &Path) -> Result<bool> {
 }
 
 /// Remove everything we deployed and restore backups. Returns files removed.
+/// Files upstream Vortex currently has deployed in `dir`, from its
+/// `vortex.deployment*.json` manifests (`files: []` after a purge there).
+/// Deploying over them would make the two managers fight over the folder.
+pub fn vortex_deployed_files(dir: &Path) -> usize {
+    #[derive(Deserialize)]
+    struct VortexManifest {
+        #[serde(default)]
+        files: Vec<serde_json::Value>,
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("vortex.deployment") && n.ends_with(".json")
+        })
+        .filter_map(|e| read_json::<VortexManifest>(&e.path()).ok().flatten())
+        .map(|m| m.files.len())
+        .sum()
+}
+
 pub fn purge(manifest_path: &Path) -> Result<usize> {
     let Some(mut manifest): Option<Manifest> = read_json(manifest_path)? else {
         return Ok(0);
@@ -369,6 +389,19 @@ mod tests {
             rules,
             attributes: Default::default(),
         }
+    }
+
+    #[test]
+    fn detects_files_vortex_deployed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(vortex_deployed_files(dir.path()), 0);
+        fs::write(dir.path().join("vortex.deployment.json"), r#"{"version":1,"files":[{"relPath":"a"},{"relPath":"b"}]}"#).unwrap();
+        fs::write(dir.path().join("vortex.deployment.dinput.json"), r#"{"version":1,"files":[{"relPath":"c"}]}"#).unwrap();
+        assert_eq!(vortex_deployed_files(dir.path()), 3);
+        // After a purge in Vortex the manifest stays, with no files.
+        fs::write(dir.path().join("vortex.deployment.json"), r#"{"version":1,"files":[]}"#).unwrap();
+        fs::write(dir.path().join("vortex.deployment.dinput.json"), r#"{"version":1,"files":[]}"#).unwrap();
+        assert_eq!(vortex_deployed_files(dir.path()), 0);
     }
 
     #[test]

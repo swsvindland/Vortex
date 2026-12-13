@@ -122,6 +122,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collection_urls_from_the_website() {
+        let cases = [
+            ("https://www.nexusmods.com/games/cyberpunk2077/collections/yc9y0o", None),
+            ("https://next.nexusmods.com/cyberpunk2077/collections/yc9y0o", None),
+            ("https://www.nexusmods.com/games/cyberpunk2077/collections/yc9y0o/revisions/40", Some(40)),
+            ("  nxm://cyberpunk2077/collections/yc9y0o/revisions/40 ", Some(40)),
+        ];
+        for (input, rev) in cases {
+            let (game, slug, revision) = parse_collection_reference(input).unwrap();
+            assert_eq!((game.as_str(), slug.as_str(), revision), ("cyberpunk2077", "yc9y0o", rev), "{input}");
+        }
+        assert!(parse_collection_reference("https://www.nexusmods.com/cyberpunk2077/mods/107").is_err());
+    }
+
+    #[test]
     fn mod_link() {
         let u = NxmUrl::parse("nxm://cyberpunk2077/mods/107/files/12345?key=abc&expires=1765650000&user_id=42").unwrap();
         assert_eq!(u.game_domain, "cyberpunk2077");

@@ -7916,7 +7916,14 @@ name = "vortex-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "dirs 6.0.0",
  "gpui-kit",
+ "parking_lot",
+ "tracing",
+ "tracing-subscriber",
+ "vortex-core",
+ "winreg",
 ]
 
 [[package]]

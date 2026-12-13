@@ -72,6 +72,17 @@ struct UserGql {
     name: Option<String>,
 }
 
+/// What the website tells us about a collection revision.
+#[derive(Debug, Clone)]
+pub(crate) struct CollectionMeta {
+    pub slug: String,
+    pub revision: u32,
+    pub name: String,
+    pub author: String,
+    pub summary: Option<String>,
+    pub tile_image: Option<String>,
+}
+
 /// Where a member's files come from once ready.
 #[derive(Debug, Clone)]
 enum Payload {
@@ -228,6 +239,15 @@ impl Engine {
         cancel: Arc<AtomicBool>,
         premium: bool,
     ) -> Result<()> {
+        // Fail before downloading gigabytes if deploying would be refused.
+        let theirs = crate::deploy::vortex_deployed_files(&game_dir);
+        if theirs > 0 {
+            bail!(
+                "Vortex has {theirs} files deployed in {}. Purge them in Vortex first (Mods → Purge), \
+                 so the two managers don't overwrite each other's files.",
+                game_dir.display()
+            );
+        }
         // 1. Resolve the revision.
         let rev: RevisionGql = self
             .nexus
@@ -298,6 +318,36 @@ impl Engine {
             let dest = collection_folder.clone();
             tokio::task::spawn_blocking(move || crate::archive::extract(&archive, &dest)).await??;
         }
+        let meta = CollectionMeta {
+            slug: slug.clone(),
+            revision: rev_no,
+            name: rev.collection.name.clone(),
+            author: author.clone(),
+            summary: rev.collection.summary.clone(),
+            tile_image: rev.collection.tile_image.as_ref().and_then(|t| t.url.clone()),
+        };
+        self.install_from_folder(game, game_dir, domain, meta, collection_folder, folder_name, include_optional, cancel, premium)
+            .await
+    }
+
+    /// Install an unpacked collection (`collection.json`, `bundled/`, `patches/`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn install_from_folder(
+        self: &Arc<Self>,
+        game: Arc<dyn GameSupport>,
+        game_dir: PathBuf,
+        domain: String,
+        meta: CollectionMeta,
+        collection_folder: PathBuf,
+        folder_name: String,
+        include_optional: bool,
+        cancel: Arc<AtomicBool>,
+        premium: bool,
+    ) -> Result<()> {
+        let slug = meta.slug.clone();
+        let rev_no = meta.revision;
+        let author = meta.author.clone();
+        let manifest_path = collection_folder.join("collection.json");
         let collection: CollectionJson = serde_json::from_slice(&fs::read(&manifest_path).context("reading collection.json")?)
             .context("parsing collection.json")?;
 
@@ -355,11 +405,11 @@ impl Engine {
                 slug.clone(),
                 CollectionEntry {
                     slug: slug.clone(),
-                    name: if rev.collection.name.is_empty() { collection.info.name.clone() } else { rev.collection.name.clone() },
+                    name: if meta.name.is_empty() { collection.info.name.clone() } else { meta.name.clone() },
                     revision: rev_no,
                     author: Some(author.clone()).filter(|a| !a.is_empty()).or(Some(collection.info.author.clone())),
-                    summary: rev.collection.summary.clone(),
-                    tile_image: rev.collection.tile_image.as_ref().and_then(|t| t.url.clone()),
+                    summary: meta.summary.clone(),
+                    tile_image: meta.tile_image.clone(),
                     folder: folder_name.clone(),
                     installed_at: Utc::now(),
                     completed_at: None,
@@ -488,7 +538,7 @@ impl Engine {
             }
             if installed_this_phase > 0 {
                 ctx.view(|v| v.stage = InstallStage::Deploying);
-                self.deploy_now().await.with_context(|| format!("deploying phase {phase}"))?;
+                self.deploy_with(false).await.with_context(|| format!("deploying phase {phase}"))?;
                 ctx.view(|v| v.stage = InstallStage::Installing);
             }
         }
@@ -1125,6 +1175,124 @@ fn apply_collection_rules(ctx: &Ctx, collection: &CollectionJson) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{AppPaths, Settings};
+
+    fn write(path: &Path, data: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    fn md5_hex(data: &[u8]) -> String {
+        use md5::{Digest, Md5};
+        hex::encode(Md5::digest(data))
+    }
+
+    /// A whole collection, offline: bundled mods across phases, a hash-list
+    /// ("replicate") install, a binary patch, a rule, and the final deploy.
+    #[test]
+    fn installs_bundled_collection_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let game_dir = tmp.path().join("game");
+        write(&game_dir.join("bin/x64/Cyberpunk2077.exe"), b"exe");
+        let paths = AppPaths { root: root.clone() };
+        let mut settings = Settings::default();
+        settings.active_game = Some("cyberpunk2077".into());
+        settings.game_paths.insert("cyberpunk2077".into(), game_dir.clone());
+        settings.reuse_vortex_downloads = false;
+        fs::create_dir_all(&root).unwrap();
+        settings.save(&paths).unwrap();
+
+        let engine = Engine::with_paths(paths.clone()).unwrap();
+        assert_eq!(engine.game_dir().as_deref(), Some(game_dir.as_path()), "must never touch the real game");
+        let game = engine.game().unwrap();
+
+        // Collection folder as the archive unpacks it.
+        let folder_name = "collection-test-rev1".to_string();
+        let cfolder = paths.staging("cyberpunk2077").join(&folder_name);
+        write(&cfolder.join("bundled/Mod A/archive/pc/mod/a.archive"), b"AAAA");
+        let b_content = b"// redscript b".to_vec();
+        write(&cfolder.join("bundled/Mod B/wrapper/r6/scripts/b.reds"), &b_content);
+        write(&cfolder.join("bundled/Mod B/wrapper/readme.txt"), b"not wanted");
+        // A plain engine INI tweak (Cyberpunk's INI installer sends anything not
+        // starting with `[`/`#` to bin/x64 as a Reshade preset, like upstream).
+        let old = b"[Rendering]\nValue=1\n".to_vec();
+        let new = b"[Rendering]\nValue=2 ; patched\n".to_vec();
+        write(&cfolder.join("bundled/Mod C/engine/config/platform/pc/c.ini"), &old);
+        let mut patch = Vec::new();
+        qbsdiff::Bsdiff::new(&old, &new).compare(std::io::Cursor::new(&mut patch)).unwrap();
+        write(&cfolder.join("patches/Mod C/engine/config/platform/pc/c.ini.diff"), &patch);
+        let crc = format!("{:08X}", crc32fast::hash(&old));
+        let manifest = serde_json::json!({
+            "info": { "author": "tester", "name": "Test Collection", "domainName": "cyberpunk2077", "installInstructions": "Have fun" },
+            "mods": [
+                { "name": "Mod A", "version": "1.0", "optional": false, "domainName": "cyberpunk2077",
+                  "source": { "type": "bundle", "fileExpression": "Mod A", "tag": "ta" }, "phase": 0 },
+                { "name": "Mod B", "version": "2.0", "optional": false, "domainName": "cyberpunk2077",
+                  "source": { "type": "bundle", "fileExpression": "Mod B", "tag": "tb" },
+                  "hashes": [ { "path": "r6/scripts/b.reds", "md5": md5_hex(&b_content) } ], "phase": 1 },
+                { "name": "Mod C", "version": "3.0", "optional": false, "domainName": "cyberpunk2077",
+                  "source": { "type": "bundle", "fileExpression": "Mod C", "tag": "tc" },
+                  "patches": { "engine/config/platform/pc/c.ini": crc },
+                  "fileOverrides": ["D:\\Games\\Cyberpunk 2077\\engine\\config\\platform\\pc\\c.ini"], "phase": 2 },
+                { "name": "Optional D", "version": "1.0", "optional": true, "domainName": "cyberpunk2077",
+                  "source": { "type": "bundle", "fileExpression": "Missing" } }
+            ],
+            "modRules": [ { "source": { "tag": "ta" }, "type": "after", "reference": { "tag": "tc" } } ]
+        });
+        write(&cfolder.join("collection.json"), serde_json::to_vec_pretty(&manifest).unwrap().as_slice());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        engine.mutate(|s| {
+            s.installs.push(CollectionInstall {
+                slug: "test".into(),
+                name: "Test Collection".into(),
+                revision: 1,
+                author: "tester".into(),
+                stage: InstallStage::Preparing,
+                members: Vec::new(),
+                started: Instant::now(),
+                elapsed: None,
+                error: None,
+                current_phase: None,
+                cancel: cancel.clone(),
+                instructions: None,
+            })
+        });
+        let meta = CollectionMeta {
+            slug: "test".into(),
+            revision: 1,
+            name: "Test Collection".into(),
+            author: "tester".into(),
+            summary: None,
+            tile_image: None,
+        };
+        let e2 = engine.clone();
+        engine
+            .block_on(async move {
+                e2.install_from_folder(game, game_dir.clone(), "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true).await
+            })
+            .unwrap();
+
+        let game_dir = tmp.path().join("game");
+        assert_eq!(fs::read(game_dir.join("archive/pc/mod/a.archive")).unwrap(), b"AAAA");
+        assert_eq!(fs::read(game_dir.join("r6/scripts/b.reds")).unwrap(), b_content);
+        assert!(!game_dir.join("readme.txt").exists() && !game_dir.join("wrapper").exists(), "hash list must pick only listed files");
+        assert_eq!(fs::read(game_dir.join("engine/config/platform/pc/c.ini")).unwrap(), new, "patch applied");
+
+        let s = engine.snapshot();
+        let install = s.installs.iter().find(|i| i.slug == "test").unwrap();
+        assert_eq!(install.count(MemberStatus::Installed), 3, "{:#?}", install.members);
+        assert_eq!(install.count(MemberStatus::Skipped), 1);
+        let mods: Vec<&ModEntry> = s.game_state.mods.values().collect();
+        assert_eq!(mods.len(), 3);
+        assert!(mods.iter().all(|m| m.collection.as_deref() == Some("test") && m.enabled));
+        let a = mods.iter().find(|m| m.name == "Mod A").unwrap();
+        let c = mods.iter().find(|m| m.name == "Mod C").unwrap();
+        assert!(a.rules.iter().any(|r| r.kind == RuleKind::After && r.target == c.id), "rule applied: {:?}", a.rules);
+        assert_eq!(c.file_overrides, vec!["engine/config/platform/pc/c.ini".to_string()]);
+        assert!(s.game_state.collections["test"].completed_at.is_some());
+    }
 
     #[test]
     fn overrides_become_relative() {

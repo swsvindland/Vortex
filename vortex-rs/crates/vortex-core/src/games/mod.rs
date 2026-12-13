@@ -38,6 +38,9 @@ pub struct DeployContext<'a> {
     pub mods: &'a [DeployedMod<'a>],
     /// Load order supplied by a collection, if any (raw collection.json `loadOrder`).
     pub collection_load_order: Option<&'a serde_json::Value>,
+    /// False for intermediate deploys (between collection install phases):
+    /// skip slow external tools such as `redMod.exe`; the final deploy runs them.
+    pub run_tools: bool,
 }
 
 pub trait GameSupport: Send + Sync {

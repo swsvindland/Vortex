@@ -36,7 +36,7 @@ cd vortex-rs
 | `.../mod_management/util/sort` (rules) | `vortex-core/src/deploy.rs::deployment_order` | ported (before/after) |
 | `.../installer_fomod*`, `fomod-installer` (C#) | `vortex-core/src/install/fomod*.rs` | ported (native Rust, choice replay for collections) |
 | `extensions/collections/` | `vortex-core/src/collections/` | ported: install (phases, bundled, patches, file overrides, rules, load order). Creating and uploading collections is not ported |
-| `extensions/games/game-cyberpunk2077` + [E1337Kat/cyberpunk2077_ext_redux](https://github.com/E1337Kat/cyberpunk2077_ext_redux) | `vortex-core/src/games/cyberpunk2077/` | ported (installers, mod types, load order) |
+| `extensions/games/game-cyberpunk2077` + [E1337Kat/cyberpunk2077_ext_redux](https://github.com/E1337Kat/cyberpunk2077_ext_redux) (v0.13.3) | `vortex-core/src/games/cyberpunk2077/` | ported: the installer pipeline and its 28 sub-installers (`installers/`, one file per upstream `installer.*.ts`), archive `modlist.txt`, REDmod load order and `redMod.exe` deploy. Prompts take their default (`TODO(prompt)`); per-profile load order JSON, REDmod autoconversion and tool registration are not ported |
 | `src/util/GameStoreHelper.ts`, `extensions/gamestore-*` | `vortex-core/src/gamestore.rs` | Steam (Windows, Linux, macOS, Flatpak), GOG, Epic |
 | `.../profile_management/` | — | not ported (one profile per game) |
 | `.../gamemode_management/` (game picker) | `vortex-app` Games page | partial (Cyberpunk 2077 only so far) |
@@ -59,6 +59,11 @@ files, installers, mod types (deploy targets), and an optional post-deploy step
   its archive is ready, still deploying phase by phase like upstream.
 - **Upstream Vortex downloads are reused** (read-only) when they match by size and MD5,
   so switching does not mean downloading everything again.
+- **REDmod deploy** (`redMod.exe`) runs after a deploy, not at game launch, so REDmods
+  also work when the game is started from Steam. It is skipped on the deploys between
+  collection install phases and runs once at the end.
+- **Vortex's deployment is respected**: Vortex RS will not deploy into a game folder
+  where Vortex has files deployed (`vortex.deployment*.json`).
 - **State** is JSON under the data folder (`%APPDATA%\vortex-rs` on Windows,
   `~/.local/share/vortex-rs` on Linux, `~/Library/Application Support/vortex-rs` on macOS),
   not a LevelDB store.

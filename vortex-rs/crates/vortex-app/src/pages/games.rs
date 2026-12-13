@@ -1,0 +1,92 @@
+//! Games page (`GamePicker.tsx`): supported games and where they are installed.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use vortex_core::engine::Level;
+
+use crate::app::MainView;
+use crate::pages::{page_body, page_header};
+use crate::theme::palette;
+use crate::widgets::{label_value, panel, pill};
+
+impl MainView {
+    pub fn render_games(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let current = self.engine.snapshot().game.clone();
+        let games: Vec<(String, String)> = vortex_core::games::all().iter().map(|g| (g.id().to_string(), g.name().to_string())).collect();
+
+        let cards = games.into_iter().map(|(id, name)| {
+            let managed = current.as_ref().filter(|g| g.id == id);
+            let dir = managed.and_then(|g| g.dir.clone());
+            let id_manage = id.clone();
+            panel()
+                .w(px(420.))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(name))
+                        .when(managed.is_some(), |d| d.child(pill("Managed", p.success_weak, p.text_strong))),
+                )
+                .child(label_value("Folder", dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "Not found".into())))
+                .when_some(managed.and_then(|g| g.store.clone()), |d, s| d.child(label_value("Store", format!("{s:?}"))))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .pt_2()
+                        .when(managed.is_none(), |d| {
+                            d.child(Button::new(SharedString::from(format!("manage-{id}"))).small().primary().label("Manage").on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.engine.select_game(&id_manage);
+                                    cx.notify();
+                                },
+                            )))
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("browse-{id}")))
+                                .small()
+                                .outline()
+                                .icon(IconName::FolderOpen)
+                                .label("Set game folder…")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_game_folder(cx))),
+                        )
+                        .when_some(dir, |d, dir| {
+                            d.child(Button::new("open-game-dir").small().ghost().label("Open").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&dir, cx))))
+                        }),
+                )
+        });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(page_header("gamepad-2", "Games", "Games Vortex RS can manage. More are ported from Vortex over time.", div()))
+            .child(page_body("games-body").child(div().flex().flex_row().flex_wrap().gap_3().children(cards)))
+            .into_any_element()
+    }
+
+    pub fn pick_game_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use this folder".into()) });
+        let engine = self.engine.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                if let Some(dir) = paths.pop() {
+                    if let Err(e) = engine.set_game_dir(dir) {
+                        engine.notify(Level::Error, format!("{e:#}"));
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+}

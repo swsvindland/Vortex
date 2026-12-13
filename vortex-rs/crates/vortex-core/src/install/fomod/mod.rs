@@ -1,0 +1,136 @@
+//! FOMOD installer (XmlScript `fomod/ModuleConfig.xml`) with replay of the
+//! choices a collection recorded.
+//!
+//! Upstream Vortex hands FOMODs to the external C# engine
+//! `@nexusmods/fomod-installer-native` (derived from Nexus Mod Manager's
+//! XmlScript implementation) via `installer_fomod_native/installer.ts`; the
+//! choice format (`IChoiceType`) and how it is recorded from the dialog
+//! (`getChoicesFromState`) live in `installer_fomod_shared/`. Collections pass
+//! those choices plus `unattended` through `mod_management/InstallManager.ts`.
+//! This module re-implements the engine:
+//!
+//! * [`decode`] and [`script`] read ModuleConfig.xml leniently: UTF-8 or
+//!   UTF-16 LE/BE with or without BOM, wrong `encoding` declarations,
+//!   case-insensitive names, `\` or `/` separators, schema 1.0 to 5.0.
+//! * [`engine`] walks the install steps like the C# engine: step visibility,
+//!   plugin types, group constraints, condition flags, conditional file
+//!   installs, priorities, and folder expansion against the archive's files.
+//! * Recorded choices are matched by step → group → plugin name, with the
+//!   plugin's recorded index as fallback. The choices actually used are
+//!   returned as the `installerChoices` attribute, as upstream does.
+//!
+//! There is no installer dialog yet, so attended installs behave like
+//! unattended ones (see the `TODO(dialog)` markers).
+
+mod decode;
+mod engine;
+mod script;
+#[cfg(test)]
+mod tests;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+
+use super::{FomodChoices, InstallContext, Installer, Instruction, Supported, paths};
+use engine::{ArchiveIndex, FileProbe};
+use script::ModuleConfig;
+
+/// Path of the script relative to the FOMOD root (compared case-insensitively).
+const MODULE_CONFIG: &str = "fomod/moduleconfig.xml";
+
+pub struct FomodInstaller;
+
+impl FomodInstaller {
+    // Returns the trait object because that is what `pipeline.rs` collects.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new() -> Arc<dyn Installer> {
+        Arc::new(FomodInstaller)
+    }
+}
+
+impl Installer for FomodInstaller {
+    fn id(&self) -> &str {
+        "fomod"
+    }
+
+    fn priority(&self) -> i32 {
+        10
+    }
+
+    fn test(&self, files: &[String], _ctx: &InstallContext) -> Result<Supported> {
+        let Some(location) = Location::find(files) else {
+            return Ok(Supported::no());
+        };
+        let fomod_dir = &location.config[..location.config.len() - "moduleconfig.xml".len()];
+        let required_files =
+            files.iter().filter(|f| !paths::is_dir(f) && strip_prefix_ci(f, fomod_dir).is_some()).cloned().collect();
+        Ok(Supported { supported: true, required_files })
+    }
+
+    fn install(&self, files: &[String], ctx: &InstallContext) -> Result<Vec<Instruction>> {
+        let location = Location::find(files).context("the archive has no fomod/ModuleConfig.xml")?;
+        let config_path = ctx.extracted.join(location.config.split('/').collect::<PathBuf>());
+        let bytes = fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?;
+        let config = ModuleConfig::parse(&bytes).with_context(|| format!("invalid {}", location.config))?;
+        tracing::debug!(module = %config.module_name, root = location.root, "installing FOMOD");
+
+        // Upstream only accepts choices of type "fomod"; tolerate a missing type.
+        let preset = ctx.choices.filter(|c| c.kind.is_empty() || c.kind.eq_ignore_ascii_case("fomod"));
+        // TODO(dialog): upstream shows the installer dialog unless the install
+        // is unattended *and* has recorded choices (then the dialog is skipped);
+        // recorded choices only preselect options in an attended install.
+        // Until there is a dialog, every install takes the preset or the defaults.
+        let probe = FileProbe::new(ctx.game_dir);
+        let mut decision = engine::run(&config, preset, &probe);
+        let archive = ArchiveIndex::new(files, location.root);
+        let mut instructions = engine::plan(&decision.files, &archive, &mut decision.warnings);
+
+        for message in decision.warnings {
+            tracing::warn!(module = %config.module_name, "{message}");
+            instructions.push(Instruction::Error { message, fatal: false });
+        }
+        let choices = FomodChoices { kind: "fomod".to_string(), options: decision.choices };
+        instructions.push(Instruction::Attribute {
+            key: "installerChoices".to_string(),
+            value: serde_json::to_value(choices)?,
+        });
+        Ok(instructions)
+    }
+}
+
+/// Where the FOMOD lives in the archive.
+struct Location<'f> {
+    /// The `files` entry of ModuleConfig.xml, original casing.
+    config: &'f str,
+    /// The folder containing `fomod/` (`""` or e.g. `Wrapper/`); script
+    /// source paths are relative to it.
+    root: &'f str,
+}
+
+impl<'f> Location<'f> {
+    /// The shallowest `fomod/ModuleConfig.xml`, any casing: at the archive
+    /// root or inside wrapper folder(s), like upstream's search for the
+    /// `fomod` folder.
+    fn find(files: &'f [String]) -> Option<Self> {
+        files
+            .iter()
+            .filter(|f| is_module_config(f))
+            .min_by_key(|f| f.matches('/').count())
+            .map(|config| Location { config, root: &config[..config.len() - MODULE_CONFIG.len()] })
+    }
+}
+
+fn is_module_config(path: &str) -> bool {
+    let Some(split) = path.len().checked_sub(MODULE_CONFIG.len()) else { return false };
+    path.get(split..).is_some_and(|tail| tail.eq_ignore_ascii_case(MODULE_CONFIG))
+        && (split == 0 || path.as_bytes()[split - 1] == b'/')
+}
+
+/// `path` without `prefix`, compared ASCII-case-insensitively.
+fn strip_prefix_ci<'p>(path: &'p str, prefix: &str) -> Option<&'p str> {
+    let head = path.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &path[prefix.len()..])
+}

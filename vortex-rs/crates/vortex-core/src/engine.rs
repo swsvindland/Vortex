@@ -185,6 +185,9 @@ pub struct Snapshot {
     pub logging_in: bool,
     pub activity: Option<String>,
     pub last_deploy: Option<DeploySummary>,
+    /// Mods changed since the last deployment ("Apply" button).
+    pub needs_deploy: bool,
+    pub deploying: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -273,7 +276,10 @@ impl Engine {
     // ----- state access -------------------------------------------------
 
     pub fn snapshot(&self) -> RwLockReadGuard<'_, Snapshot> {
-        self.snap.read()
+        // Recursive: parking_lot is task-fair, so a plain nested `read()` on a
+        // thread that already holds one deadlocks as soon as a writer queues.
+        // Render code reads in several places per frame; that must never hang.
+        self.snap.read_recursive()
     }
 
     /// Increments on every state change.
@@ -468,8 +474,39 @@ impl Engine {
     pub fn set_mod_enabled(self: &Arc<Self>, id: &str, enabled: bool) {
         self.mutate_persisted(|s| {
             if let Some(m) = s.game_state.mods.get_mut(id) {
-                m.enabled = enabled;
+                if m.enabled != enabled {
+                    m.enabled = enabled;
+                    s.needs_deploy = true;
+                }
             }
+        });
+    }
+
+    /// Start the game (through its store when it has one, so overlays and DRM work).
+    pub fn launch_game(self: &Arc<Self>) {
+        let this = self.clone();
+        self.spawn(async move {
+            let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
+            let (dir, store) = {
+                let s = this.snapshot();
+                let g = s.game.as_ref().ok_or_else(|| anyhow!("no game"))?;
+                (g.dir.clone().ok_or_else(|| anyhow!("{} installation not found", game.name()))?, g.store.clone())
+            };
+            if this.snapshot().needs_deploy {
+                this.deploy_now().await?;
+            }
+            match (store, game.store_ids().steam_app_id) {
+                (Some(Store::Steam), Some(app)) => crate::ipc::open_url(&format!("steam://rungameid/{app}"))?,
+                _ => {
+                    let exe = dir.join(game.executable());
+                    std::process::Command::new(&exe)
+                        .current_dir(exe.parent().unwrap_or(&dir))
+                        .spawn()
+                        .with_context(|| format!("starting {}", exe.display()))?;
+                }
+            }
+            this.notify(Level::Info, format!("Starting {}", game.name()));
+            Ok(())
         });
     }
 
@@ -511,10 +548,25 @@ impl Engine {
     }
 
     pub async fn deploy_now(self: &Arc<Self>) -> Result<DeploySummary> {
+        self.deploy_with(true).await
+    }
+
+    /// `run_tools: false` links files and writes load orders but skips slow
+    /// external tools (REDmod); the deploy stays pending until a full one runs.
+    pub(crate) async fn deploy_with(self: &Arc<Self>, run_tools: bool) -> Result<DeploySummary> {
         let _guard = self.deploy_lock.lock().await;
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
         let game_dir = self.game_dir().ok_or_else(|| anyhow!("{} installation not found; set its folder in Settings", game.name()))?;
+        let theirs = deploy::vortex_deployed_files(&game_dir);
+        if theirs > 0 {
+            anyhow::bail!(
+                "Vortex has {theirs} files deployed in {}. Purge them in Vortex first (Mods → Purge), \
+                 so the two managers don't overwrite each other's files.",
+                game_dir.display()
+            );
+        }
         self.set_activity(Some("Deploying mods…".into()));
+        self.mutate(|s| s.deploying = true);
         let (mods, load_order) = {
             let s = self.snapshot();
             let lo = s.game_state.collections.values().filter_map(|c| c.load_order.clone()).next_back();
@@ -536,16 +588,22 @@ impl Engine {
                 .zip(dirs.iter())
                 .map(|(m, d)| games::DeployedMod { id: &m.id, name: &m.name, mod_type: &m.mod_type, staging: d })
                 .collect();
-            let ctx = games::DeployContext { game_dir: &game_dir, mods: &deployed, collection_load_order: load_order.as_ref() };
+            let ctx = games::DeployContext { game_dir: &game_dir, mods: &deployed, collection_load_order: load_order.as_ref(), run_tools };
             let mut report = report;
             if let Err(e) = g.after_deploy(&ctx) {
                 report.warnings.push(format!("post-deploy: {e:#}"));
             }
             Ok(report)
         })
-        .await?;
+        .await;
         self.set_activity(None);
-        let report = result?;
+        self.mutate(|s| {
+            s.deploying = false;
+            if matches!(result, Ok(Ok(_))) {
+                s.needs_deploy = !run_tools;
+            }
+        });
+        let report = result??;
         for w in report.warnings.iter().take(5) {
             tracing::warn!("deploy: {w}");
         }
