@@ -567,10 +567,12 @@ impl Engine {
             self.notify(
                 Level::Success,
                 format!(
-                    "{}: {installed} mods installed and deployed in {} ({} files linked)",
+                    // The phase deploys already linked most files, so the final
+                    // deploy's `linked` is ~0: count what is deployed in total.
+                    "{}: {installed} mods installed and deployed in {} ({} files deployed)",
                     collection.info.name,
                     fmt_duration(elapsed),
-                    summary.report.linked
+                    summary.report.linked + summary.report.unchanged
                 ),
             );
             Ok(())

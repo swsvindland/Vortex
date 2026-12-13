@@ -114,6 +114,7 @@ pub struct MainView {
     pub menu_collapsed: bool,
     pub tray_open: bool,
     pub login_open: bool,
+    pub account_menu_open: bool,
 
     // Inputs
     pub collection_url: Entity<InputState>,
@@ -210,6 +211,7 @@ impl MainView {
             menu_collapsed,
             tray_open: false,
             login_open: false,
+            account_menu_open: false,
             collection_url,
             api_key,
             mod_search,
@@ -286,6 +288,7 @@ impl MainView {
     pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.tray_open = false;
+        self.account_menu_open = false;
         if page == Page::Mods {
             window.focus(&self.list_focus, cx);
         }
@@ -568,6 +571,10 @@ impl MainView {
             .min_w_0()
             .child(
                 icon_button("menu-toggle", if collapsed { "panel-left-open" } else { "panel-left-close" }, 28.)
+                    // Every control in the title bar must occlude: the bar behind it is a
+                    // window-drag area, and on Windows a click that reaches it becomes a
+                    // window move (WM_NCHITTEST → HTCAPTION) instead of a click.
+                    .occlude()
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(if collapsed { "Open menu" } else { "Collapse menu" }).build(window, cx)
                     })
@@ -576,14 +583,19 @@ impl MainView {
             .child(div().ml_2().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).truncate().child(title));
 
         let account: AnyElement = match &user {
-            None => Button::new("login")
-                .primary()
-                .small()
-                .label(if logging_in { "Logging in…" } else { "Log in" })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.login_open = true;
-                    cx.notify();
-                }))
+            None => div()
+                .id("login-wrap")
+                .occlude()
+                .child(
+                    Button::new("login")
+                        .primary()
+                        .small()
+                        .label(if logging_in { "Logging in…" } else { "Log in" })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.login_open = true;
+                            cx.notify();
+                        })),
+                )
                 .into_any_element(),
             Some(u) => div()
                 .flex()
@@ -611,6 +623,7 @@ impl MainView {
                 .child(
                     div()
                         .id("account")
+                        .occlude()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -620,11 +633,17 @@ impl MainView {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .text_color(p.text_subdued)
+                        .text_color(if self.account_menu_open { p.text_strong } else { p.text_subdued })
+                        .when(self.account_menu_open, |d| d.bg(p.surface_mid))
                         .hover(|s| s.bg(p.surface_mid).text_color(p.text_strong))
                         .child(icon("circle-user-round").with_size(px(20.)))
                         .child(u.name.clone())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Settings, window, cx))),
+                        .child(icon("chevron-down").with_size(px(14.)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.account_menu_open = !this.account_menu_open;
+                            this.tray_open = false;
+                            cx.notify();
+                        })),
                 )
                 .into_any_element(),
         };
@@ -919,6 +938,97 @@ impl MainView {
             )
     }
 
+    /// The menu under the account name in the header (Vortex's user menu).
+    fn render_account_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let Some(user) = self.engine.snapshot().user.clone() else {
+            self.account_menu_open = false;
+            return div().into_any_element();
+        };
+        let profile = format!("https://www.nexusmods.com/users/{}", user.user_id);
+        let item = |id: &'static str, ic: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(32.))
+                .px_3()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(p.text_moderate)
+                .hover(|s| s.bg(p.surface_high).text_color(p.text_strong))
+                .child(icon(ic).with_size(px(16.)))
+                .child(label)
+        };
+        // Transparent scrim: a click anywhere else closes the menu.
+        div()
+            .id("account-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.account_menu_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("account-menu")
+                    .absolute()
+                    .top(px(40.))
+                    .right(px(146.))
+                    .w(px(240.))
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .rounded(px(6.))
+                    .bg(p.surface_mid)
+                    .border_1()
+                    .border_color(p.surface_high)
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .px_3()
+                            .py_2()
+                            .mb_1()
+                            .border_b_1()
+                            .border_color(p.stroke_weak)
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(user.name.clone()))
+                            .child(div().text_size(px(12.)).text_color(p.text_subdued).child(if user.is_premium {
+                                "Premium member"
+                            } else if user.is_supporter {
+                                "Supporter"
+                            } else {
+                                "Free account"
+                            })),
+                    )
+                    .child(item("account-profile", "external-link", "View profile on Nexus Mods").on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            cx.open_url(&profile);
+                            this.account_menu_open = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(item("account-settings", "settings", "Account settings").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.go(Page::Settings, window, cx),
+                    )))
+                    .child(item("account-logout", "log-out", "Log out").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Err(e) = this.engine.logout() {
+                            this.engine.notify(Level::Error, format!("Could not log out: {e:#}"));
+                        }
+                        this.account_menu_open = false;
+                        cx.notify();
+                    }))),
+            )
+            .into_any_element()
+    }
+
     fn render_login_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let (error, busy, user) = {
@@ -1044,6 +1154,7 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
                 this.login_open = false;
                 this.tray_open = false;
+                this.account_menu_open = false;
                 this.confirm_remove = None;
                 cx.notify();
             }))
@@ -1085,6 +1196,7 @@ impl Render for MainView {
             )
             .child(self.render_toasts(cx))
             .when(self.tray_open, |d| d.child(self.render_tray(cx)))
+            .when(self.account_menu_open, |d| d.child(self.render_account_menu(cx)))
             .when(self.login_open, |d| d.child(self.render_login_dialog(cx)))
     }
 }
