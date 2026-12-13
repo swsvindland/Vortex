@@ -190,16 +190,17 @@ pub mod steam {
         {
             use winreg::RegKey;
             use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-            if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Valve\\Steam") {
-                if let Ok(p) = k.get_value::<String, _>("SteamPath") {
-                    roots.push(PathBuf::from(p));
-                }
-            }
+            // HKLM first: it keeps the real casing; HKCU SteamPath is lowercased with '/'.
             for sub in ["SOFTWARE\\WOW6432Node\\Valve\\Steam", "SOFTWARE\\Valve\\Steam"] {
                 if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(sub) {
                     if let Ok(p) = k.get_value::<String, _>("InstallPath") {
                         roots.push(PathBuf::from(p));
                     }
+                }
+            }
+            if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Valve\\Steam") {
+                if let Ok(p) = k.get_value::<String, _>("SteamPath") {
+                    roots.push(PathBuf::from(p.replace('/', "\\")));
                 }
             }
             roots.push(PathBuf::from("C:\\Program Files (x86)\\Steam"));

@@ -4,9 +4,13 @@
 //! (see `vortex-rs/UPSTREAM.md`) so monthly upstream syncs map cleanly.
 
 pub mod archive;
+pub mod collections;
+pub mod deploy;
 pub mod download;
+pub mod engine;
 pub mod fsops;
 pub mod games;
 pub mod gamestore;
 pub mod install;
 pub mod nexus;
+pub mod state;

@@ -1,0 +1,207 @@
+//! `vortex-cli`: drive the vortex-rs engine without a UI.
+
+use std::io::Write;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use vortex_core::engine::{Engine, InstallStage, MemberStatus};
+
+#[derive(Parser)]
+#[command(name = "vortex-cli", version, about = "Rust Vortex, headless")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the managed game, login and mod counts.
+    Status,
+    /// Log in with a Nexus Mods personal API key (prompts for it).
+    Login,
+    /// List installed mods.
+    Mods,
+    /// Install a collection from its website URL or nxm:// link.
+    Install {
+        url: String,
+        /// Also install the collection's optional mods.
+        #[arg(long)]
+        optional: bool,
+    },
+    /// Deploy enabled mods into the game folder.
+    Deploy,
+    /// Remove everything this app deployed.
+    Purge,
+}
+
+fn main() -> Result<()> {
+    let engine = Engine::new()?;
+    let _guard = init_logging(&engine.paths.log_dir());
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Status => status(&engine),
+        Command::Login => {
+            print!("Nexus Mods API key (from https://www.nexusmods.com/settings/api-keys): ");
+            std::io::stdout().flush()?;
+            let mut key = String::new();
+            std::io::stdin().read_line(&mut key)?;
+            engine.login(key);
+            wait_until(&engine, |s| !s.logging_in, Duration::from_secs(30));
+            let s = engine.snapshot();
+            match (&s.user, &s.login_error) {
+                (Some(u), _) => println!("Logged in as {} ({})", u.name, if u.is_premium { "Premium" } else { "free account" }),
+                (None, Some(e)) => bail!("login failed: {e}"),
+                _ => bail!("login timed out"),
+            }
+            Ok(())
+        }
+        Command::Mods => {
+            let s = engine.snapshot();
+            for m in s.game_state.mods.values() {
+                println!(
+                    "{} {:<60} {:<12} {}",
+                    if m.enabled { "[x]" } else { "[ ]" },
+                    m.name,
+                    m.version.clone().unwrap_or_default(),
+                    m.mod_type
+                );
+            }
+            println!("{} mods", s.game_state.mods.len());
+            Ok(())
+        }
+        Command::Install { url, optional } => {
+            let started = Instant::now();
+            let engine2 = engine.clone();
+            let handle = std::thread::spawn(move || engine2.block_on(engine2.install_collection_async(url, optional)));
+            let mut last = String::new();
+            while !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(500));
+                let line = progress_line(&engine);
+                if line != last {
+                    println!("[{:>5}s] {line}", started.elapsed().as_secs());
+                    last = line;
+                }
+            }
+            let result = handle.join().expect("install thread");
+            engine.flush();
+            print_failures(&engine);
+            result
+        }
+        Command::Deploy => {
+            let s = engine.block_on(engine.deploy_now())?;
+            let r = &s.report;
+            println!(
+                "Deployed in {:.1}s: {} linked, {} removed, {} unchanged, {} conflicts",
+                s.took.as_secs_f32(),
+                r.linked,
+                r.removed,
+                r.unchanged,
+                r.conflicts
+            );
+            for w in &r.warnings {
+                println!("  ! {w}");
+            }
+            Ok(())
+        }
+        Command::Purge => {
+            engine.purge();
+            std::thread::sleep(Duration::from_millis(200));
+            wait_until(&engine, |s| s.activity.is_none(), Duration::from_secs(600));
+            for n in &engine.snapshot().notifications {
+                println!("{}", n.text);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn status(engine: &Engine) -> Result<()> {
+    std::thread::sleep(Duration::from_millis(100));
+    wait_until(engine, |s| !s.logging_in, Duration::from_secs(15));
+    let s = engine.snapshot();
+    println!("Data folder: {}", engine.paths.root.display());
+    match &s.game {
+        Some(g) => println!(
+            "Game: {} at {}",
+            g.name,
+            g.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "(not found)".into())
+        ),
+        None => println!("Game: none"),
+    }
+    match (&s.user, &s.login_error) {
+        (Some(u), _) => println!("Nexus: {} ({})", u.name, if u.is_premium { "Premium" } else { "free account" }),
+        (None, Some(e)) => println!("Nexus: login error: {e}"),
+        (None, None) => println!("Nexus: not logged in"),
+    }
+    let enabled = s.game_state.mods.values().filter(|m| m.enabled).count();
+    println!("Mods: {} installed, {} enabled", s.game_state.mods.len(), enabled);
+    println!("Collections: {}", s.game_state.collections.len());
+    println!("Downloads: {}", s.downloads.files.len());
+    Ok(())
+}
+
+fn progress_line(engine: &Engine) -> String {
+    let s = engine.snapshot();
+    let Some(i) = s.installs.last() else { return "starting…".into() };
+    let mut bytes = 0u64;
+    let mut total = 0u64;
+    for d in &s.active_downloads {
+        bytes += d.progress.received.load(Ordering::Relaxed);
+        total += d.progress.total.load(Ordering::Relaxed);
+    }
+    let dl = if s.active_downloads.is_empty() {
+        String::new()
+    } else {
+        format!(" | {} downloading {:.0}/{:.0} MB", s.active_downloads.len(), bytes as f64 / 1e6, total as f64 / 1e6)
+    };
+    format!(
+        "{} r{} — {}{} | installed {}/{} | failed {} | skipped {} | phase {}{}{}",
+        i.name,
+        i.revision,
+        i.stage.label(),
+        if i.stage == InstallStage::Failed { format!(": {}", i.error.clone().unwrap_or_default()) } else { String::new() },
+        i.count(MemberStatus::Installed),
+        i.members.len(),
+        i.count(MemberStatus::Failed) + i.count(MemberStatus::Manual),
+        i.count(MemberStatus::Skipped),
+        i.current_phase.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+        dl,
+        s.activity.as_ref().map(|a| format!(" | {a}")).unwrap_or_default(),
+    )
+}
+
+fn print_failures(engine: &Engine) {
+    let s = engine.snapshot();
+    if let Some(i) = s.installs.last() {
+        for m in i.members.iter().filter(|m| matches!(m.status, MemberStatus::Failed | MemberStatus::Manual)) {
+            println!("  ! {} {}: {}", m.name, m.version, m.message.clone().unwrap_or_default());
+        }
+        if let Some(e) = &i.elapsed {
+            println!("Took {:.1}s", e.as_secs_f32());
+        }
+    }
+}
+
+fn wait_until(engine: &Engine, f: impl Fn(&vortex_core::engine::Snapshot) -> bool, max: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < max {
+        if f(&engine.snapshot()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn init_logging(dir: &std::path::Path) -> Option<()> {
+    use tracing_subscriber::EnvFilter;
+    std::fs::create_dir_all(dir).ok()?;
+    let file = std::fs::File::create(dir.join("vortex-cli.log")).ok()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_writer(std::sync::Mutex::new(file))
+        .with_ansi(false)
+        .init();
+    Some(())
+}

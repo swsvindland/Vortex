@@ -66,8 +66,13 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
     let _ = fs::remove_dir_all(&building);
 
     let result = (|| {
-        crate::archive::extract(req.archive, &extract_dir)?;
-        unwrap_nested_archive(&extract_dir)?;
+        if req.archive.is_dir() {
+            // Already-unpacked content (collection "bundled" folders): link it in.
+            link_tree(req.archive, &extract_dir)?;
+        } else {
+            crate::archive::extract(req.archive, &extract_dir)?;
+            unwrap_nested_archive(&extract_dir)?;
+        }
         let files = list_files(&extract_dir);
         if files.iter().all(|f| f.ends_with('/')) {
             bail!("the archive is empty");
@@ -129,6 +134,25 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
     fs::rename(&building, &final_dir).with_context(|| format!("finalizing {}", final_dir.display()))?;
     outcome.folder = req.folder.to_string();
     Ok(outcome)
+}
+
+/// Mirror `src` into `dst` with hardlinks (copies when linking fails).
+fn link_tree(src: &Path, dst: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(src).min_depth(1).into_iter().filter_map(|e| e.ok()) {
+        let rel = entry.path().strip_prefix(src)?;
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else {
+            if let Some(p) = target.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if fs::hard_link(entry.path(), &target).is_err() {
+                fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// If an archive contains nothing but one inner archive, extract that instead

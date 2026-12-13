@@ -1,0 +1,1104 @@
+//! Collection install driver (port of `collections/util/InstallDriver.ts` and
+//! the dependency engine in `mod_management/InstallManager.ts`).
+//!
+//! Flow: resolve revision → download + extract the collection archive → match
+//! members against installed mods and existing archives (ours, then upstream
+//! Vortex's download folder) → download the rest in parallel → install members
+//! phase by phase (installs of a phase run in parallel; each phase is deployed
+//! before the next one installs, like upstream) → apply collection rules →
+//! final deploy + load order.
+//!
+//! Unlike upstream, downloads for every phase start immediately and installs
+//! start as soon as an archive is ready, instead of waiting for whole batches.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use super::types::{CollectionJson, CollectionMod, ModReference, SourceType, UpdatePolicy};
+use crate::engine::{CollectionInstall, Engine, InstallStage, Level, MemberStatus, MemberView};
+use crate::games::GameSupport;
+use crate::install::pipeline::{InstallRequest, install};
+use crate::nexus::nxm::parse_collection_reference;
+use crate::state::{CollectionEntry, DownloadEntry, DownloadOrigin, ModEntry, ModRule, NexusRef, RuleKind};
+
+const REVISION_QUERY: &str = r#"
+query collectionRevision($slug: String!, $viewAdultContent: Boolean, $revision: Int) {
+  collectionRevision(slug: $slug, viewAdultContent: $viewAdultContent, revision: $revision) {
+    id
+    revisionNumber
+    downloadLink
+    collection { id slug name summary tileImage { url } user { name } }
+  }
+}"#;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevisionGql {
+    revision_number: u32,
+    download_link: String,
+    collection: CollectionGql,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionGql {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    tile_image: Option<TileImage>,
+    #[serde(default)]
+    user: Option<UserGql>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TileImage {
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserGql {
+    name: Option<String>,
+}
+
+/// Where a member's files come from once ready.
+#[derive(Debug, Clone)]
+enum Payload {
+    Archive(PathBuf),
+    BundledDir(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+struct Plan {
+    spec: CollectionMod,
+    status: MemberStatus,
+    payload: Option<Payload>,
+    archive_md5: Option<String>,
+    archive_size: Option<u64>,
+    resolved_file_id: Option<u64>,
+    install_started: bool,
+    mod_id: Option<String>,
+}
+
+enum Event {
+    Downloaded(usize, Result<(PathBuf, Option<String>, u64, u64)>),
+    Installed(usize, Result<String>),
+}
+
+struct Ctx {
+    engine: Arc<Engine>,
+    game: Arc<dyn GameSupport>,
+    game_dir: PathBuf,
+    domain: String,
+    slug: String,
+    collection_folder: PathBuf,
+    cancel: Arc<AtomicBool>,
+    plans: parking_lot::Mutex<Vec<Plan>>,
+    premium: bool,
+}
+
+impl Ctx {
+    fn view<R>(&self, f: impl FnOnce(&mut CollectionInstall) -> R) -> Option<R> {
+        self.engine.mutate(|s| s.installs.iter_mut().find(|i| i.slug == self.slug).map(f))
+    }
+
+    fn set_status(&self, i: usize, status: MemberStatus, message: Option<String>) {
+        self.plans.lock()[i].status = status;
+        self.view(|v| {
+            v.members[i].status = status;
+            if message.is_some() || status == MemberStatus::Installed {
+                v.members[i].message = message;
+            }
+        });
+    }
+
+    fn cancelled(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        Ok(())
+    }
+}
+
+impl Engine {
+    /// Install a collection from a website URL or nxm:// link.
+    pub fn install_collection(self: &Arc<Self>, input: String, include_optional: bool) {
+        let this = self.clone();
+        self.spawn(async move { this.install_collection_async(input, include_optional).await });
+    }
+
+    pub fn cancel_collection_install(&self, slug: &str) {
+        if let Some(i) = self.snapshot().installs.iter().find(|i| i.slug == slug) {
+            i.cancel.store(true, Ordering::Relaxed);
+        }
+        let ids: Vec<_> = self
+            .snapshot()
+            .active_downloads
+            .iter()
+            .filter(|d| d.collection.as_deref() == Some(slug))
+            .map(|d| d.progress.clone())
+            .collect();
+        for p in ids {
+            p.cancel();
+        }
+    }
+
+    pub async fn install_collection_async(self: &Arc<Self>, input: String, include_optional: bool) -> Result<()> {
+        let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
+        let game_dir = self
+            .game_dir()
+            .ok_or_else(|| anyhow!("{} installation not found; set its folder in Settings", game.name()))?;
+        if !self.nexus.has_api_key() {
+            bail!("Log in to Nexus Mods first (Settings → Nexus Mods)");
+        }
+        let (domain, slug, revision) = parse_collection_reference(&input)?;
+        if domain != game.nexus_domain() {
+            bail!("This collection is for \"{domain}\", but {} is the managed game", game.name());
+        }
+        if self.snapshot().installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
+            bail!("That collection is already being installed");
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.mutate(|s| {
+            s.installs.retain(|i| i.slug != slug);
+            s.installs.push(CollectionInstall {
+                slug: slug.clone(),
+                name: slug.clone(),
+                revision: revision.unwrap_or(0),
+                author: String::new(),
+                stage: InstallStage::Resolving,
+                members: Vec::new(),
+                started: Instant::now(),
+                elapsed: None,
+                error: None,
+                current_phase: None,
+                cancel: cancel.clone(),
+                instructions: None,
+            })
+        });
+        let premium = match self.nexus.user() {
+            Some(u) => u.is_premium,
+            None => self.nexus.validate().await.map(|u| u.is_premium).unwrap_or(false),
+        };
+        let started = Instant::now();
+        let result = self.run_collection(game, game_dir, domain, slug.clone(), revision, include_optional, cancel.clone(), premium).await;
+        let was_cancelled = cancel.load(Ordering::Relaxed);
+        self.mutate(|s| {
+            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                v.elapsed = Some(started.elapsed());
+                v.current_phase = None;
+                match &result {
+                    Ok(()) => v.stage = InstallStage::Done,
+                    Err(_) if was_cancelled => v.stage = InstallStage::Cancelled,
+                    Err(e) => {
+                        v.stage = InstallStage::Failed;
+                        v.error = Some(format!("{e:#}"));
+                    }
+                }
+            }
+        });
+        self.flush();
+        if was_cancelled {
+            self.notify(Level::Warning, "Collection install cancelled");
+            return Ok(());
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_collection(
+        self: &Arc<Self>,
+        game: Arc<dyn GameSupport>,
+        game_dir: PathBuf,
+        domain: String,
+        slug: String,
+        revision: Option<u32>,
+        include_optional: bool,
+        cancel: Arc<AtomicBool>,
+        premium: bool,
+    ) -> Result<()> {
+        // 1. Resolve the revision.
+        let rev: RevisionGql = self
+            .nexus
+            .graphql(
+                REVISION_QUERY,
+                json!({ "slug": slug, "viewAdultContent": true, "revision": revision }),
+                "collectionRevision",
+            )
+            .await
+            .context("looking up the collection on Nexus Mods")?;
+        let rev_no = rev.revision_number;
+        let author = rev.collection.user.as_ref().and_then(|u| u.name.clone()).unwrap_or_default();
+        self.mutate(|s| {
+            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                v.name = rev.collection.name.clone();
+                v.revision = rev_no;
+                v.author = author.clone();
+                v.stage = InstallStage::DownloadingCollection;
+            }
+        });
+
+        // 2. The collection archive (reuse if we already have this revision).
+        let staging_root = self.paths.staging(game.id());
+        let folder_name = format!("collection-{slug}-rev{rev_no}");
+        let collection_folder = staging_root.join(&folder_name);
+        let manifest_path = collection_folder.join("collection.json");
+        if !manifest_path.is_file() {
+            let tag = format!("collection:{slug}:{rev_no}");
+            let existing = self
+                .snapshot()
+                .downloads
+                .files
+                .values()
+                .find(|d| d.name.as_deref() == Some(tag.as_str()) && d.path.is_file())
+                .map(|d| d.path.clone());
+            let archive = match existing {
+                Some(p) => p,
+                None => {
+                    let links = self.nexus.collection_download_links(&rev.download_link).await?;
+                    let urls: Vec<String> = links.into_iter().map(|l| l.uri).collect();
+                    let (dl_id, progress) =
+                        self.register_active_download(&format!("{} (collection)", rev.collection.name), Some(&slug));
+                    let dest = self.paths.downloads(game.id());
+                    let res = self.downloader.download(&urls, &dest, Some(&format!("{slug}-{rev_no}.7z")), progress).await;
+                    let done = match res {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.finish_active_download(&dl_id, None);
+                            return Err(e.context("downloading the collection archive"));
+                        }
+                    };
+                    let entry = DownloadEntry {
+                        id: dl_id.clone(),
+                        file_name: done.path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                        path: done.path.clone(),
+                        size: done.size,
+                        md5: None,
+                        nexus: None,
+                        origin: DownloadOrigin::Own,
+                        finished_at: Utc::now(),
+                        name: Some(tag),
+                        version: Some(rev_no.to_string()),
+                    };
+                    self.finish_active_download(&dl_id, Some(entry));
+                    done.path
+                }
+            };
+            let dest = collection_folder.clone();
+            tokio::task::spawn_blocking(move || crate::archive::extract(&archive, &dest)).await??;
+        }
+        let collection: CollectionJson = serde_json::from_slice(&fs::read(&manifest_path).context("reading collection.json")?)
+            .context("parsing collection.json")?;
+
+        // 3. Members.
+        let plans: Vec<Plan> = collection
+            .mods
+            .iter()
+            .map(|m| Plan {
+                spec: m.clone(),
+                status: MemberStatus::Pending,
+                payload: None,
+                archive_md5: None,
+                archive_size: None,
+                resolved_file_id: None,
+                install_started: false,
+                mod_id: None,
+            })
+            .collect();
+        let views: Vec<MemberView> = collection
+            .mods
+            .iter()
+            .map(|m| MemberView {
+                name: m.name.clone(),
+                version: m.version.clone().unwrap_or_default(),
+                phase: m.phase(),
+                optional: m.optional,
+                source: match m.source.kind {
+                    SourceType::Nexus => "Nexus Mods",
+                    SourceType::Bundle => "Bundled",
+                    SourceType::Direct => "Direct",
+                    SourceType::Browse => "Browse",
+                    SourceType::Manual => "Manual",
+                    SourceType::Unknown => "Unknown",
+                },
+                status: MemberStatus::Pending,
+                message: None,
+                size: m.source.file_size,
+                progress: None,
+                mod_id: None,
+                reused: None,
+            })
+            .collect();
+        let required = collection.mods.iter().filter(|m| !m.optional).count();
+        let optional = collection.mods.len() - required;
+        self.mutate_persisted(|s| {
+            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                v.members = views;
+                v.stage = InstallStage::Preparing;
+                v.instructions = collection.info.install_instructions.clone().filter(|t| !t.trim().is_empty());
+                if v.name.is_empty() {
+                    v.name = collection.info.name.clone();
+                }
+            }
+            s.game_state.collections.insert(
+                slug.clone(),
+                CollectionEntry {
+                    slug: slug.clone(),
+                    name: if rev.collection.name.is_empty() { collection.info.name.clone() } else { rev.collection.name.clone() },
+                    revision: rev_no,
+                    author: Some(author.clone()).filter(|a| !a.is_empty()).or(Some(collection.info.author.clone())),
+                    summary: rev.collection.summary.clone(),
+                    tile_image: rev.collection.tile_image.as_ref().and_then(|t| t.url.clone()),
+                    folder: folder_name.clone(),
+                    installed_at: Utc::now(),
+                    completed_at: None,
+                    required,
+                    optional,
+                    failed: Vec::new(),
+                    load_order: collection.load_order.clone(),
+                },
+            );
+        });
+
+        let ctx = Arc::new(Ctx {
+            engine: self.clone(),
+            game: game.clone(),
+            game_dir,
+            domain: domain.clone(),
+            slug: slug.clone(),
+            collection_folder: collection_folder.clone(),
+            cancel: cancel.clone(),
+            plans: parking_lot::Mutex::new(plans),
+            premium,
+        });
+
+        // 4. What do we already have?
+        prepare(&ctx, include_optional).await?;
+        ctx.cancelled()?;
+
+        // 5. Downloads (all phases, earliest phase first).
+        let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+        let mut to_download: Vec<usize> = ctx
+            .plans
+            .lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.status == MemberStatus::Pending)
+            .map(|(i, _)| i)
+            .collect();
+        to_download.sort_by_key(|&i| ctx.plans.lock()[i].spec.phase());
+        for i in to_download {
+            let ctx = ctx.clone();
+            let tx = tx.clone();
+            self.rt_spawn(async move {
+                let r = download_member(&ctx, i).await;
+                let _ = tx.send(Event::Downloaded(i, r));
+            });
+        }
+
+        // 6. Install phase by phase.
+        self.mutate(|s| {
+            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                v.stage = InstallStage::Installing;
+            }
+        });
+        let phases: BTreeSet<u32> = ctx
+            .plans
+            .lock()
+            .iter()
+            .filter(|p| p.status != MemberStatus::Skipped)
+            .map(|p| p.spec.phase())
+            .collect();
+        for phase in phases {
+            ctx.view(|v| v.current_phase = Some(phase));
+            let mut installed_this_phase = 0usize;
+            loop {
+                ctx.cancelled()?;
+                // Start installs that are ready.
+                let ready: Vec<usize> = {
+                    let mut plans = ctx.plans.lock();
+                    plans
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            p.spec.phase() <= phase && p.status == MemberStatus::Downloaded && !p.install_started
+                        })
+                        .map(|(i, p)| {
+                            p.install_started = true;
+                            i
+                        })
+                        .collect()
+                };
+                for i in ready {
+                    let ctx = ctx.clone();
+                    let tx = tx.clone();
+                    self.rt_spawn(async move {
+                        let r = install_member(&ctx, i).await;
+                        let _ = tx.send(Event::Installed(i, r));
+                    });
+                }
+                let phase_done = ctx
+                    .plans
+                    .lock()
+                    .iter()
+                    .filter(|p| p.spec.phase() <= phase)
+                    .all(|p| p.status.is_terminal());
+                if phase_done {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                    Ok(Some(Event::Downloaded(i, r))) => match r {
+                        Ok((path, md5, size, file_id)) => {
+                            {
+                                let mut plans = ctx.plans.lock();
+                                plans[i].payload = Some(Payload::Archive(path));
+                                plans[i].archive_md5 = md5;
+                                plans[i].archive_size = Some(size);
+                                plans[i].resolved_file_id = Some(file_id);
+                            }
+                            ctx.set_status(i, MemberStatus::Downloaded, None);
+                        }
+                        Err(e) => {
+                            let status = if ctx.cancel.load(Ordering::Relaxed) { MemberStatus::Skipped } else { MemberStatus::Failed };
+                            ctx.set_status(i, status, Some(format!("{e:#}")));
+                        }
+                    },
+                    Ok(Some(Event::Installed(i, r))) => match r {
+                        Ok(mod_id) => {
+                            installed_this_phase += 1;
+                            ctx.plans.lock()[i].mod_id = Some(mod_id.clone());
+                            ctx.view(|v| v.members[i].mod_id = Some(mod_id));
+                            ctx.set_status(i, MemberStatus::Installed, None);
+                        }
+                        Err(e) => ctx.set_status(i, MemberStatus::Failed, Some(format!("{e:#}"))),
+                    },
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            if installed_this_phase > 0 {
+                ctx.view(|v| v.stage = InstallStage::Deploying);
+                self.deploy_now().await.with_context(|| format!("deploying phase {phase}"))?;
+                ctx.view(|v| v.stage = InstallStage::Installing);
+            }
+        }
+
+        // 7. Rules, final deploy, load order.
+        ctx.view(|v| v.stage = InstallStage::Finalizing);
+        apply_collection_rules(&ctx, &collection);
+        ctx.view(|v| v.stage = InstallStage::Deploying);
+        let summary = self.deploy_now().await?;
+        let failed: Vec<String> = ctx
+            .plans
+            .lock()
+            .iter()
+            .filter(|p| !p.spec.optional && matches!(p.status, MemberStatus::Failed | MemberStatus::Manual))
+            .map(|p| p.spec.name.clone())
+            .collect();
+        self.mutate_persisted(|s| {
+            if let Some(c) = s.game_state.collections.get_mut(&slug) {
+                c.completed_at = Some(Utc::now());
+                c.failed = failed.clone();
+            }
+        });
+        let installed = ctx.plans.lock().iter().filter(|p| p.status == MemberStatus::Installed).count();
+        let elapsed = self.snapshot().installs.iter().find(|i| i.slug == slug).map(|i| i.started.elapsed()).unwrap_or_default();
+        if failed.is_empty() {
+            self.notify(
+                Level::Success,
+                format!(
+                    "{}: {installed} mods installed and deployed in {} ({} files linked)",
+                    collection.info.name,
+                    fmt_duration(elapsed),
+                    summary.report.linked
+                ),
+            );
+            Ok(())
+        } else {
+            self.notify(
+                Level::Warning,
+                format!("{}: {} required mods could not be installed", collection.info.name, failed.len()),
+            );
+            bail!("{} required mods failed: {}", failed.len(), failed.join(", "))
+        }
+    }
+
+    fn rt_spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(fut);
+    }
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    } else {
+        format!("{}m {:02}s", s / 60, s % 60)
+    }
+}
+
+/// Mark members installed / skipped / already downloaded.
+async fn prepare(ctx: &Arc<Ctx>, include_optional: bool) -> Result<()> {
+    let engine = &ctx.engine;
+    let mods = engine.snapshot().game_state.mods.clone();
+    let vortex_files = {
+        let engine = engine.clone();
+        let game = ctx.game.id().to_string();
+        tokio::task::spawn_blocking(move || engine.vortex_download_files(&game)).await?
+    };
+    let count = ctx.plans.lock().len();
+    let mut hash_jobs: Vec<(usize, Vec<PathBuf>, String)> = Vec::new();
+
+    for i in 0..count {
+        let spec = ctx.plans.lock()[i].spec.clone();
+        if spec.optional && !include_optional {
+            ctx.set_status(i, MemberStatus::Skipped, Some("optional".into()));
+            continue;
+        }
+        // Already installed (same file and same install options)?
+        if let Some(existing) = find_installed(&mods, &spec, &ctx.slug) {
+            let id = existing.id.clone();
+            engine.mutate_persisted(|s| {
+                if let Some(m) = s.game_state.mods.get_mut(&id) {
+                    m.enabled = true;
+                    if m.collection.is_none() {
+                        m.collection = Some(ctx.slug.clone());
+                    }
+                }
+            });
+            ctx.plans.lock()[i].mod_id = Some(id.clone());
+            ctx.view(|v| {
+                v.members[i].mod_id = Some(id);
+                v.members[i].reused = Some("already installed");
+            });
+            ctx.set_status(i, MemberStatus::Installed, None);
+            continue;
+        }
+        match spec.source.kind {
+            SourceType::Bundle => {
+                let expr = spec.source.file_expression.clone().unwrap_or_default();
+                let dir = ctx.collection_folder.join("bundled").join(&expr);
+                if dir.exists() {
+                    ctx.plans.lock()[i].payload = Some(Payload::BundledDir(dir));
+                    ctx.view(|v| v.members[i].reused = Some("bundled"));
+                    ctx.set_status(i, MemberStatus::Downloaded, None);
+                } else {
+                    ctx.set_status(i, MemberStatus::Failed, Some(format!("bundled folder \"{expr}\" missing from collection")));
+                }
+            }
+            SourceType::Browse | SourceType::Manual => {
+                let msg = match (&spec.source.url, &spec.source.instructions) {
+                    (Some(u), Some(t)) => format!("Download manually from {u}: {t}"),
+                    (Some(u), None) => format!("Download manually from {u}"),
+                    (None, Some(t)) => t.clone(),
+                    (None, None) => "Needs a manual download".into(),
+                };
+                ctx.set_status(i, MemberStatus::Manual, Some(msg));
+            }
+            SourceType::Nexus | SourceType::Direct | SourceType::Unknown => {
+                // Our own downloads first.
+                let found = {
+                    let s = engine.snapshot();
+                    spec.source
+                        .md5
+                        .as_deref()
+                        .and_then(|m| s.downloads.by_md5(m))
+                        .or_else(|| spec.nexus_ids().and_then(|(m, f)| s.downloads.by_nexus(m, f)))
+                        .map(|d| (d.path.clone(), d.md5.clone(), d.size))
+                };
+                if let Some((path, md5, size)) = found {
+                    let mut plans = ctx.plans.lock();
+                    plans[i].payload = Some(Payload::Archive(path));
+                    plans[i].archive_md5 = md5;
+                    plans[i].archive_size = Some(size);
+                    drop(plans);
+                    ctx.view(|v| v.members[i].reused = Some("downloaded before"));
+                    ctx.set_status(i, MemberStatus::Downloaded, None);
+                    continue;
+                }
+                // Upstream Vortex's downloads: same size (or the mod id in the name), then md5.
+                if let Some(md5) = spec.source.md5.clone() {
+                    let mut candidates: Vec<PathBuf> = match spec.source.file_size {
+                        Some(size) => vortex_files.iter().filter(|(_, s)| *s == size).map(|(p, _)| p.clone()).collect(),
+                        None => Vec::new(),
+                    };
+                    if candidates.is_empty() {
+                        if let Some((mod_id, _)) = spec.nexus_ids() {
+                            let needle = format!("-{mod_id}-");
+                            candidates = vortex_files
+                                .iter()
+                                .filter(|(p, _)| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&needle)))
+                                .map(|(p, _)| p.clone())
+                                .collect();
+                        }
+                    }
+                    if !candidates.is_empty() {
+                        hash_jobs.push((i, candidates, md5));
+                    }
+                }
+            }
+        }
+    }
+
+    // Hash Vortex candidates in parallel.
+    if !hash_jobs.is_empty() {
+        let engine2 = engine.clone();
+        let matches: Vec<(usize, PathBuf, String, u64)> = tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            hash_jobs
+                .par_iter()
+                .filter_map(|(i, candidates, md5)| {
+                    candidates.iter().find_map(|p| {
+                        let h = engine2.cached_md5(p).ok()?;
+                        h.eq_ignore_ascii_case(md5).then(|| (*i, p.clone(), h, p.metadata().map(|m| m.len()).unwrap_or(0)))
+                    })
+                })
+                .collect()
+        })
+        .await?;
+        for (i, path, md5, size) in matches {
+            {
+                let mut plans = ctx.plans.lock();
+                plans[i].payload = Some(Payload::Archive(path.clone()));
+                plans[i].archive_md5 = Some(md5.clone());
+                plans[i].archive_size = Some(size);
+            }
+            // Remember it so later installs find it instantly.
+            let nexus = ctx.plans.lock()[i]
+                .spec
+                .nexus_ids()
+                .map(|(m, f)| NexusRef { domain: ctx.domain.clone(), mod_id: m, file_id: f });
+            let entry = DownloadEntry {
+                id: format!("vortex:{}", path.display()),
+                file_name: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                path,
+                size,
+                md5: Some(md5),
+                nexus,
+                origin: DownloadOrigin::Vortex,
+                finished_at: Utc::now(),
+                name: None,
+                version: None,
+            };
+            engine.mutate_persisted(|s| {
+                s.downloads.files.insert(entry.id.clone(), entry);
+            });
+            ctx.view(|v| v.members[i].reused = Some("Vortex download"));
+            ctx.set_status(i, MemberStatus::Downloaded, None);
+        }
+    }
+    Ok(())
+}
+
+fn find_installed<'a>(mods: &'a BTreeMap<String, ModEntry>, spec: &CollectionMod, slug: &str) -> Option<&'a ModEntry> {
+    let spec_hash = spec.spec_hash();
+    mods.values().find(|m| {
+        if m.mod_type == "collection" {
+            return false;
+        }
+        if let (Some(tag), Some(mtag)) = (&spec.source.tag, &m.tag) {
+            if tag == mtag && m.collection.as_deref() == Some(slug) {
+                return true;
+            }
+        }
+        let same_file = match (spec.nexus_ids(), &m.nexus) {
+            (Some((mid, fid)), Some(n)) => n.mod_id == mid && n.file_id == fid,
+            _ => spec.source.md5.as_deref().is_some_and(|md5| m.archive_md5.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(md5))),
+        };
+        same_file && m.file_list_hash == spec_hash
+    })
+}
+
+/// Pick the file to download for an update policy.
+async fn resolve_file(ctx: &Ctx, mod_id: u64, file_id: u64, newest: bool) -> Result<u64> {
+    if !newest {
+        return Ok(file_id);
+    }
+    let files = ctx.engine.nexus.mod_files(&ctx.domain, mod_id).await?;
+    let mut current = file_id;
+    // Follow the update chain old → new.
+    for _ in 0..64 {
+        let next = files
+            .file_updates
+            .iter()
+            .filter(|u| u.old_file_id == current)
+            .max_by_key(|u| u.uploaded_timestamp.unwrap_or(0))
+            .map(|u| u.new_file_id);
+        match next {
+            Some(n) if n != current => current = n,
+            _ => break,
+        }
+    }
+    Ok(current)
+}
+
+async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<String>, u64, u64)> {
+    let engine = ctx.engine.clone();
+    let _permit = engine.dl_sem.clone().acquire_owned().await?;
+    ctx.cancelled()?;
+    let spec = ctx.plans.lock()[i].spec.clone();
+    let name = spec.source.logical_filename.clone().unwrap_or_else(|| spec.name.clone());
+    let (urls, nexus, file_id) = match spec.source.kind {
+        SourceType::Direct => {
+            let url = spec.source.url.clone().ok_or_else(|| anyhow!("direct download without a URL"))?;
+            (vec![url], None, 0)
+        }
+        _ => {
+            let (mod_id, file_id) = spec.nexus_ids().ok_or_else(|| anyhow!("no Nexus mod/file id"))?;
+            if !ctx.premium {
+                bail!(
+                    "Nexus Mods only allows automatic downloads for Premium accounts; download this file on the website: {}",
+                    crate::nexus::NexusClient::file_page_url(&ctx.domain, mod_id, file_id)
+                );
+            }
+            let policy = spec.source.update_policy;
+            let mut fid = resolve_file(ctx, mod_id, file_id, policy == UpdatePolicy::Latest).await.unwrap_or(file_id);
+            let links = match engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await {
+                Ok(l) => l,
+                Err(e) if policy == UpdatePolicy::Prefer => {
+                    let newer = resolve_file(ctx, mod_id, file_id, true).await?;
+                    if newer == fid {
+                        return Err(e);
+                    }
+                    fid = newer;
+                    engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await?
+                }
+                Err(e) => return Err(e),
+            };
+            (
+                links.into_iter().map(|l| l.uri).collect(),
+                Some(NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid }),
+                fid,
+            )
+        }
+    };
+    ctx.set_status(i, MemberStatus::Downloading, None);
+    let (dl_id, progress) = engine.register_active_download(&name, Some(&ctx.slug));
+    ctx.view(|v| v.members[i].progress = Some(progress.clone()));
+    let dest = engine.paths.downloads(ctx.game.id());
+    let result = engine.downloader.download(&urls, &dest, Some(&name), progress).await;
+    let finished = match result {
+        Ok(f) => f,
+        Err(e) => {
+            engine.finish_active_download(&dl_id, None);
+            ctx.view(|v| v.members[i].progress = None);
+            return Err(e);
+        }
+    };
+    let path = finished.path.clone();
+    let md5 = tokio::task::spawn_blocking(move || crate::archive::md5_file(&path)).await??;
+    if let Some(expected) = &spec.source.md5 {
+        if !expected.eq_ignore_ascii_case(&md5) && spec.source.update_policy == UpdatePolicy::Exact {
+            tracing::warn!(member = spec.name, "downloaded archive md5 differs from the collection's");
+        }
+    }
+    let entry = DownloadEntry {
+        id: dl_id.clone(),
+        file_name: finished.path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+        path: finished.path.clone(),
+        size: finished.size,
+        md5: Some(md5.clone()),
+        nexus,
+        origin: DownloadOrigin::Own,
+        finished_at: Utc::now(),
+        name: Some(name),
+        version: spec.version.clone(),
+    };
+    engine.finish_active_download(&dl_id, Some(entry));
+    ctx.view(|v| v.members[i].progress = None);
+    Ok((finished.path, Some(md5), finished.size, file_id))
+}
+
+async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
+    let engine = ctx.engine.clone();
+    let _permit = engine.install_sem.clone().acquire_owned().await?;
+    ctx.cancelled()?;
+    ctx.set_status(i, MemberStatus::Installing, None);
+    let plan = ctx.plans.lock()[i].clone();
+    let spec = plan.spec.clone();
+    let payload = plan.payload.clone().ok_or_else(|| anyhow!("no archive"))?;
+    let staging_root = engine.paths.staging(ctx.game.id());
+    let wanted = match spec.nexus_ids() {
+        Some((m, _)) => format!("{}-{}-{}", spec.name, m, spec.version.clone().unwrap_or_default()),
+        None => spec.name.clone(),
+    };
+    // Reserve a folder name atomically so parallel installs can't collide.
+    fs::create_dir_all(&staging_root)?;
+    let folder = {
+        let taken: BTreeSet<String> = engine.snapshot().game_state.mods.keys().cloned().collect();
+        let base = crate::fsops::sanitize_file_name(wanted.trim_end_matches('-'));
+        let mut n = 1;
+        loop {
+            let name = if n == 1 { base.clone() } else { format!("{base} ({n})") };
+            if !taken.contains(&name) && fs::create_dir(staging_root.join(&name)).is_ok() {
+                break name;
+            }
+            n += 1;
+        }
+    };
+    let reserved = staging_root.join(&folder);
+
+    let game = ctx.game.clone();
+    let game_dir = ctx.game_dir.clone();
+    let collection_folder = ctx.collection_folder.clone();
+    let spec2 = spec.clone();
+    let folder2 = folder.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<crate::install::pipeline::InstallOutcome> {
+        let source = match &payload {
+            Payload::Archive(p) | Payload::BundledDir(p) => p.clone(),
+        };
+        let req = InstallRequest {
+            archive: &source,
+            game: game.as_ref(),
+            game_dir: &game_dir,
+            staging_root: &staging_root,
+            folder: &folder2,
+            mod_name: &spec2.name,
+            choices: spec2.choices.as_ref(),
+            file_list: spec2.hashes.as_deref(),
+            unattended: true,
+        };
+        let mut outcome = install(&req)?;
+        if let Some(patches) = spec2.patches.as_ref().filter(|p| !p.is_empty()) {
+            let patch_dir = collection_folder.join("patches").join(&spec2.name);
+            outcome.warnings.extend(apply_patches(&staging_root.join(&folder2), &patch_dir, patches));
+        }
+        Ok(outcome)
+    })
+    .await?;
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&reserved);
+            return Err(e);
+        }
+    };
+    for w in outcome.warnings.iter().take(3) {
+        tracing::warn!(member = spec.name, "{w}");
+    }
+    let mod_root = staging_root_for(&engine, ctx.game.id()).join(&folder);
+    let file_overrides = spec
+        .file_overrides
+        .as_ref()
+        .map(|o| relativize_overrides(o, &mod_root))
+        .unwrap_or_default();
+    let entry = ModEntry {
+        id: folder.clone(),
+        name: spec.name.clone(),
+        version: spec.version.clone(),
+        mod_type: spec
+            .details
+            .as_ref()
+            .and_then(|d| d.kind.clone())
+            .filter(|t| !t.is_empty() && outcome.mod_type.is_empty())
+            .unwrap_or(outcome.mod_type.clone()),
+        enabled: true,
+        installed_at: Utc::now(),
+        archive_name: match &plan.payload {
+            Some(Payload::Archive(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()),
+            _ => None,
+        },
+        archive_md5: plan.archive_md5.clone().or(spec.source.md5.clone()),
+        archive_size: plan.archive_size,
+        nexus: spec.nexus_ids().map(|(m, f)| NexusRef {
+            domain: ctx.domain.clone(),
+            mod_id: m,
+            file_id: plan.resolved_file_id.filter(|&x| x != 0).unwrap_or(f),
+        }),
+        collection: Some(ctx.slug.clone()),
+        tag: spec.source.tag.clone(),
+        author: spec.author.clone(),
+        category: spec.details.as_ref().and_then(|d| d.category.clone()),
+        installer: outcome.installer.clone(),
+        installer_choices: spec.choices.clone(),
+        patches: spec.patches.clone(),
+        file_list_hash: spec.spec_hash(),
+        file_overrides,
+        rules: Vec::new(),
+        attributes: {
+            let mut a = outcome.attributes.clone();
+            if !outcome.warnings.is_empty() {
+                a.insert("installWarnings".into(), json!(outcome.warnings));
+            }
+            a
+        },
+    };
+    engine.mutate_persisted(|s| {
+        s.game_state.mods.insert(folder.clone(), entry);
+    });
+    Ok(folder)
+}
+
+fn staging_root_for(engine: &Engine, game: &str) -> PathBuf {
+    engine.paths.staging(game)
+}
+
+/// Collection fileOverrides are the author's absolute paths; keep the part
+/// starting at a top-level folder this mod actually contains.
+fn relativize_overrides(overrides: &[String], mod_root: &Path) -> Vec<String> {
+    let tops: Vec<String> = fs::read_dir(mod_root)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_lowercase()).collect())
+        .unwrap_or_default();
+    overrides
+        .iter()
+        .filter_map(|o| {
+            let parts: Vec<&str> = o.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+            let start = parts.iter().position(|p| tops.contains(&p.to_lowercase()))?;
+            Some(parts[start..].join("/"))
+        })
+        .collect()
+}
+
+/// Apply BSDIFF40 patches recorded by the collection. Returns warnings.
+fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap<String, String>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (rel, expected_crc) in patches {
+        let rel_native: PathBuf = rel.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        let src = mod_dir.join(&rel_native);
+        let diff = patch_dir.join(format!("{}.diff", rel_native.display()));
+        let result = (|| -> Result<bool> {
+            let old = fs::read(&src).with_context(|| format!("reading {}", src.display()))?;
+            let crc = format!("{:08X}", crc32fast::hash(&old));
+            if !crc.eq_ignore_ascii_case(expected_crc) {
+                return Ok(false);
+            }
+            let patch = fs::read(&diff).with_context(|| format!("reading patch {}", diff.display()))?;
+            let patcher = qbsdiff::Bspatch::new(&patch)?;
+            let mut out = Vec::with_capacity(patcher.hint_target_size() as usize);
+            patcher.apply(&old, std::io::Cursor::new(&mut out))?;
+            let tmp = src.with_extension("patched");
+            fs::write(&tmp, &out)?;
+            fs::rename(&tmp, &src)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => {}
+            Ok(false) => warnings.push(format!("{rel}: checksum differs from the collection's, patch skipped")),
+            Err(e) => warnings.push(format!("{rel}: patch failed: {e:#}")),
+        }
+    }
+    warnings
+}
+
+fn resolve_ref(r: &ModReference, plans: &[Plan], mods: &BTreeMap<String, ModEntry>) -> Option<String> {
+    if let Some(tag) = &r.tag {
+        if let Some(p) = plans.iter().find(|p| p.spec.source.tag.as_deref() == Some(tag)) {
+            if let Some(id) = &p.mod_id {
+                return Some(id.clone());
+            }
+        }
+    }
+    if let Some(repo) = &r.repo {
+        if let Some(mid) = repo.mod_id {
+            let fuzzy = r.is_fuzzy();
+            let hit = plans.iter().find(|p| {
+                p.spec.nexus_ids().is_some_and(|(m, f)| m == mid && (fuzzy || repo.file_id.is_none_or(|rf| rf == f)))
+            });
+            if let Some(id) = hit.and_then(|p| p.mod_id.clone()) {
+                return Some(id);
+            }
+            if let Some(m) = mods.values().find(|m| {
+                m.nexus.as_ref().is_some_and(|n| n.mod_id == mid && (fuzzy || repo.file_id.is_none_or(|rf| rf == n.file_id)))
+            }) {
+                return Some(m.id.clone());
+            }
+        }
+    }
+    if let Some(md5) = &r.file_md5 {
+        if let Some(id) = plans
+            .iter()
+            .find(|p| p.spec.source.md5.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(md5)))
+            .and_then(|p| p.mod_id.clone())
+        {
+            return Some(id);
+        }
+        if let Some(m) = mods.values().find(|m| m.archive_md5.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(md5))) {
+            return Some(m.id.clone());
+        }
+    }
+    if let Some(name) = &r.logical_file_name {
+        if let Some(id) = plans
+            .iter()
+            .find(|p| p.spec.source.logical_filename.as_deref() == Some(name.as_str()))
+            .and_then(|p| p.mod_id.clone())
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Apply `modRules` (before/after etc.) between installed members.
+fn apply_collection_rules(ctx: &Ctx, collection: &CollectionJson) {
+    let plans = ctx.plans.lock().clone();
+    let mods = ctx.engine.snapshot().game_state.mods.clone();
+    let mut new_rules: Vec<(String, ModRule)> = Vec::new();
+    for rule in &collection.mod_rules {
+        let kind = match rule.kind.as_str() {
+            "before" => RuleKind::Before,
+            "after" => RuleKind::After,
+            "requires" => RuleKind::Requires,
+            "conflicts" => RuleKind::Conflicts,
+            "recommends" => RuleKind::Recommends,
+            "provides" => RuleKind::Provides,
+            _ => continue,
+        };
+        let (Some(src), Some(dst)) = (resolve_ref(&rule.source, &plans, &mods), resolve_ref(&rule.reference, &plans, &mods)) else {
+            continue;
+        };
+        if src != dst {
+            new_rules.push((src, ModRule { kind, target: dst }));
+        }
+    }
+    let count = new_rules.len();
+    ctx.engine.mutate_persisted(|s| {
+        for (src, rule) in new_rules {
+            let ordering = matches!(rule.kind, RuleKind::Before | RuleKind::After);
+            let target_id = rule.target.clone();
+            if ordering {
+                // Replace any existing ordering rule between the pair.
+                if let Some(t) = s.game_state.mods.get_mut(&target_id) {
+                    t.rules.retain(|r| !(r.target == src && matches!(r.kind, RuleKind::Before | RuleKind::After)));
+                }
+            }
+            if let Some(m) = s.game_state.mods.get_mut(&src) {
+                if ordering {
+                    m.rules.retain(|r| !(r.target == target_id && matches!(r.kind, RuleKind::Before | RuleKind::After)));
+                }
+                if !m.rules.contains(&rule) {
+                    m.rules.push(rule);
+                }
+            }
+        }
+    });
+    tracing::info!(rules = count, "applied collection rules");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_become_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("archive/pc/mod")).unwrap();
+        let out = relativize_overrides(
+            &["D:\\SteamLibrary\\steamapps\\common\\Cyberpunk 2077\\archive\\pc\\mod\\x.archive".into()],
+            dir.path(),
+        );
+        assert_eq!(out, vec!["archive/pc/mod/x.archive"]);
+    }
+}

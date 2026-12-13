@@ -1,0 +1,17 @@
+[package]
+name = "vortex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless front end for the vortex-rs engine (scripting, testing, Steam Deck SSH)."
+
+[[bin]]
+name = "vortex-cli"
+path = "src/main.rs"
+
+[dependencies]
+vortex-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
