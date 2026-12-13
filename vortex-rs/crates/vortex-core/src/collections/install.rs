@@ -747,49 +747,84 @@ async fn resolve_file(ctx: &Ctx, mod_id: u64, file_id: u64, newest: bool) -> Res
 
 async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<String>, u64, u64)> {
     let engine = ctx.engine.clone();
-    let _permit = engine.dl_sem.clone().acquire_owned().await?;
     ctx.cancelled()?;
     let spec = ctx.plans.lock()[i].spec.clone();
     let name = spec.source.logical_filename.clone().unwrap_or_else(|| spec.name.clone());
-    let (urls, nexus, file_id) = match spec.source.kind {
-        SourceType::Direct => {
-            let url = spec.source.url.clone().ok_or_else(|| anyhow!("direct download without a URL"))?;
-            (vec![url], None, 0)
-        }
-        _ => {
-            let (mod_id, file_id) = spec.nexus_ids().ok_or_else(|| anyhow!("no Nexus mod/file id"))?;
-            if !ctx.premium {
-                bail!(
-                    "Nexus Mods only allows automatic downloads for Premium accounts; download this file on the website: {}",
-                    crate::nexus::NexusClient::file_page_url(&ctx.domain, mod_id, file_id)
-                );
-            }
-            let policy = spec.source.update_policy;
-            let mut fid = resolve_file(ctx, mod_id, file_id, policy == UpdatePolicy::Latest).await.unwrap_or(file_id);
-            let links = match engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await {
-                Ok(l) => l,
-                Err(e) if policy == UpdatePolicy::Prefer => {
-                    let newer = resolve_file(ctx, mod_id, file_id, true).await?;
-                    if newer == fid {
-                        return Err(e);
+    if spec.source.kind == SourceType::Direct {
+        let url = spec.source.url.clone().ok_or_else(|| anyhow!("direct download without a URL"))?;
+        let _permit = engine.dl_sem.clone().acquire_owned().await?;
+        return finish_download(ctx, i, &spec, vec![url], None, 0, &name).await;
+    }
+    let (mod_id, file_id) = spec.nexus_ids().ok_or_else(|| anyhow!("no Nexus mod/file id"))?;
+    let policy = spec.source.update_policy;
+    let mut fid = resolve_file(ctx, mod_id, file_id, policy == UpdatePolicy::Latest).await.unwrap_or(file_id);
+
+    if !ctx.premium {
+        // Free accounts: the website hands out a download key once the user
+        // clicks "Slow download"; it comes back to us as an nxm:// link.
+        let _manual = engine.manual_sem.clone().acquire_owned().await?;
+        ctx.cancelled()?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        engine.nxm_waiters.lock().insert((mod_id, fid), tx);
+        ctx.set_status(i, MemberStatus::Downloading, Some("Click \"Slow download\" on the page that just opened".into()));
+        let page = crate::nexus::NexusClient::file_page_url(&ctx.domain, mod_id, fid);
+        let _ = crate::ipc::open_url(&page);
+        let started = Instant::now();
+        let auth = loop {
+            tokio::select! {
+                r = &mut rx => break r.map_err(|_| anyhow!("download cancelled")),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    if ctx.cancel.load(Ordering::Relaxed) {
+                        break Err(anyhow!("cancelled"));
                     }
-                    fid = newer;
-                    engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await?
+                    if started.elapsed() > Duration::from_secs(20 * 60) {
+                        break Err(anyhow!("timed out waiting for the website download; open {page}"));
+                    }
                 }
-                Err(e) => return Err(e),
-            };
-            (
-                links.into_iter().map(|l| l.uri).collect(),
-                Some(NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid }),
-                fid,
-            )
+            }
+        };
+        engine.nxm_waiters.lock().remove(&(mod_id, fid));
+        let (key, expires) = auth?;
+        drop(_manual);
+        let links = engine.nexus.download_links(&ctx.domain, mod_id, fid, Some((&key, expires))).await?;
+        let _permit = engine.dl_sem.clone().acquire_owned().await?;
+        let nexus = NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid };
+        return finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), fid, &name).await;
+    }
+
+    let _permit = engine.dl_sem.clone().acquire_owned().await?;
+    ctx.cancelled()?;
+    let links = match engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await {
+        Ok(l) => l,
+        Err(e) if policy == UpdatePolicy::Prefer => {
+            let newer = resolve_file(ctx, mod_id, file_id, true).await?;
+            if newer == fid {
+                return Err(e);
+            }
+            fid = newer;
+            engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await?
         }
+        Err(e) => return Err(e),
     };
+    let nexus = NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid };
+    finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), fid, &name).await
+}
+
+async fn finish_download(
+    ctx: &Arc<Ctx>,
+    i: usize,
+    spec: &CollectionMod,
+    urls: Vec<String>,
+    nexus: Option<NexusRef>,
+    file_id: u64,
+    name: &str,
+) -> Result<(PathBuf, Option<String>, u64, u64)> {
+    let engine = ctx.engine.clone();
     ctx.set_status(i, MemberStatus::Downloading, None);
-    let (dl_id, progress) = engine.register_active_download(&name, Some(&ctx.slug));
+    let (dl_id, progress) = engine.register_active_download(name, Some(&ctx.slug));
     ctx.view(|v| v.members[i].progress = Some(progress.clone()));
     let dest = engine.paths.downloads(ctx.game.id());
-    let result = engine.downloader.download(&urls, &dest, Some(&name), progress).await;
+    let result = engine.downloader.download(&urls, &dest, Some(name), progress).await;
     let finished = match result {
         Ok(f) => f,
         Err(e) => {
@@ -814,7 +849,7 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
         nexus,
         origin: DownloadOrigin::Own,
         finished_at: Utc::now(),
-        name: Some(name),
+        name: Some(name.to_string()),
         version: spec.version.clone(),
     };
     engine.finish_active_download(&dl_id, Some(entry));

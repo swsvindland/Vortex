@@ -207,6 +207,10 @@ pub struct Engine {
     next_note: AtomicU64,
     hash_cache: Mutex<HashCache>,
     hash_cache_dirty: AtomicBool,
+    /// Free accounts: downloads waiting for the user to click through on the website.
+    pub(crate) nxm_waiters: Mutex<HashMap<(u64, u64), tokio::sync::oneshot::Sender<(String, i64)>>>,
+    /// One website click-through at a time.
+    pub(crate) manual_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl Engine {
@@ -242,6 +246,8 @@ impl Engine {
             next_note: AtomicU64::new(1),
             hash_cache: Mutex::new(hash_cache),
             hash_cache_dirty: AtomicBool::new(false),
+            nxm_waiters: Mutex::new(HashMap::new()),
+            manual_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         engine.init();
         Ok(engine)
@@ -633,6 +639,146 @@ impl Engine {
                     .then(|| (e.path(), md.len()))
             })
             .collect()
+    }
+
+    // ----- nxm links and single mods -------------------------------------------
+
+    /// Handle an `nxm://` link (from the website or a second launch).
+    pub fn handle_nxm(self: &Arc<Self>, url: &str) {
+        let parsed = match crate::nexus::nxm::NxmUrl::parse(url) {
+            Ok(p) => p,
+            Err(e) => {
+                self.notify(Level::Error, format!("Not a valid nxm link: {e:#}"));
+                return;
+            }
+        };
+        match parsed.kind {
+            crate::nexus::nxm::NxmKind::Collection { .. } => self.install_collection(url.to_string(), false),
+            crate::nexus::nxm::NxmKind::Mod { mod_id, file_id } => {
+                let auth = parsed.key.clone().zip(parsed.expires);
+                if let Some(auth) = auth.clone() {
+                    if let Some(tx) = self.nxm_waiters.lock().remove(&(mod_id, file_id)) {
+                        let _ = tx.send(auth);
+                        return;
+                    }
+                }
+                let this = self.clone();
+                let domain = parsed.game_domain.clone();
+                self.spawn(async move { this.download_and_install_mod(&domain, mod_id, file_id, auth).await });
+            }
+            _ => {}
+        }
+    }
+
+    /// Download one Nexus file and install it as a standalone mod.
+    pub async fn download_and_install_mod(
+        self: &Arc<Self>,
+        domain: &str,
+        mod_id: u64,
+        file_id: u64,
+        auth: Option<(String, i64)>,
+    ) -> Result<()> {
+        let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
+        if domain != game.nexus_domain() {
+            anyhow::bail!("That file is for \"{domain}\", but {} is the managed game", game.name());
+        }
+        let info = self.nexus.file_info(domain, mod_id, file_id).await.ok();
+        let name = info.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| format!("{mod_id}-{file_id}"));
+        let links = self.nexus.download_links(domain, mod_id, file_id, auth.as_ref().map(|(k, e)| (k.as_str(), *e))).await?;
+        let urls: Vec<String> = links.into_iter().map(|l| l.uri).collect();
+        let (dl_id, progress) = self.register_active_download(&name, None);
+        let _permit = self.dl_sem.clone().acquire_owned().await?;
+        let dest = self.paths.downloads(game.id());
+        let done = match self.downloader.download(&urls, &dest, info.as_ref().map(|f| f.file_name.as_str()), progress).await {
+            Ok(d) => d,
+            Err(e) => {
+                self.finish_active_download(&dl_id, None);
+                return Err(e);
+            }
+        };
+        let path = done.path.clone();
+        let md5 = tokio::task::spawn_blocking(move || crate::archive::md5_file(&path)).await??;
+        self.finish_active_download(
+            &dl_id,
+            Some(DownloadEntry {
+                id: dl_id.clone(),
+                file_name: done.path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                path: done.path.clone(),
+                size: done.size,
+                md5: Some(md5),
+                nexus: Some(crate::state::NexusRef { domain: domain.to_string(), mod_id, file_id }),
+                origin: crate::state::DownloadOrigin::Own,
+                finished_at: Utc::now(),
+                name: Some(name.clone()),
+                version: info.as_ref().and_then(|f| f.version.clone()),
+            }),
+        );
+        self.install_archive(done.path, Some(dl_id)).await
+    }
+
+    /// Install a downloaded archive as a standalone mod, then deploy.
+    pub async fn install_archive(self: &Arc<Self>, archive: PathBuf, download_id: Option<String>) -> Result<()> {
+        let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
+        let game_dir = self.game_dir().ok_or_else(|| anyhow!("{} installation not found", game.name()))?;
+        let entry = download_id.and_then(|id| self.snapshot().downloads.files.get(&id).cloned());
+        let mod_name = entry
+            .as_ref()
+            .and_then(|e| e.name.clone())
+            .unwrap_or_else(|| archive.file_stem().unwrap_or_default().to_string_lossy().to_string());
+        let staging = self.paths.staging(game.id());
+        std::fs::create_dir_all(&staging)?;
+        let folder = {
+            let s = self.snapshot();
+            crate::state::unique_folder(&s.game_state.mods, &staging, &mod_name)
+        };
+        self.set_activity(Some(format!("Installing {mod_name}…")));
+        let _permit = self.install_sem.clone().acquire_owned().await?;
+        let (g, a, f, n) = (game.clone(), archive.clone(), folder.clone(), mod_name.clone());
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::install::pipeline::install(&crate::install::pipeline::InstallRequest {
+                archive: &a,
+                game: g.as_ref(),
+                game_dir: &game_dir,
+                staging_root: &staging,
+                folder: &f,
+                mod_name: &n,
+                choices: None,
+                file_list: None,
+                unattended: false,
+            })
+        })
+        .await?;
+        self.set_activity(None);
+        let outcome = outcome?;
+        let mod_entry = crate::state::ModEntry {
+            id: folder.clone(),
+            name: mod_name.clone(),
+            version: entry.as_ref().and_then(|e| e.version.clone()),
+            mod_type: outcome.mod_type.clone(),
+            enabled: true,
+            installed_at: Utc::now(),
+            archive_name: archive.file_name().map(|n| n.to_string_lossy().to_string()),
+            archive_md5: entry.as_ref().and_then(|e| e.md5.clone()),
+            archive_size: entry.as_ref().map(|e| e.size),
+            nexus: entry.as_ref().and_then(|e| e.nexus.clone()),
+            collection: None,
+            tag: None,
+            author: None,
+            category: None,
+            installer: outcome.installer.clone(),
+            installer_choices: None,
+            patches: None,
+            file_list_hash: None,
+            file_overrides: Vec::new(),
+            rules: Vec::new(),
+            attributes: outcome.attributes.clone(),
+        };
+        self.mutate_persisted(|s| {
+            s.game_state.mods.insert(folder.clone(), mod_entry);
+        });
+        self.deploy_now().await?;
+        self.notify(Level::Success, format!("Installed {mod_name}"));
+        Ok(())
     }
 
     pub fn mods_by_collection(&self) -> BTreeMap<String, usize> {
