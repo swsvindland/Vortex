@@ -29,7 +29,18 @@ enum Command {
         /// Also install the collection's optional mods.
         #[arg(long)]
         optional: bool,
+        /// Which profile: auto (the collection's own profile, else a new one
+        /// if the curator recommends it, else the active one), current or new.
+        #[arg(long, default_value = "auto")]
+        profile: String,
     },
+    /// List the game's profiles.
+    Profiles,
+    /// Switch to a profile (by name or id) and deploy its mods.
+    SwitchProfile { profile: String },
+    /// Download a collection's manifest (no mods) and list what it needs and
+    /// what Vortex RS doesn't handle. A later install reuses the download.
+    Inspect { url: String },
     /// Deploy enabled mods into the game folder.
     Deploy,
     /// Remove everything this app deployed.
@@ -71,10 +82,42 @@ fn main() -> Result<()> {
             println!("{} mods", s.game_state.mods.len());
             Ok(())
         }
-        Command::Install { url, optional } => {
+        Command::Profiles => {
+            let s = engine.snapshot();
+            let gs = &s.game_state;
+            for p in gs.profiles_sorted() {
+                let collection = p
+                    .collection
+                    .as_ref()
+                    .map(|c| format!("  [{}]", gs.collections.get(c).map(|e| e.name.as_str()).unwrap_or(c)))
+                    .unwrap_or_default();
+                println!(
+                    "{} {:<40} {:>5} of {} mods enabled  id {}{collection}",
+                    if p.id == gs.active_profile { "*" } else { " " },
+                    p.name,
+                    gs.enabled_in(&p.id).len(),
+                    gs.mods.len(),
+                    p.id
+                );
+            }
+            Ok(())
+        }
+        Command::SwitchProfile { profile } => {
+            let id = engine.find_profile(&profile).ok_or_else(|| anyhow::anyhow!("no profile called \"{profile}\""))?;
+            engine.block_on(engine.switch_profile_async(&id))?;
+            engine.flush();
+            for n in &engine.snapshot().notifications {
+                println!("{}", n.text);
+            }
+            Ok(())
+        }
+        Command::Install { url, optional, profile } => {
+            let target = vortex_core::profiles::ProfileTarget::parse(&profile)
+                .ok_or_else(|| anyhow::anyhow!("--profile must be auto, current or new"))?;
             let started = Instant::now();
             let engine2 = engine.clone();
-            let handle = std::thread::spawn(move || engine2.block_on(engine2.install_collection_async(url, optional)));
+            let handle =
+                std::thread::spawn(move || engine2.block_on(engine2.install_collection_async(url, optional, target)));
             let mut last = String::new();
             while !handle.is_finished() {
                 std::thread::sleep(Duration::from_millis(500));
@@ -88,6 +131,12 @@ fn main() -> Result<()> {
             engine.flush();
             print_failures(&engine);
             result
+        }
+        Command::Inspect { url } => {
+            let report = engine.block_on(engine.inspect_collection(&url))?;
+            engine.flush();
+            print!("{report}");
+            Ok(())
         }
         Command::Deploy => {
             let s = engine.block_on(engine.deploy_now())?;

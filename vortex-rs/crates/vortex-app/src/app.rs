@@ -69,11 +69,13 @@ pub enum Page {
     Settings,
     Mods,
     Collections,
+    Profiles,
     Downloads,
 }
 
 impl Page {
-    pub const ORDER: [Page; 6] = [Page::Dashboard, Page::Mods, Page::Collections, Page::Downloads, Page::Games, Page::Settings];
+    pub const ORDER: [Page; 7] =
+        [Page::Dashboard, Page::Mods, Page::Collections, Page::Profiles, Page::Downloads, Page::Games, Page::Settings];
 
     /// For `--page <name>` on the command line.
     pub fn from_name(name: &str) -> Option<Page> {
@@ -84,7 +86,7 @@ impl Page {
     pub fn spine(self) -> Spine {
         match self {
             Page::Dashboard | Page::Games | Page::Settings => Spine::Home,
-            Page::Mods | Page::Collections => Spine::Game,
+            Page::Mods | Page::Collections | Page::Profiles => Spine::Game,
             Page::Downloads => Spine::Downloads,
         }
     }
@@ -121,6 +123,14 @@ pub struct MainView {
     pub api_key: Entity<InputState>,
     pub mod_search: Entity<InputState>,
     pub include_optional: bool,
+    /// Which profile a collection installed from the Collections page goes into.
+    pub collection_profile: vortex_core::profiles::ProfileTarget,
+
+    // Profiles page
+    pub profile_name: Entity<InputState>,
+    pub profile_dialog: Option<crate::pages::profiles::ProfileDialog>,
+    pub profile_copy_active: bool,
+    pub confirm_delete_profile: Option<String>,
 
     // Mods page
     pub mod_filter: crate::pages::mods::ModFilter,
@@ -165,6 +175,7 @@ impl MainView {
         });
         let api_key = cx.new(|cx| InputState::new(window, cx).placeholder("Paste your personal API key").masked(true));
         let mod_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search mods"));
+        let profile_name = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&collection_url, window, |this, _, ev: &InputEvent, window, cx| {
@@ -175,6 +186,11 @@ impl MainView {
         subs.push(cx.subscribe_in(&api_key, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.submit_api_key(window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&profile_name, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.submit_profile_dialog(cx);
             }
         }));
         subs.push(cx.subscribe_in(&mod_search, window, |_, _, ev: &InputEvent, _, cx| {
@@ -216,6 +232,11 @@ impl MainView {
             api_key,
             mod_search,
             include_optional: false,
+            collection_profile: Default::default(),
+            profile_name,
+            profile_dialog: None,
+            profile_copy_active: false,
+            confirm_delete_profile: None,
             mod_filter: Default::default(),
             mod_rows: Vec::new(),
             mod_rows_key: (u64::MAX, String::new(), Default::default()),
@@ -289,6 +310,7 @@ impl MainView {
         self.page = page;
         self.tray_open = false;
         self.account_menu_open = false;
+        self.confirm_delete_profile = None;
         if page == Page::Mods {
             window.focus(&self.list_focus, cx);
         }
@@ -307,7 +329,7 @@ impl MainView {
         }
         match vortex_core::nexus::nxm::parse_collection_reference(&url) {
             Ok((_, slug, _)) => {
-                self.engine.install_collection(url, self.include_optional);
+                self.engine.install_collection(url, self.include_optional, self.collection_profile);
                 self.collection_url.update(cx, |s, cx| s.set_value("", window, cx));
                 self.selected_collection = Some(slug);
                 self.page = Page::Collections;
@@ -552,14 +574,17 @@ impl MainView {
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let (title, user, logging_in) = {
+        let (title, user, logging_in, profile) = {
             let s = self.engine.snapshot();
             let title = match self.page.spine() {
                 Spine::Home => "Home".to_string(),
                 Spine::Downloads => "Downloads".to_string(),
                 Spine::Game => s.game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Game".into()),
             };
-            (title, s.user.clone(), s.logging_in)
+            let profile = (self.page.spine() == Spine::Game && s.game.is_some())
+                .then(|| s.game_state.active_profile().map(|p| p.name.clone()))
+                .flatten();
+            (title, s.user.clone(), s.logging_in, profile)
         };
         let collapsed = self.menu_collapsed;
 
@@ -580,7 +605,32 @@ impl MainView {
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_menu(cx))),
             )
-            .child(div().ml_2().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).truncate().child(title));
+            .child(div().ml_2().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).truncate().child(title))
+            .when_some(profile, |d, name| {
+                d.child(
+                    div()
+                        .id("profile-chip")
+                        .occlude()
+                        .ml_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .px_2()
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(p.stroke_weak)
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(p.text_subdued)
+                        .hover(|s| s.bg(p.surface_mid).text_color(p.text_strong))
+                        .child(icon("users").with_size(px(14.)))
+                        .child(div().max_w(px(240.)).truncate().child(name))
+                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Active profile").build(window, cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Profiles, window, cx))),
+                )
+            });
 
         let account: AnyElement = match &user {
             None => div()
@@ -682,9 +732,11 @@ impl MainView {
                 let s = self.engine.snapshot();
                 let mods = s.game_state.mods.len();
                 let running = s.installs.iter().filter(|i| i.stage.is_running()).count();
+                let profiles = s.game_state.profiles.len();
                 vec![
                     (Page::Mods, "puzzle", "Mods", Some(mods.to_string()).filter(|_| mods > 0)),
                     (Page::Collections, "library", "Collections", Some(format!("{running} installing")).filter(|_| running > 0)),
+                    (Page::Profiles, "users", "Profiles", Some(profiles.to_string()).filter(|_| profiles > 1)),
                 ]
             }
             Spine::Downloads => {
@@ -803,6 +855,7 @@ impl MainView {
             Page::Settings => self.render_settings(window, cx),
             Page::Mods => self.render_mods(window, cx),
             Page::Collections => self.render_collections(window, cx),
+            Page::Profiles => self.render_profiles(window, cx),
             Page::Downloads => self.render_downloads(window, cx),
         }
     }
@@ -1155,6 +1208,8 @@ impl Render for MainView {
                 this.login_open = false;
                 this.tray_open = false;
                 this.account_menu_open = false;
+                this.profile_dialog = None;
+                this.confirm_delete_profile = None;
                 this.confirm_remove = None;
                 cx.notify();
             }))
@@ -1197,6 +1252,7 @@ impl Render for MainView {
             .child(self.render_toasts(cx))
             .when(self.tray_open, |d| d.child(self.render_tray(cx)))
             .when(self.account_menu_open, |d| d.child(self.render_account_menu(cx)))
+            .when(self.profile_dialog.is_some(), |d| d.child(self.render_profile_dialog(cx)))
             .when(self.login_open, |d| d.child(self.render_login_dialog(cx)))
     }
 }

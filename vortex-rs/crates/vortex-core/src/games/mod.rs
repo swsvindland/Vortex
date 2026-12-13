@@ -62,6 +62,12 @@ pub trait GameSupport: Send + Sync {
     fn after_deploy(&self, _ctx: &DeployContext) -> Result<()> {
         Ok(())
     }
+    /// Files in the game folder (relative paths) that hold a profile's own
+    /// state, such as load orders. Each profile keeps its own copy: they are
+    /// saved when a profile is left and put back when it is activated.
+    fn profile_files(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// All supported games.

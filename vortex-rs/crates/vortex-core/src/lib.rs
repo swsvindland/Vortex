@@ -14,4 +14,5 @@ pub mod gamestore;
 pub mod install;
 pub mod ipc;
 pub mod nexus;
+pub mod profiles;
 pub mod state;

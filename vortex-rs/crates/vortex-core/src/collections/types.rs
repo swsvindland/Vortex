@@ -18,11 +18,36 @@ pub struct CollectionJson {
     pub mod_rules: Vec<CollectionModRule>,
     #[serde(default)]
     pub collection_config: Option<Value>,
-    /// File-based or generic load order (feature data), applied after deploy.
+    /// The primary load order (feature data), applied after deploy.
     #[serde(default)]
     pub load_order: Option<Value>,
+    /// The game's other load orders, `[{ id, entries }]`, next to `loadOrder`
+    /// (upstream `file_based_loadorder/collections/loadOrder.ts`).
+    #[serde(default)]
+    pub fb_load_orders: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl CollectionJson {
+    /// Every load order the collection carries, as one value: `loadOrder`
+    /// alone, or `{ loadOrder, fbLoadOrders }` when there are named ones.
+    pub fn load_orders(&self) -> Option<Value> {
+        let Some(named) = self.fb_load_orders.clone().filter(|v| !v.is_null()) else {
+            return self.load_order.clone();
+        };
+        let mut combined = match self.load_order.clone() {
+            // Already an object keyed by order: add the named ones beside them.
+            Some(Value::Object(object)) => object,
+            primary => {
+                let mut object = Map::new();
+                object.insert("loadOrder".into(), primary.unwrap_or_else(|| Value::Array(Vec::new())));
+                object
+            }
+        };
+        combined.entry("fbLoadOrders").or_insert(named);
+        Some(Value::Object(combined))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

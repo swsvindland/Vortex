@@ -15,14 +15,21 @@ Status: early. Supported today:
 - **Nexus Mods:** API key login, mod and collection downloads (Premium: automatic;
   free accounts: one click per file on the website, like Vortex).
 - **Collections:** full install (phases, bundled mods, FOMOD choices, file lists,
-  patches, file overrides, rules, load order).
+  patches, file overrides, rules, load order, including the archive and REDmod orders
+  upstream writes in `fbLoadOrders`). `vortex-cli inspect <url>` downloads a collection
+  without installing it and lists what it asks for that the port handles, what needs
+  you, and what it doesn't support.
+- **Profiles:** per game, like Vortex's: each has its own enabled mods and load order
+  files, and mods are installed once and shared. A collection whose curator
+  recommends it goes into a profile of its own (the Collections page and
+  `install --profile auto|new|current` choose).
 - **Mods:** hardlink deployment, enable/disable, remove, purge.
 - **Reuse:** matching archives in Vortex's own download folder are used instead of
   downloading them again.
 
 Not yet: the FOMOD and installer-prompt dialogs (collections replay their recorded
-choices; a mod installed by hand takes the defaults), profiles, other games, and the
-load order pages.
+choices; a mod installed by hand takes the defaults), other games, the load order
+pages, and per-profile game saves and settings.
 
 See [UPSTREAM.md](UPSTREAM.md) for how this maps to the TypeScript code and how it is
 kept in step with upstream.
@@ -50,8 +57,8 @@ cargo run --release -p vortex-cli -- --help
 Linux needs the usual GPUI dependencies (Vulkan, Wayland or X11 and xkbcommon
 development packages).
 
-`vortex-rs --page mods` (or `collections`, `downloads`, `dashboard`, `games`,
-`settings`) opens on that page. With `VORTEX_RS_DATA` pointing at a scratch folder
+`vortex-rs --page mods` (or `collections`, `profiles`, `downloads`, `dashboard`,
+`games`, `settings`) opens on that page. With `VORTEX_RS_DATA` pointing at a scratch folder
 whose `settings.json` sets `game_paths.cyberpunk2077` to a fake game folder (one file,
 `bin/x64/Cyberpunk2077.exe`), the app can be exercised without touching a real install.
 

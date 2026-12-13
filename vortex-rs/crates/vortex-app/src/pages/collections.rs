@@ -10,6 +10,7 @@ use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vortex_core::engine::{CollectionInstall, InstallStage, MemberStatus, MemberView};
+use vortex_core::profiles::ProfileTarget;
 
 use crate::app::MainView;
 use crate::pages::{page_body, page_header};
@@ -51,6 +52,36 @@ impl MainView {
         let p = palette();
         let tiles = self.collection_tiles();
         let logged_in = self.engine.snapshot().user.is_some();
+        let active_profile = self.engine.snapshot().game_state.active_profile().map(|p| p.name.clone()).unwrap_or_default();
+        let profile_choices = [
+            (ProfileTarget::Auto, "As the curator recommends".to_string()),
+            (ProfileTarget::New, "New profile".to_string()),
+            (ProfileTarget::Current, format!("Current profile ({active_profile})")),
+        ];
+        let profile_picker = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(div().text_size(px(12.)).text_color(p.text_subdued).mr_1().child("Install into"))
+            .children(profile_choices.into_iter().map(|(target, label)| {
+                let active = self.collection_profile == target;
+                div()
+                    .id(SharedString::from(format!("collection-profile-{target:?}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .text_color(if active { p.text_strong } else { p.text_subdued })
+                    .when(active, |d| d.bg(p.surface_high))
+                    .hover(|s| s.bg(p.surface_mid))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.collection_profile = target;
+                        cx.notify();
+                    }))
+            }));
 
         let add_panel = panel()
             .p_4()
@@ -91,10 +122,16 @@ impl MainView {
                                 cx.notify();
                             })),
                     )
+                    .child(profile_picker)
                     .when(!logged_in, |d| {
                         d.child(div().text_size(px(12.)).text_color(p.warning).child("Log in to Nexus Mods first (top right)."))
                     }),
-            );
+            )
+            .when(self.collection_profile == ProfileTarget::Auto, |d| {
+                d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(
+                    "A collection goes into the profile made for it if there is one, else into a new profile when its curator recommends one, else into the current profile.",
+                ))
+            });
 
         let grid = if tiles.is_empty() {
             div()
@@ -300,7 +337,12 @@ impl MainView {
                     let rev = revision;
                     let domain = domain.clone();
                     move |this, _: &ClickEvent, _, cx| {
-                        this.engine.install_collection(format!("nxm://{domain}/collections/{slug}/revisions/{rev}"), this.include_optional);
+                        // Auto: back into the profile it was started in, if it got one.
+                        this.engine.install_collection(
+                            format!("nxm://{domain}/collections/{slug}/revisions/{rev}"),
+                            this.include_optional,
+                            ProfileTarget::Auto,
+                        );
                         cx.notify();
                     }
                 })))

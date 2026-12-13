@@ -5,7 +5,7 @@
 //! stalls with thousands of mods. Here state is plain structs saved as JSON
 //! files (atomically, off the UI thread), one file per concern.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -49,6 +49,10 @@ impl AppPaths {
     }
     pub fn deployment_manifest(&self, game: &str) -> PathBuf {
         self.game_root(game).join("deployment.json")
+    }
+    /// Per-profile copies of the game's load order files.
+    pub fn profile_dir(&self, game: &str, profile: &str) -> PathBuf {
+        self.game_root(game).join("profiles").join(profile)
     }
     pub fn downloads(&self, game: &str) -> PathBuf {
         self.root.join("downloads").join(game)
@@ -227,16 +231,41 @@ pub struct CollectionEntry {
     pub load_order: Option<Value>,
 }
 
+/// A named set of enabled mods (upstream `IProfile`). Mods themselves are
+/// shared by every profile of a game; only which ones are enabled differs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_activated: Option<DateTime<Utc>>,
+    /// Ids of the mods enabled in this profile. Only current while the
+    /// profile is inactive: for the active profile `ModEntry::enabled` is the
+    /// truth, and it is copied back here when another profile is activated.
+    #[serde(default)]
+    pub enabled: BTreeSet<String>,
+    /// Slug of the collection this profile was made for; its load order applies.
+    #[serde(default)]
+    pub collection: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameState {
     pub mods: BTreeMap<String, ModEntry>,
     pub collections: BTreeMap<String, CollectionEntry>,
+    pub profiles: BTreeMap<String, Profile>,
+    /// Id of the active profile.
+    pub active_profile: String,
 }
+
+/// Id of the profile every game starts with (state from before profiles moves into it).
+pub const DEFAULT_PROFILE_ID: &str = "default";
 
 impl GameState {
     pub fn load(paths: &AppPaths, game: &str) -> Self {
-        match read_json(&paths.game_state(game)) {
+        let mut state = match read_json(&paths.game_state(game)) {
             Ok(Some(s)) => s,
             Ok(None) => Self::default(),
             Err(e) => {
@@ -245,10 +274,163 @@ impl GameState {
                 let _ = std::fs::copy(&p, p.with_extension("json.corrupt"));
                 Self::default()
             }
-        }
+        };
+        state.ensure_profiles();
+        state
     }
     pub fn save(&self, paths: &AppPaths, game: &str) -> Result<()> {
         write_json_atomic(&paths.game_state(game), self)
+    }
+
+    /// There is always an active profile: a "Default" one holding whatever
+    /// is enabled now is made the first time (also for state from before profiles).
+    pub fn ensure_profiles(&mut self) {
+        if self.profiles.is_empty() {
+            let enabled = self.mods.values().filter(|m| m.enabled).map(|m| m.id.clone()).collect();
+            self.profiles.insert(
+                DEFAULT_PROFILE_ID.to_string(),
+                Profile {
+                    id: DEFAULT_PROFILE_ID.to_string(),
+                    name: "Default".to_string(),
+                    created_at: Utc::now(),
+                    last_activated: Some(Utc::now()),
+                    enabled,
+                    collection: None,
+                },
+            );
+        }
+        if !self.profiles.contains_key(&self.active_profile) {
+            // Most recently used, as there is no way to know what was enabled.
+            let id = self.profiles.values().max_by_key(|p| p.last_activated).map(|p| p.id.clone()).unwrap_or_default();
+            self.active_profile = id;
+            let enabled = self.profiles[&self.active_profile].enabled.clone();
+            for m in self.mods.values_mut() {
+                m.enabled = enabled.contains(&m.id);
+            }
+        }
+    }
+
+    pub fn active_profile(&self) -> Option<&Profile> {
+        self.profiles.get(&self.active_profile)
+    }
+
+    /// Mods enabled in a profile, whether or not it is the active one.
+    pub fn enabled_in(&self, profile_id: &str) -> BTreeSet<String> {
+        if profile_id == self.active_profile {
+            return self.mods.values().filter(|m| m.enabled).map(|m| m.id.clone()).collect();
+        }
+        self.profiles
+            .get(profile_id)
+            .map(|p| p.enabled.iter().filter(|id| self.mods.contains_key(*id)).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Profiles sorted for display: the active one first, then by name.
+    pub fn profiles_sorted(&self) -> Vec<&Profile> {
+        let mut v: Vec<&Profile> = self.profiles.values().collect();
+        v.sort_by(|a, b| {
+            (b.id == self.active_profile)
+                .cmp(&(a.id == self.active_profile))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        v
+    }
+
+    /// Make `id` the active profile: remember what the current one has
+    /// enabled, then enable exactly the new one's mods. `Ok(false)` when it
+    /// already was active.
+    pub fn switch_profile(&mut self, id: &str) -> Result<bool> {
+        if id == self.active_profile {
+            return Ok(false);
+        }
+        let Some(target) = self.profiles.get(id) else { anyhow::bail!("There is no profile with id {id}") };
+        let enabled = target.enabled.clone();
+        let current = self.enabled_in(&self.active_profile.clone());
+        if let Some(p) = self.profiles.get_mut(&self.active_profile) {
+            p.enabled = current;
+        }
+        for m in self.mods.values_mut() {
+            m.enabled = enabled.contains(&m.id);
+        }
+        self.active_profile = id.to_string();
+        if let Some(p) = self.profiles.get_mut(id) {
+            p.last_activated = Some(Utc::now());
+            // Stale ids (removed mods) are dropped; `enabled_in` is the truth from now on.
+            p.enabled.clear();
+        }
+        Ok(true)
+    }
+
+    /// `wanted`, or `wanted (2)`, `wanted (3)`… if a profile already has the name.
+    pub fn unique_profile_name(&self, wanted: &str, except: Option<&str>) -> String {
+        let base = wanted.trim();
+        let base = if base.is_empty() { "Profile" } else { base };
+        let taken =
+            |n: &str| self.profiles.values().any(|p| Some(p.id.as_str()) != except && p.name.eq_ignore_ascii_case(n));
+        let mut name = base.to_string();
+        let mut i = 1;
+        while taken(&name) {
+            i += 1;
+            name = format!("{base} ({i})");
+        }
+        name
+    }
+
+    /// Add a profile (not activated). It starts with the mods enabled in
+    /// `copy_from`, or none. Returns its id.
+    pub fn create_profile(&mut self, name: &str, copy_from: Option<&str>, collection: Option<String>) -> String {
+        let mut id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        while self.profiles.contains_key(&id) {
+            id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        }
+        let enabled = copy_from.map(|from| self.enabled_in(from)).unwrap_or_default();
+        let name = self.unique_profile_name(name, None);
+        self.profiles.insert(
+            id.clone(),
+            Profile { id: id.clone(), name, created_at: Utc::now(), last_activated: None, enabled, collection },
+        );
+        id
+    }
+
+    pub fn rename_profile(&mut self, id: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("A profile needs a name");
+        }
+        if self.unique_profile_name(name, Some(id)) != name {
+            anyhow::bail!("There already is a profile called \"{name}\"");
+        }
+        let Some(p) = self.profiles.get_mut(id) else { anyhow::bail!("There is no profile with id {id}") };
+        p.name = name.to_string();
+        Ok(())
+    }
+
+    pub fn remove_profile(&mut self, id: &str) -> Result<Profile> {
+        if id == self.active_profile {
+            anyhow::bail!("Switch to another profile before deleting this one");
+        }
+        self.profiles.remove(id).ok_or_else(|| anyhow::anyhow!("There is no profile with id {id}"))
+    }
+
+    /// A mod was removed: no profile enables it any more.
+    pub fn forget_mod(&mut self, mod_id: &str) {
+        for p in self.profiles.values_mut() {
+            p.enabled.remove(mod_id);
+        }
+    }
+
+    /// The collection load order to apply: the one of the collection the
+    /// active profile was made for, else of the most recently installed
+    /// collection that has mods enabled in it.
+    pub fn collection_load_order(&self) -> Option<Value> {
+        if let Some(c) = self.active_profile().and_then(|p| p.collection.as_ref()).and_then(|slug| self.collections.get(slug)) {
+            return c.load_order.clone();
+        }
+        self.collections
+            .values()
+            .filter(|c| self.mods.values().any(|m| m.enabled && m.collection.as_deref() == Some(c.slug.as_str())))
+            .max_by_key(|c| c.installed_at)
+            .and_then(|c| c.load_order.clone())
     }
 }
 
@@ -312,4 +494,117 @@ pub fn unique_folder(existing: &BTreeMap<String, ModEntry>, staging: &Path, want
         name = format!("{base} ({n})");
     }
     name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mod_entry(id: &str, enabled: bool, collection: Option<&str>) -> ModEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "enabled": enabled, "installed_at": Utc::now(), "collection": collection
+        }))
+        .unwrap()
+    }
+
+    fn collection(slug: &str, installed_at: DateTime<Utc>, order: &str) -> CollectionEntry {
+        serde_json::from_value(serde_json::json!({
+            "slug": slug, "name": slug, "revision": 1, "folder": slug, "installed_at": installed_at,
+            "required": 1, "optional": 0, "load_order": [ { "id": order } ]
+        }))
+        .unwrap()
+    }
+
+    /// State saved before profiles existed.
+    fn legacy() -> GameState {
+        let json = serde_json::json!({ "mods": {
+            "a": mod_entry("a", true, None), "b": mod_entry("b", false, None), "c": mod_entry("c", true, None)
+        } });
+        let mut s: GameState = serde_json::from_value(json).unwrap();
+        s.ensure_profiles();
+        s
+    }
+
+    fn enabled(s: &GameState) -> Vec<&str> {
+        s.mods.values().filter(|m| m.enabled).map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn state_from_before_profiles_becomes_the_default_profile() {
+        let s = legacy();
+        assert_eq!(s.active_profile, DEFAULT_PROFILE_ID);
+        assert_eq!(s.profiles[DEFAULT_PROFILE_ID].name, "Default");
+        assert_eq!(enabled(&s), ["a", "c"], "nothing changes for the user");
+        assert_eq!(s.enabled_in(DEFAULT_PROFILE_ID), BTreeSet::from(["a".to_string(), "c".to_string()]));
+    }
+
+    #[test]
+    fn switching_swaps_enabled_mods_both_ways() {
+        let mut s = legacy();
+        let empty = s.create_profile("Empty", None, None);
+        let copy = s.create_profile("Copy", Some(DEFAULT_PROFILE_ID), None);
+        assert_eq!(s.enabled_in(&copy).len(), 2);
+
+        assert!(s.switch_profile(&empty).unwrap());
+        assert_eq!(enabled(&s), Vec::<&str>::new());
+        s.mods.get_mut("b").unwrap().enabled = true; // enable a mod in "Empty"
+        assert!(!s.switch_profile(&empty).unwrap(), "already active");
+
+        s.switch_profile(DEFAULT_PROFILE_ID).unwrap();
+        assert_eq!(enabled(&s), ["a", "c"]);
+        assert_eq!(s.enabled_in(&empty), BTreeSet::from(["b".to_string()]));
+
+        s.switch_profile(&empty).unwrap();
+        assert_eq!(enabled(&s), ["b"]);
+        assert!(s.switch_profile("nope").is_err());
+    }
+
+    #[test]
+    fn names_ids_and_removal() {
+        let mut s = legacy();
+        let a = s.create_profile("Night City", None, None);
+        let b = s.create_profile("night city", None, None);
+        assert_eq!(s.profiles[&b].name, "night city (2)");
+        assert!(s.rename_profile(&b, "NIGHT CITY").is_err(), "names are unique, case ignored");
+        assert!(s.rename_profile(&b, "  ").is_err());
+        s.rename_profile(&b, "Afterlife").unwrap();
+        assert_eq!(s.profiles_sorted()[0].id, DEFAULT_PROFILE_ID, "active first");
+
+        assert!(s.remove_profile(DEFAULT_PROFILE_ID).is_err(), "not the active one");
+        s.switch_profile(&a).unwrap();
+        s.remove_profile(DEFAULT_PROFILE_ID).unwrap();
+        assert_eq!(s.profiles.len(), 2);
+    }
+
+    #[test]
+    fn removed_mods_leave_every_profile() {
+        let mut s = legacy();
+        let other = s.create_profile("Other", Some(DEFAULT_PROFILE_ID), None);
+        s.mods.remove("a");
+        s.forget_mod("a");
+        assert!(!s.profiles[&other].enabled.contains("a"));
+        assert_eq!(s.enabled_in(&other), BTreeSet::from(["c".to_string()]));
+    }
+
+    #[test]
+    fn load_order_follows_the_active_profile() {
+        let mut s = legacy();
+        let old = Utc::now() - chrono::Duration::days(1);
+        s.collections.insert("x".into(), collection("x", old, "x.archive"));
+        s.collections.insert("y".into(), collection("y", Utc::now(), "y.archive"));
+        s.mods.insert("mx".into(), mod_entry("mx", true, Some("x")));
+        s.mods.insert("my".into(), mod_entry("my", false, Some("y")));
+        let order = |s: &GameState| s.collection_load_order().map(|v| v[0]["id"].as_str().unwrap().to_string());
+
+        // Default has only x's mod enabled: x's order, though y is newer.
+        assert_eq!(order(&s).as_deref(), Some("x.archive"));
+        // A profile made for y uses y's order whatever is enabled.
+        let py = s.create_profile("Y", None, Some("y".into()));
+        s.switch_profile(&py).unwrap();
+        assert_eq!(order(&s).as_deref(), Some("y.archive"));
+        // A profile without a collection and nothing enabled has none.
+        let none = s.create_profile("None", None, None);
+        s.switch_profile(&none).unwrap();
+        assert_eq!(order(&s), None);
+    }
 }

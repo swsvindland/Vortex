@@ -435,6 +435,36 @@ mod tests {
         );
     }
 
+    /// Upstream exports the named orders beside `loadOrder`, not inside it
+    /// (NCR - CORE 2.5: an empty `loadOrder` and 299 archives in `fbLoadOrders`).
+    #[test]
+    fn reads_named_orders_next_to_load_order_in_a_manifest() {
+        let manifest: crate::collections::types::CollectionJson = serde_json::from_value(json!({
+            "info": { "name": "T", "domainName": "cyberpunk2077" },
+            "loadOrder": [],
+            "fbLoadOrders": [
+                { "id": "cyberpunk2077-archive", "entries": [
+                    { "id": "! b.archive", "name": "! b.archive", "enabled": true },
+                    { "id": "a.archive", "name": "a.archive", "enabled": true }
+                ] },
+                { "id": "cyberpunk2077-redmod", "entries": [] }
+            ]
+        }))
+        .unwrap();
+        assert!(manifest.extra.is_empty(), "fbLoadOrders is a known key");
+        let orders = CollectionOrders::parse(&manifest.load_orders().unwrap());
+        assert_eq!(orders.archives, Some(strings(&["! b.archive", "a.archive"])));
+        assert_eq!(orders.redmods, Some(Vec::new()));
+
+        // Without named orders the primary one is used as it is.
+        let plain: crate::collections::types::CollectionJson = serde_json::from_value(json!({
+            "info": { "name": "T", "domainName": "cyberpunk2077" },
+            "loadOrder": [{ "id": "a.archive", "enabled": true }]
+        }))
+        .unwrap();
+        assert_eq!(plain.load_orders(), Some(json!([{ "id": "a.archive", "enabled": true }])));
+    }
+
     #[test]
     fn redmod_order() {
         let redmods: Vec<DeployedRedmod> = ["c", "a", "b"]

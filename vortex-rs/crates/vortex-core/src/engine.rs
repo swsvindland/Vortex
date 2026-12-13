@@ -515,7 +515,10 @@ impl Engine {
         let this = self.clone();
         self.spawn(async move {
             let game = this.game().ok_or_else(|| anyhow!("no game"))?;
-            this.mutate_persisted(|s| s.game_state.mods.remove(&id));
+            this.mutate_persisted(|s| {
+                s.game_state.mods.remove(&id);
+                s.game_state.forget_mod(&id);
+            });
             // Undeploy its files first, then delete the staging folder.
             this.deploy_now().await?;
             let staging = this.paths.staging(game.id()).join(&id);
@@ -569,8 +572,7 @@ impl Engine {
         self.mutate(|s| s.deploying = true);
         let (mods, load_order) = {
             let s = self.snapshot();
-            let lo = s.game_state.collections.values().filter_map(|c| c.load_order.clone()).next_back();
-            (s.game_state.mods.clone(), lo)
+            (s.game_state.mods.clone(), s.game_state.collection_load_order())
         };
         let staging = self.paths.staging(game.id());
         let manifest = self.paths.deployment_manifest(game.id());
@@ -711,7 +713,9 @@ impl Engine {
             }
         };
         match parsed.kind {
-            crate::nexus::nxm::NxmKind::Collection { .. } => self.install_collection(url.to_string(), false),
+            crate::nexus::nxm::NxmKind::Collection { .. } => {
+                self.install_collection(url.to_string(), false, crate::profiles::ProfileTarget::Auto)
+            }
             crate::nexus::nxm::NxmKind::Mod { mod_id, file_id } => {
                 let auth = parsed.key.clone().zip(parsed.expires);
                 if let Some(auth) = auth.clone() {

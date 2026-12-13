@@ -66,6 +66,12 @@ impl GameSupport for Cyberpunk2077 {
         Vec::new()
     }
 
+    /// The archive modlist and the REDmod modlist: upstream keeps both load
+    /// orders per profile, and the port reads them back from these files.
+    fn profile_files(&self) -> &'static [&'static str] {
+        &["archive/pc/mod/modlist.txt", "V2077/modlist.txt"]
+    }
+
     /// Upstream writes the archive modlist whenever its load order changes,
     /// and runs the REDmod deploy on game launch (or from the REDdeploy tool).
     /// Without load order state or launch hooks, both happen here, after
@@ -109,6 +115,20 @@ mod tests {
 
     use super::*;
     use crate::games::DeployedMod;
+
+    /// Profile files are the very files the load order code reads and writes.
+    #[test]
+    fn profile_files_are_the_load_order_files() {
+        let game = std::path::Path::new("G");
+        let files: Vec<std::path::PathBuf> = Cyberpunk2077.profile_files().iter().map(|f| game.join(f)).collect();
+        assert_eq!(
+            files,
+            [
+                game.join(layouts::ARCHIVE_MOD_CANONICAL_PREFIX).join("modlist.txt"),
+                redmod_deploy::mod_list_path(game),
+            ]
+        );
+    }
 
     #[test]
     fn game_definition() {

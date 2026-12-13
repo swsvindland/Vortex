@@ -5,6 +5,7 @@ pub mod dashboard;
 pub mod downloads;
 pub mod games;
 pub mod mods;
+pub mod profiles;
 pub mod settings;
 
 use gpui_kit::component::Sizable as _;

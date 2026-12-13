@@ -29,6 +29,7 @@ use crate::engine::{CollectionInstall, Engine, InstallStage, Level, MemberStatus
 use crate::games::GameSupport;
 use crate::install::pipeline::{InstallRequest, install};
 use crate::nexus::nxm::parse_collection_reference;
+use crate::profiles::ProfileTarget;
 use crate::state::{CollectionEntry, DownloadEntry, DownloadOrigin, ModEntry, ModRule, NexusRef, RuleKind};
 
 const REVISION_QUERY: &str = r#"
@@ -144,9 +145,9 @@ impl Ctx {
 
 impl Engine {
     /// Install a collection from a website URL or nxm:// link.
-    pub fn install_collection(self: &Arc<Self>, input: String, include_optional: bool) {
+    pub fn install_collection(self: &Arc<Self>, input: String, include_optional: bool, target: ProfileTarget) {
         let this = self.clone();
-        self.spawn(async move { this.install_collection_async(input, include_optional).await });
+        self.spawn(async move { this.install_collection_async(input, include_optional, target).await });
     }
 
     pub fn cancel_collection_install(&self, slug: &str) {
@@ -165,7 +166,12 @@ impl Engine {
         }
     }
 
-    pub async fn install_collection_async(self: &Arc<Self>, input: String, include_optional: bool) -> Result<()> {
+    pub async fn install_collection_async(
+        self: &Arc<Self>,
+        input: String,
+        include_optional: bool,
+        target: ProfileTarget,
+    ) -> Result<()> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
         let game_dir = self
             .game_dir()
@@ -203,7 +209,9 @@ impl Engine {
             None => self.nexus.validate().await.map(|u| u.is_premium).unwrap_or(false),
         };
         let started = Instant::now();
-        let result = self.run_collection(game, game_dir, domain, slug.clone(), revision, include_optional, cancel.clone(), premium).await;
+        let result = self
+            .run_collection(game, game_dir, domain, slug.clone(), revision, include_optional, target, cancel.clone(), premium)
+            .await;
         let was_cancelled = cancel.load(Ordering::Relaxed);
         self.mutate(|s| {
             if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
@@ -236,6 +244,7 @@ impl Engine {
         slug: String,
         revision: Option<u32>,
         include_optional: bool,
+        target: ProfileTarget,
         cancel: Arc<AtomicBool>,
         premium: bool,
     ) -> Result<()> {
@@ -248,6 +257,30 @@ impl Engine {
                 game_dir.display()
             );
         }
+        let (meta, collection_folder, folder_name) = self.fetch_collection(game.id(), &slug, revision).await?;
+
+        // The profile goes first: mods this install enables are enabled in it.
+        let recommends_new = fs::read(collection_folder.join("collection.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.pointer("/collectionConfig/recommendNewProfile").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        let name = if meta.name.is_empty() { slug.clone() } else { meta.name.clone() };
+        self.profile_for_collection(&slug, &name, target, recommends_new).await?;
+
+        self.install_from_folder(game, game_dir, domain, meta, collection_folder, folder_name, include_optional, cancel, premium)
+            .await
+    }
+
+    /// Resolve a collection revision and unpack its archive into staging
+    /// (`collection-<slug>-rev<n>`), reusing what an earlier fetch left there.
+    pub(crate) async fn fetch_collection(
+        self: &Arc<Self>,
+        game_id: &str,
+        slug: &str,
+        revision: Option<u32>,
+    ) -> Result<(CollectionMeta, PathBuf, String)> {
+        let slug = slug.to_string();
         // 1. Resolve the revision.
         let rev: RevisionGql = self
             .nexus
@@ -270,7 +303,7 @@ impl Engine {
         });
 
         // 2. The collection archive (reuse if we already have this revision).
-        let staging_root = self.paths.staging(game.id());
+        let staging_root = self.paths.staging(game_id);
         let folder_name = format!("collection-{slug}-rev{rev_no}");
         let collection_folder = staging_root.join(&folder_name);
         let manifest_path = collection_folder.join("collection.json");
@@ -290,7 +323,7 @@ impl Engine {
                     let urls: Vec<String> = links.into_iter().map(|l| l.uri).collect();
                     let (dl_id, progress) =
                         self.register_active_download(&format!("{} (collection)", rev.collection.name), Some(&slug));
-                    let dest = self.paths.downloads(game.id());
+                    let dest = self.paths.downloads(game_id);
                     let res = self.downloader.download(&urls, &dest, Some(&format!("{slug}-{rev_no}.7z")), progress).await;
                     let done = match res {
                         Ok(f) => f,
@@ -326,8 +359,7 @@ impl Engine {
             summary: rev.collection.summary.clone(),
             tile_image: rev.collection.tile_image.as_ref().and_then(|t| t.url.clone()),
         };
-        self.install_from_folder(game, game_dir, domain, meta, collection_folder, folder_name, include_optional, cancel, premium)
-            .await
+        Ok((meta, collection_folder, folder_name))
     }
 
     /// Install an unpacked collection (`collection.json`, `bundled/`, `patches/`).
@@ -416,7 +448,7 @@ impl Engine {
                     required,
                     optional,
                     failed: Vec::new(),
-                    load_order: collection.load_order.clone(),
+                    load_order: collection.load_orders(),
                 },
             );
         });
@@ -1294,6 +1326,107 @@ mod tests {
         assert!(a.rules.iter().any(|r| r.kind == RuleKind::After && r.target == c.id), "rule applied: {:?}", a.rules);
         assert_eq!(c.file_overrides, vec!["engine/config/platform/pc/c.ini".to_string()]);
         assert!(s.game_state.collections["test"].completed_at.is_some());
+    }
+
+    /// Two collections in two profiles, offline: the second goes into a new
+    /// profile, switching swaps what is enabled and what is deployed, and
+    /// installing the second again reuses its profile.
+    #[test]
+    fn collections_in_their_own_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let game_dir = tmp.path().join("game");
+        write(&game_dir.join("bin/x64/Cyberpunk2077.exe"), b"exe");
+        let paths = AppPaths { root: root.clone() };
+        let mut settings = Settings::default();
+        settings.active_game = Some("cyberpunk2077".into());
+        settings.game_paths.insert("cyberpunk2077".into(), game_dir.clone());
+        settings.reuse_vortex_downloads = false;
+        fs::create_dir_all(&root).unwrap();
+        settings.save(&paths).unwrap();
+        let engine = Engine::with_paths(paths.clone()).unwrap();
+        assert_eq!(engine.game_dir().as_deref(), Some(game_dir.as_path()), "must never touch the real game");
+
+        // One bundled archive mod per collection.
+        let install = |slug: &str, mod_name: &str, archive: &str, load_order: serde_json::Value| {
+            let folder_name = format!("collection-{slug}-rev1");
+            let cfolder = paths.staging("cyberpunk2077").join(&folder_name);
+            write(&cfolder.join(format!("bundled/{mod_name}/archive/pc/mod/{archive}")), slug.as_bytes());
+            let manifest = json!({
+                "info": { "author": "tester", "name": slug, "domainName": "cyberpunk2077" },
+                "mods": [ { "name": mod_name, "version": "1", "domainName": "cyberpunk2077",
+                            "source": { "type": "bundle", "fileExpression": mod_name, "tag": slug } } ],
+                "loadOrder": [],
+                "fbLoadOrders": [ { "id": "cyberpunk2077-archive", "entries": load_order } ]
+            });
+            write(&cfolder.join("collection.json"), serde_json::to_vec_pretty(&manifest).unwrap().as_slice());
+            let meta = CollectionMeta {
+                slug: slug.into(),
+                revision: 1,
+                name: slug.into(),
+                author: "tester".into(),
+                summary: None,
+                tile_image: None,
+            };
+            let (e, game, dir) = (engine.clone(), engine.game().unwrap(), game_dir.clone());
+            let cancel = Arc::new(AtomicBool::new(false));
+            engine
+                .block_on(async move {
+                    e.install_from_folder(game, dir, "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true).await
+                })
+                .unwrap();
+        };
+        let deployed = |archive: &str| game_dir.join("archive/pc/mod").join(archive).is_file();
+        let enabled_names = || {
+            let s = engine.snapshot();
+            let mut v: Vec<String> = s.game_state.mods.values().filter(|m| m.enabled).map(|m| m.name.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // Existing state lands in the Default profile.
+        assert_eq!(engine.snapshot().game_state.active_profile, crate::state::DEFAULT_PROFILE_ID);
+        install("alpha", "Mod A", "a.archive", json!([ { "id": "a.archive" } ]));
+        assert!(deployed("a.archive"));
+
+        // Beta into a new profile: Alpha's mod is disabled there and undeployed.
+        let e = engine.clone();
+        let switched = engine
+            .block_on(async move { e.profile_for_collection("beta", "Beta", ProfileTarget::New, false).await })
+            .unwrap();
+        assert_eq!(switched.as_deref(), Some("Beta"));
+        install("beta", "Mod B", "b.archive", json!([ { "id": "b.archive" } ]));
+        assert_eq!(enabled_names(), ["Mod B"]);
+        assert!(deployed("b.archive") && !deployed("a.archive"));
+        {
+            let s = engine.snapshot();
+            let active = s.game_state.active_profile().unwrap();
+            assert_eq!(active.collection.as_deref(), Some("beta"));
+            let lo = s.game_state.collection_load_order().unwrap();
+            assert_eq!(lo.pointer("/fbLoadOrders/0/entries/0/id"), Some(&json!("b.archive")), "beta's own load order: {lo}");
+        }
+
+        // Back to Default: Alpha again, Beta gone from the game folder.
+        let e = engine.clone();
+        engine.block_on(async move { e.switch_profile_async(crate::state::DEFAULT_PROFILE_ID).await }).unwrap();
+        assert_eq!(enabled_names(), ["Mod A"]);
+        assert!(deployed("a.archive") && !deployed("b.archive"));
+
+        // Installing Beta again (Auto) goes back into Beta's profile, not a third one.
+        let e = engine.clone();
+        let switched = engine
+            .block_on(async move { e.profile_for_collection("beta", "Beta", ProfileTarget::Auto, false).await })
+            .unwrap();
+        assert_eq!(switched.as_deref(), Some("Beta"));
+        assert_eq!(engine.snapshot().game_state.profiles.len(), 2);
+        assert_eq!(enabled_names(), ["Mod B"]);
+
+        // Profiles survive a restart.
+        engine.flush();
+        let reloaded = crate::state::GameState::load(&paths, "cyberpunk2077");
+        assert_eq!(reloaded.profiles.len(), 2);
+        assert_eq!(reloaded.active_profile().unwrap().name, "Beta");
+        assert_eq!(reloaded.enabled_in(crate::state::DEFAULT_PROFILE_ID).len(), 1);
     }
 
     #[test]
