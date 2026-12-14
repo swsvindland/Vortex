@@ -19,8 +19,13 @@ impl MainView {
 
         let cards = games.into_iter().map(|(id, name)| {
             let managed = current.as_ref().filter(|g| g.id == id);
-            let dir = managed.and_then(|g| g.dir.clone());
+            // Every game's own location, managed or not (upstream's picker
+            // lists discovered games apart from undiscovered ones).
+            let location = self.engine.locate_game(&id);
+            let dir = managed.and_then(|g| g.dir.clone()).or(location.dir);
+            let store = managed.and_then(|g| g.store.clone()).or(location.store);
             let id_manage = id.clone();
+            let id_browse = id.clone();
             panel()
                 .w(px(420.))
                 .p_4()
@@ -37,7 +42,7 @@ impl MainView {
                         .when(managed.is_some(), |d| d.child(pill("Managed", p.success_weak, p.text_strong))),
                 )
                 .child(label_value("Folder", dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "Not found".into())))
-                .when_some(managed.and_then(|g| g.store.clone()), |d, s| d.child(label_value("Store", format!("{s:?}"))))
+                .when_some(store, |d, s| d.child(label_value("Store", format!("{s:?}"))))
                 .child(
                     div()
                         .flex()
@@ -58,10 +63,16 @@ impl MainView {
                                 .outline()
                                 .icon(IconName::FolderOpen)
                                 .label("Set game folder…")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_game_folder(cx))),
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_game_folder_for(id_browse.clone(), cx))),
                         )
                         .when_some(dir, |d, dir| {
-                            d.child(Button::new("open-game-dir").small().ghost().label("Open").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&dir, cx))))
+                            d.child(
+                                Button::new(SharedString::from(format!("open-{id}")))
+                                    .small()
+                                    .ghost()
+                                    .label("Open")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&dir, cx))),
+                            )
                         }),
                 )
         });
@@ -75,16 +86,17 @@ impl MainView {
             .into_any_element()
     }
 
-    pub fn pick_game_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn pick_game_folder_for(&mut self, id: String, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use this folder".into()) });
         let engine = self.engine.clone();
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok(Some(mut paths))) = rx.await {
-                if let Some(dir) = paths.pop() {
-                    if let Err(e) = engine.set_game_dir(dir) {
-                        engine.notify(Level::Error, format!("{e:#}"));
-                    }
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(dir) = paths.pop()
+            {
+                if let Err(e) = engine.set_game_dir_for(&id, dir) {
+                    engine.notify(Level::Error, format!("{e:#}"));
                 }
+                let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
         .detach();

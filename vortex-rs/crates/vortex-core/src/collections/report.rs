@@ -227,8 +227,8 @@ pub fn analyze(c: &CollectionJson) -> CollectionReport {
     // Profile recommendation.
     if c.collection_config.as_ref().and_then(|v| v.get("recommendNewProfile")).and_then(Value::as_bool) == Some(true) {
         add(
-            Severity::Unsupported,
-            "The curator recommends installing into a new profile; Vortex RS has no profiles yet".to_string(),
+            Severity::Info,
+            "The curator recommends installing into a new profile (the install dialog preselects one)".to_string(),
         );
     }
 
@@ -428,7 +428,7 @@ mod tests {
         assert!(has(Severity::Unsupported, "provides (1)"), "{r}");
         assert!(has(Severity::Info, "Load order: main (1 entry, 1 archive)"), "{r}");
         assert!(has(Severity::Unsupported, "Tools the curator set up (1) are ignored: REDprelauncher"), "{r}");
-        assert!(has(Severity::Unsupported, "no profiles yet"), "{r}");
-        assert_eq!(r.unsupported().count(), 3, "{r}");
+        assert!(has(Severity::Info, "recommends installing into a new profile"), "{r}");
+        assert_eq!(r.unsupported().count(), 2, "{r}");
     }
 }

@@ -84,6 +84,28 @@ pub struct InstallContext<'a> {
     /// No user is available to answer questions: installers must pick their
     /// documented default instead of prompting. Collection installs are unattended.
     pub unattended: bool,
+    /// Shows the FOMOD installer dialog. Without one, FOMODs install with the
+    /// recorded choices or the defaults.
+    pub prompt: Option<&'a dyn FomodPrompt>,
+}
+
+/// Asks the user through the FOMOD installer dialog.
+pub trait FomodPrompt: Send + Sync {
+    /// Show `dialog` for `mod_name` and wait for the answer: the choices made,
+    /// or `None` when the user cancelled.
+    fn ask(&self, mod_name: &str, dialog: fomod::FomodDialog) -> Option<FomodChoices>;
+}
+
+/// The user cancelled the install (upstream `UserCanceled`): not reported as an error.
+#[derive(Debug, thiserror::Error)]
+#[error("installation cancelled")]
+pub struct Cancelled;
+
+impl Cancelled {
+    /// Does `error` come from a cancelled install?
+    pub fn caused(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Cancelled>())
+    }
 }
 
 /// Result of an installer's support test (upstream `ISupportedResult`).

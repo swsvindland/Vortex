@@ -92,6 +92,10 @@ pub(super) enum TypeDescriptor {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Plugin {
     pub name: String,
+    /// Shown in the installer dialog, lines trimmed.
+    pub description: String,
+    /// `<image path>`, normalized, relative to the FOMOD root.
+    pub image: Option<String>,
     pub files: Vec<FileEntry>,
     /// `conditionFlags` set while the plugin is selected: (flag, value).
     pub flags: Vec<(String, String)>,
@@ -125,6 +129,8 @@ pub(super) struct ConditionalFiles {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ModuleConfig {
     pub module_name: String,
+    /// `<moduleImage path>`, normalized, relative to the FOMOD root.
+    pub module_image: Option<String>,
     pub module_dependencies: Condition,
     pub required_files: Vec<FileEntry>,
     /// In the order they are presented (the `order` attribute applied).
@@ -178,6 +184,7 @@ impl ModuleConfig {
 
         ModuleConfig {
             module_name: child(root, "moduleName").map(text_of).unwrap_or_default().trim().to_string(),
+            module_image: child(root, "moduleImage").and_then(image_path),
             module_dependencies: child(root, "moduleDependencies").map(parse_condition).unwrap_or_default(),
             required_files: child(root, "requiredInstallFiles").map(parse_files).unwrap_or_default(),
             steps,
@@ -232,12 +239,26 @@ fn parse_plugin(node: Node) -> Plugin {
         .unwrap_or_default();
     Plugin {
         name: attr(node, "name").unwrap_or_default().to_string(),
+        description: child(node, "description").map(|d| tidy_text(&text_of(d))).unwrap_or_default(),
+        image: child(node, "image").and_then(image_path),
         files: child(node, "files").map(parse_files).unwrap_or_default(),
         flags,
         type_descriptor: child(node, "typeDescriptor")
             .map(parse_type_descriptor)
             .unwrap_or(TypeDescriptor::Fixed(PluginType::Optional)),
     }
+}
+
+/// The `path` of an image element, if it names one.
+fn image_path(node: Node) -> Option<String> {
+    attr(node, "path").map(normalize_path).filter(|p| !p.is_empty())
+}
+
+/// Descriptions are indented and wrapped with the XML: trim every line and
+/// drop leading and trailing blank lines, keeping the author's line breaks.
+fn tidy_text(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+    lines.join("\n").trim_matches('\n').to_string()
 }
 
 fn parse_type_descriptor(node: Node) -> TypeDescriptor {

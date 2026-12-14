@@ -68,13 +68,13 @@ fn native(rel: &str) -> PathBuf {
 }
 
 /// Condition flags plus the file probe: everything conditions are evaluated against.
-struct Env<'p, 'g> {
-    flags: HashMap<String, String>,
-    probe: &'p FileProbe<'g>,
+pub(super) struct Env<'p, 'g> {
+    pub flags: HashMap<String, String>,
+    pub probe: &'p FileProbe<'g>,
 }
 
 impl Env<'_, '_> {
-    fn holds(&self, condition: &Condition) -> bool {
+    pub(super) fn holds(&self, condition: &Condition) -> bool {
         match condition {
             Condition::All(parts) => parts.iter().all(|c| self.holds(c)),
             Condition::Any(parts) => parts.is_empty() || parts.iter().any(|c| self.holds(c)),
@@ -85,7 +85,7 @@ impl Env<'_, '_> {
         }
     }
 
-    fn plugin_type(&self, descriptor: &TypeDescriptor) -> PluginType {
+    pub(super) fn plugin_type(&self, descriptor: &TypeDescriptor) -> PluginType {
         match descriptor {
             TypeDescriptor::Fixed(kind) => *kind,
             TypeDescriptor::Conditional { default, patterns } => {
@@ -127,9 +127,8 @@ pub(super) fn run<'c>(config: &'c ModuleConfig, preset: Option<&FomodChoices>, p
             decision.choices.push(FomodStepChoice { name: step.name.clone(), groups: Vec::new() });
             continue;
         }
-        // TODO(dialog): attended installs should present this step here, with
-        // the selection computed below preselected (upstream passes recorded
-        // choices with `preselect`), and continue with the user's answer.
+        // Attended installs got here through the dialog (`dialog.rs`), which
+        // records every group of the steps it showed, so this replays them.
         let preset_groups = preset_step.map(|s| by_occurrence(&s.groups, |g| g.name.as_str())).unwrap_or_default();
         let mut seen_groups = HashMap::new();
         let mut groups = Vec::with_capacity(step.groups.len());
@@ -171,14 +170,14 @@ fn normalize_name(name: &str) -> String {
 /// Key of the next item called `name`: (normalized name, how many came before).
 /// Pairs the n-th step (group) of a name in the preset with the n-th one in
 /// the script, which keeps duplicate names apart.
-fn occurrence(seen: &mut HashMap<String, usize>, name: &str) -> (String, usize) {
+pub(super) fn occurrence(seen: &mut HashMap<String, usize>, name: &str) -> (String, usize) {
     let key = normalize_name(name);
     let count = seen.entry(key.clone()).or_default();
     *count += 1;
     (key, *count - 1)
 }
 
-fn by_occurrence<T>(items: &[T], name: impl Fn(&T) -> &str) -> HashMap<(String, usize), &T> {
+pub(super) fn by_occurrence<T>(items: &[T], name: impl Fn(&T) -> &str) -> HashMap<(String, usize), &T> {
     let mut seen = HashMap::new();
     items.iter().map(|item| (occurrence(&mut seen, name(item)), item)).collect()
 }
@@ -190,7 +189,7 @@ fn by_occurrence<T>(items: &[T], name: impl Fn(&T) -> &str) -> HashMap<(String, 
 /// never. Then the group type is enforced: at most one keeps the first
 /// Required or else the first selected plugin, and a group that needs one
 /// but has none gets the first Recommended or else the first usable plugin.
-fn select(
+pub(super) fn select(
     group: &Group,
     types: &[PluginType],
     preset: Option<&FomodGroupChoice>,
@@ -246,7 +245,7 @@ fn select(
 /// the recorded `idx` if its name agrees (this also tells duplicate names
 /// apart), else the first not yet matched plugin with that name, else the
 /// plugin at `idx` (the option was renamed). Unmatched choices are reported.
-fn match_choices(group: &Group, recorded: &FomodGroupChoice, warnings: &mut Vec<String>) -> Vec<usize> {
+pub(super) fn match_choices(group: &Group, recorded: &FomodGroupChoice, warnings: &mut Vec<String>) -> Vec<usize> {
     let names: Vec<String> = group.plugins.iter().map(|p| normalize_name(&p.name)).collect();
     let mut taken = vec![false; names.len()];
     let mut matched = Vec::with_capacity(recorded.choices.len());

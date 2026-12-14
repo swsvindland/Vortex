@@ -121,6 +121,22 @@ impl MainView {
             settings.vortex_downloads_root().map(|p| p.display().to_string()).unwrap_or_else(|| "Not found".into()),
         ));
 
+        // Upstream's plugin settings (Settings → Interface → Plugins: "Sort automatically").
+        let plugins = section(
+            "Plugins",
+            "Bethesda games: LOOT sorts the plugin load order with its masterlist and your rules. A collection install always sorts once at its end.",
+        )
+        .child(
+            Switch::new("loot-autosort")
+                .label("Sort plugins automatically after each deployment")
+                .checked(settings.plugins_auto_sort)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    let v = *checked;
+                    let _ = this.engine.update_settings(|s| s.plugins_auto_sort = v);
+                    cx.notify();
+                })),
+        );
+
         let links = section(
             "Mod manager links",
             "The website's \"Vortex\" and \"Mod manager download\" buttons open nxm:// links. Point them at Vortex RS to send downloads and collections here. This replaces Vortex as the handler; Vortex can take them back from its own settings.",
@@ -178,7 +194,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(page_header("settings", "Settings", "Configure Vortex RS.", div()))
-            .child(page_body("settings-body").child(account).child(downloads).child(links).child(folders).child(keys).child(about))
+            .child(page_body("settings-body").child(account).child(downloads).child(plugins).child(links).child(folders).child(keys).child(about))
             .into_any_element()
     }
 }

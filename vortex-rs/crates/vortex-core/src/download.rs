@@ -72,6 +72,12 @@ impl Downloader {
         Ok(Self { http })
     }
 
+    /// A small file (a few MB at most) fetched into memory.
+    pub async fn fetch(&self, url: &str) -> Result<Vec<u8>> {
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     /// Download the first working URL of `urls` into `dest_dir`.
     /// The final file name comes from Content-Disposition, the URL, or `name_hint`.
     pub async fn download(

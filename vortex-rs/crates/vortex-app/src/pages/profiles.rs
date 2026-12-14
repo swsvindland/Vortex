@@ -29,6 +29,8 @@ struct Row {
     enabled: usize,
     collection: Option<String>,
     last_used: Option<chrono::DateTime<chrono::Utc>>,
+    /// "Game Settings" and "Save Games", for games that have them.
+    features: Option<(bool, bool)>,
 }
 
 impl MainView {
@@ -76,6 +78,7 @@ impl MainView {
         let (rows, total, busy) = {
             let s = self.engine.snapshot();
             let gs = &s.game_state;
+            let has_features = self.engine.game().is_some_and(|g| g.game_settings(s.game.as_ref().and_then(|g| g.store.as_ref())).is_some());
             let rows: Vec<Row> = gs
                 .profiles_sorted()
                 .into_iter()
@@ -86,6 +89,7 @@ impl MainView {
                     enabled: gs.enabled_in(&pr.id).len(),
                     collection: pr.collection.as_ref().map(|c| gs.collections.get(c).map(|e| e.name.clone()).unwrap_or_else(|| c.clone())),
                     last_used: pr.last_activated,
+                    features: has_features.then_some((pr.local_game_settings, pr.local_saves)),
                 })
                 .collect();
             let busy = s.deploying || s.installs.iter().any(|i| i.stage.is_running());
@@ -188,8 +192,9 @@ impl MainView {
                         .when(confirming, |b| b.danger())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if this.confirm_delete_profile.as_deref() == Some(id.as_str()) {
-                                if let Err(e) = this.engine.remove_profile(&id) {
-                                    this.engine.notify(Level::Error, format!("{e:#}"));
+                                match this.engine.remove_profile(&id) {
+                                    Ok(saves) => this.deleted_profile_saves = saves,
+                                    Err(e) => this.engine.notify(Level::Error, format!("{e:#}")),
                                 }
                                 this.confirm_delete_profile = None;
                             } else {
@@ -237,7 +242,43 @@ impl MainView {
                             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).truncate().child(row.name))
                             .when(row.active, |d| d.child(pill("Active", p.success_weak, p.text_strong))),
                     )
-                    .child(div().text_size(px(12.)).text_color(p.text_subdued).truncate().child(details.join(" · "))),
+                    .child(div().text_size(px(12.)).text_color(p.text_subdued).truncate().child(details.join(" · ")))
+                    .when_some(row.features, |d, (settings, saves)| {
+                        // Upstream's profile features.
+                        let (a, b) = (row.id.clone(), row.id.clone());
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_4()
+                                .pt_1()
+                                .text_size(px(12.))
+                                .child(
+                                    Checkbox::new(SharedString::from(format!("profile-settings-{}", row.id)))
+                                        .label("Game Settings")
+                                        .tooltip("This profile has its own game settings")
+                                        .checked(settings)
+                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                            if let Err(e) = this.engine.set_profile_features(&a, *checked, saves) {
+                                                this.engine.notify(Level::Error, format!("{e:#}"));
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Checkbox::new(SharedString::from(format!("profile-saves-{}", row.id)))
+                                        .label("Save Games")
+                                        .tooltip("This profile has its own save games")
+                                        .checked(saves)
+                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                            if let Err(e) = this.engine.set_profile_features(&b, settings, *checked) {
+                                                this.engine.notify(Level::Error, format!("{e:#}"));
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .child(actions)
             .into_any_element()
@@ -323,5 +364,73 @@ impl MainView {
                             ),
                     ),
             )
+    }
+
+    /// Upstream's "Profile deleted" question, for a profile that had its own
+    /// save games.
+    pub fn render_deleted_profile_saves(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette();
+        let Some(dir) = self.deleted_profile_saves.clone() else { return div().into_any_element() };
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.deleted_profile_saves = None;
+            cx.notify();
+        };
+        let open = dir.clone();
+        div()
+            .id("saves-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.8))
+            .child(
+                div()
+                    .id("saves-dialog")
+                    .w(px(520.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_6()
+                    .rounded(px(8.))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.stroke_weak)
+                    .shadow_xl()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Profile deleted"))
+                    .child(div().text_size(px(14.)).text_color(p.text_subdued).child(format!(
+                        "The profile you just deleted had savegames associated with it. Do you want to remove those savegames now? If you don't, they will still be on disk in {} but they won't show up in the game until you move them.",
+                        dir.display()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("saves-open")
+                                    .ghost()
+                                    .small()
+                                    .icon(icon("folder-open"))
+                                    .label("Open Directory")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&open, cx))),
+                            )
+                            .child(div().flex_1())
+                            .child(Button::new("saves-cancel").ghost().label("Cancel").on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| close(this, cx),
+                            )))
+                            .child(Button::new("saves-remove").danger().label("Remove").on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    if let Err(e) = this.engine.remove_profile_saves(&dir) {
+                                        this.engine.notify(Level::Error, format!("{e:#}"));
+                                    }
+                                    close(this, cx);
+                                },
+                            ))),
+                    ),
+            )
+            .into_any_element()
     }
 }

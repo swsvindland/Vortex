@@ -4,15 +4,14 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vortex_core::engine::{CollectionInstall, InstallStage, MemberStatus, MemberView};
-use vortex_core::profiles::ProfileTarget;
 
 use crate::app::MainView;
+use crate::pages::collection_dialogs::MemberFilter;
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
 use crate::widgets::{empty_state, icon, panel, pill, progress_bar, th};
@@ -37,6 +36,60 @@ struct TileInfo {
 
 const MEMBER_ROW_H: f32 = 36.;
 
+/// A collection's tile: colored by its slug, initials, status and revision
+/// pills, name and author. Size it with `.w()`/`.h()`.
+pub(crate) fn tile_art(slug: &str, name: &str, author: &str, revision: u32, mods: usize, status: Option<(&str, Hsla)>) -> Div {
+    let p = palette();
+    let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
+    let hue = (slug.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 360) as f32 / 360.;
+    div()
+        .relative()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(hsla(hue, 0.35, 0.25, 1.))
+        .shadow_md()
+        .child(
+            div()
+                .absolute()
+                .top(relative(0.2))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .text_size(px(56.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(0., 0., 1., 0.25))
+                .child(initials),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .bg(linear_gradient(180., linear_color_stop(hsla(0., 0., 0., 0.), 0.), linear_color_stop(hsla(0., 0., 0., 0.9), 0.6)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .when_some(status, |d, (label, color)| d.child(pill(label.to_string(), color, p.text_strong)))
+                        .child(pill(format!("Rev {revision}"), p.panel_dark, p.text_moderate)),
+                )
+                .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).line_clamp(2).child(name.to_string()))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.text_disabled)
+                        .child(format!("BY {} · {mods} MODS", author.to_uppercase())),
+                ),
+        )
+}
+
 impl MainView {
     pub fn render_collections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(slug) = self.selected_collection.clone() {
@@ -52,37 +105,10 @@ impl MainView {
         let p = palette();
         let tiles = self.collection_tiles();
         let logged_in = self.engine.snapshot().user.is_some();
-        let active_profile = self.engine.snapshot().game_state.active_profile().map(|p| p.name.clone()).unwrap_or_default();
-        let profile_choices = [
-            (ProfileTarget::Auto, "As the curator recommends".to_string()),
-            (ProfileTarget::New, "New profile".to_string()),
-            (ProfileTarget::Current, format!("Current profile ({active_profile})")),
-        ];
-        let profile_picker = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .child(div().text_size(px(12.)).text_color(p.text_subdued).mr_1().child("Install into"))
-            .children(profile_choices.into_iter().map(|(target, label)| {
-                let active = self.collection_profile == target;
-                div()
-                    .id(SharedString::from(format!("collection-profile-{target:?}")))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .text_color(if active { p.text_strong } else { p.text_subdued })
-                    .when(active, |d| d.bg(p.surface_high))
-                    .hover(|s| s.bg(p.surface_mid))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.collection_profile = target;
-                        cx.notify();
-                    }))
-            }));
 
+        // Upstream adds collections from the website only; pasting a link is
+        // this port's addition. Either way the collection is downloaded, then
+        // the "collection added" dialog asks for the profile.
         let add_panel = panel()
             .p_4()
             .flex()
@@ -90,7 +116,7 @@ impl MainView {
             .gap_3()
             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child("Add a collection"))
             .child(div().text_size(px(12.)).text_color(p.text_subdued).child(
-                "Paste a collection link from nexusmods.com. With link handling turned on (Settings), the website's \"Add to Vortex\" button works too.",
+                "Paste a collection link from nexusmods.com. With link handling turned on (Settings), the website's \"Add to Vortex\" button works too. Once it is downloaded you choose the profile it installs into.",
             ))
             .child(
                 div()
@@ -100,38 +126,14 @@ impl MainView {
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.collection_url).cleanable(true)))
                     .child(
-                        Button::new("install-collection")
+                        Button::new("add-collection")
                             .primary()
-                            .icon(IconName::ArrowDown)
-                            .label("Install")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_collection_install(window, cx))),
+                            .icon(IconName::Plus)
+                            .label("Add")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_collection_from_input(window, cx))),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        Checkbox::new("include-optional")
-                            .label("Also install optional mods")
-                            .checked(self.include_optional)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.include_optional = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(profile_picker)
-                    .when(!logged_in, |d| {
-                        d.child(div().text_size(px(12.)).text_color(p.warning).child("Log in to Nexus Mods first (top right)."))
-                    }),
-            )
-            .when(self.collection_profile == ProfileTarget::Auto, |d| {
-                d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(
-                    "A collection goes into the profile made for it if there is one, else into a new profile when its curator recommends one, else into the current profile.",
-                ))
-            });
+            .when(!logged_in, |d| d.child(div().text_size(px(12.)).text_color(p.warning).child("Log in to Nexus Mods first (top right).")));
 
         let grid = if tiles.is_empty() {
             div()
@@ -175,6 +177,7 @@ impl MainView {
             let done = i.done_count();
             let total = i.members.len().max(1);
             let status = match i.stage {
+                InstallStage::Added => ("Not installed", p.status_disabled),
                 InstallStage::Done if i.count(MemberStatus::Failed) + i.count(MemberStatus::Manual) > 0 => ("Incomplete", p.danger_weak),
                 InstallStage::Done => ("Enabled", p.success_weak),
                 InstallStage::Failed => ("Failed", p.danger_weak),
@@ -212,63 +215,21 @@ impl MainView {
     fn render_tile(&self, t: TileInfo, cx: &mut Context<Self>) -> AnyElement {
         let p = palette();
         let slug = t.slug.clone();
-        let initials: String = t.name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
-        let hue = (t.slug.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 360) as f32 / 360.;
         div()
             .id(SharedString::from(format!("tile-{}", t.slug)))
-            .w(px(230.))
-            .h(px(288.))
-            .relative()
             .rounded(px(8.))
-            .overflow_hidden()
-            .bg(hsla(hue, 0.35, 0.25, 1.))
-            .shadow_md()
             .cursor_pointer()
             .hover(|s| s.border_2().border_color(p.legacy_orange))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected_collection = Some(slug.clone());
+                this.member_filter = MemberFilter::All;
                 cx.notify();
             }))
             .child(
-                div()
-                    .absolute()
-                    .top(px(60.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(56.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(hsla(0., 0., 1., 0.25))
-                    .child(initials),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .bg(linear_gradient(180., linear_color_stop(hsla(0., 0., 0., 0.), 0.), linear_color_stop(hsla(0., 0., 0., 0.9), 0.6)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .child(pill(t.status.0, t.status.1, p.text_strong))
-                            .child(pill(format!("Rev {}", t.revision), p.panel_dark, p.text_moderate)),
-                    )
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).line_clamp(2).child(t.name))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.text_disabled)
-                            .child(format!("BY {} · {} MODS", t.author.to_uppercase(), t.mods)),
-                    )
-                    .when_some(t.progress, |d, f| d.child(progress_bar(f, p.legacy_orange))),
+                tile_art(&t.slug, &t.name, &t.author, t.revision, t.mods, Some((t.status.0, t.status.1)))
+                    .w(px(230.))
+                    .h(px(288.))
+                    .when_some(t.progress, |d, f| d.child(div().absolute().bottom_0().left_0().right_0().child(progress_bar(f, p.legacy_orange)))),
             )
             .into_any_element()
     }
@@ -314,9 +275,40 @@ impl MainView {
                 v
             }
         };
-        self.detail_members = members;
+        let total_members = members.len();
+        let filter = self.member_filter;
+        self.detail_members = members
+            .into_iter()
+            .filter(|m| match filter {
+                MemberFilter::All => true,
+                MemberFilter::Failed => matches!(m.status, MemberStatus::Failed | MemberStatus::Manual),
+                MemberFilter::Optional => m.optional,
+            })
+            .collect();
 
-        let running = install.as_ref().is_some_and(|i| i.stage.is_running());
+        let stage = install.as_ref().map(|i| i.stage);
+        let running = stage.is_some_and(|s| s.is_running());
+        // Unfinished: stopped this session, or (after a restart) recorded as incomplete.
+        let resumable = match stage {
+            Some(s) => matches!(s, InstallStage::Failed | InstallStage::Cancelled),
+            None => entry.as_ref().is_some_and(|e| e.completed_at.is_none() || !e.failed.is_empty()),
+        };
+        let resume_profile = {
+            let s = self.engine.snapshot();
+            install
+                .as_ref()
+                .and_then(|i| i.profile.clone())
+                .filter(|id| s.game_state.profiles.contains_key(id))
+                .or_else(|| {
+                    s.game_state
+                        .profiles
+                        .values()
+                        .filter(|p| p.collection.as_deref() == Some(slug))
+                        .max_by_key(|p| p.last_activated)
+                        .map(|p| p.id.clone())
+                })
+                .unwrap_or_else(|| s.game_state.active_profile.clone())
+        };
         let actions = div()
             .flex()
             .flex_row()
@@ -331,18 +323,18 @@ impl MainView {
                     }
                 })))
             })
-            .when(!running && install.as_ref().is_some_and(|i| i.stage != InstallStage::Done), |d| {
+            .when(stage == Some(InstallStage::Added), |d| {
+                d.child(Button::new("collection-install").primary().small().icon(IconName::ArrowDown).label("Install").on_click(cx.listener({
+                    let slug = slug_owned.clone();
+                    move |this, _: &ClickEvent, window, cx| this.open_collection_query(&slug, window, cx)
+                })))
+            })
+            .when(resumable, |d| {
                 d.child(Button::new("collection-resume").primary().small().icon(IconName::RefreshCw).label("Resume install").on_click(cx.listener({
                     let slug = slug_owned.clone();
-                    let rev = revision;
-                    let domain = domain.clone();
                     move |this, _: &ClickEvent, _, cx| {
-                        // Auto: back into the profile it was started in, if it got one.
-                        this.engine.install_collection(
-                            format!("nxm://{domain}/collections/{slug}/revisions/{rev}"),
-                            this.include_optional,
-                            ProfileTarget::Auto,
-                        );
+                        // Back into the profile it was going into, without switching.
+                        this.engine.begin_collection_install(slug.clone(), resume_profile.clone(), false, false);
                         cx.notify();
                     }
                 })))
@@ -367,7 +359,35 @@ impl MainView {
                 cx.notify();
             }));
 
-        let progress = install.as_ref().map(|i| self.render_progress_strip(i));
+        let progress = install.as_ref().filter(|i| i.stage != InstallStage::Added).map(|i| self.render_progress_strip(i));
+        let filter_bar = (filter != MemberFilter::All).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_6()
+                .py_2()
+                .text_size(px(12.))
+                .text_color(p.text_subdued)
+                .child(format!(
+                    "Showing {} of {total_members} mods: {}",
+                    self.detail_members.len(),
+                    if filter == MemberFilter::Failed { "failed" } else { "optional" }
+                ))
+                .child(
+                    div()
+                        .id("member-filter-clear")
+                        .text_color(p.primary)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(p.primary_hover))
+                        .child("Show all")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.member_filter = MemberFilter::All;
+                            cx.notify();
+                        })),
+                )
+        });
         let instructions = install.as_ref().and_then(|i| i.instructions.clone());
         let tab = self.collection_tab;
         let tabs = div()
@@ -450,6 +470,7 @@ impl MainView {
             .child(page_header("library", name, format!("By {author} · revision {revision}"), actions))
             .when_some(progress, |d, pr| d.child(pr))
             .child(tabs)
+            .when_some(filter_bar.filter(|_| tab == Tab::Mods), |d, bar| d.child(bar))
             .child(body)
             .into_any_element()
     }

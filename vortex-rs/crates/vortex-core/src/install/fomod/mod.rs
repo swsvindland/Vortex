@@ -18,11 +18,12 @@
 //! * Recorded choices are matched by step → group → plugin name, with the
 //!   plugin's recorded index as fallback. The choices actually used are
 //!   returned as the `installerChoices` attribute, as upstream does.
-//!
-//! There is no installer dialog yet, so attended installs behave like
-//! unattended ones (see the `TODO(dialog)` markers).
+//! * [`dialog`] is the installer dialog's model. Like upstream, the dialog
+//!   shows unless the install is unattended *and* has recorded choices (a
+//!   collection mod without choices asks too); recorded choices preselect.
 
 mod decode;
+mod dialog;
 mod engine;
 mod script;
 #[cfg(test)]
@@ -34,7 +35,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use super::{FomodChoices, InstallContext, Installer, Instruction, Supported, paths};
+use super::{Cancelled, FomodChoices, InstallContext, Installer, Instruction, Supported, paths};
+pub use dialog::{Advance, FomodDialog, FomodView, GroupView, OptionView, Pick};
 use engine::{ArchiveIndex, FileProbe};
 use script::ModuleConfig;
 
@@ -79,12 +81,21 @@ impl Installer for FomodInstaller {
 
         // Upstream only accepts choices of type "fomod"; tolerate a missing type.
         let preset = ctx.choices.filter(|c| c.kind.is_empty() || c.kind.eq_ignore_ascii_case("fomod"));
-        // TODO(dialog): upstream shows the installer dialog unless the install
-        // is unattended *and* has recorded choices (then the dialog is skipped);
-        // recorded choices only preselect options in an attended install.
-        // Until there is a dialog, every install takes the preset or the defaults.
+        let ask = ctx.prompt.filter(|_| !(ctx.unattended && preset.is_some()));
+        let config = Arc::new(config);
+        let answered = match ask {
+            Some(prompt) => {
+                let root = location.root.split('/').fold(ctx.extracted.to_path_buf(), |p, part| p.join(part));
+                match FomodDialog::new(config.clone(), root, ctx.game_dir.to_path_buf(), preset.cloned()) {
+                    Some(dialog) => Some(prompt.ask(ctx.mod_name, dialog).ok_or(Cancelled)?),
+                    // No step to show.
+                    None => None,
+                }
+            }
+            None => None,
+        };
         let probe = FileProbe::new(ctx.game_dir);
-        let mut decision = engine::run(&config, preset, &probe);
+        let mut decision = engine::run(&config, answered.as_ref().or(preset), &probe);
         let archive = ArchiveIndex::new(files, location.root);
         let mut instructions = engine::plan(&decision.files, &archive, &mut decision.warnings);
 

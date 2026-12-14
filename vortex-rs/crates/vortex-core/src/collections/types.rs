@@ -25,8 +25,97 @@ pub struct CollectionJson {
     /// (upstream `file_based_loadorder/collections/loadOrder.ts`).
     #[serde(default)]
     pub fb_load_orders: Option<Value>,
+    /// Bethesda games: the curator's plugins and whether each is enabled
+    /// (absent from a manifest made in drag-and-drop load order mode).
+    #[serde(default)]
+    pub plugins: Option<Vec<CollectionPlugin>>,
+    /// Bethesda games: the curator's LOOT userlist rules for those plugins.
+    #[serde(default)]
+    pub plugin_rules: Option<PluginRules>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// `ICollectionGamebryo.plugins[]` (`collections/util/gameSupport/gamebryo.tsx`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionPlugin {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// `ICollectionGamebryo.pluginRules`: LOOT userlist entries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginRules {
+    #[serde(default)]
+    pub plugins: Vec<PluginRule>,
+    #[serde(default)]
+    pub groups: Vec<GroupRule>,
+}
+
+/// One userlist plugin entry as a collection carries it. Upstream's parser
+/// reads `after`, `requires` and `incompatible` (and the group); entries are
+/// copied from a userlist, where the latter two are spelled `req` and `inc`,
+/// so in practice only `after` and the group come through. Kept as upstream
+/// reads them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginRule {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<LootRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<LootRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incompatible: Vec<LootRef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GroupRule {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<LootRef>,
+}
+
+/// A LOOT file reference: a plain name, or `{ name, display, condition }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LootRef {
+    Name(String),
+    Full {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        condition: Option<String>,
+    },
+}
+
+impl LootRef {
+    pub fn name(&self) -> &str {
+        match self {
+            LootRef::Name(n) | LootRef::Full { name: n, .. } => n,
+        }
+    }
+}
+
+/// What a collection asks of a Bethesda game's plugins, kept with the
+/// installed collection and applied after the deploy that follows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginSetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<CollectionPlugin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<PluginRules>,
+}
+
+impl CollectionJson {
+    /// Upstream's parser runs for every collection of a Bethesda game: with
+    /// no `plugins` list, all of the collection's plugins are enabled.
+    pub fn plugin_setup(&self) -> PluginSetup {
+        PluginSetup { plugins: self.plugins.clone(), rules: self.plugin_rules.clone() }
+    }
 }
 
 impl CollectionJson {

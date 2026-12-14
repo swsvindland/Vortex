@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 
 use super::replicate::{self, FileListItem};
-use super::{FallbackInstaller, FomodChoices, InstallContext, Installer, Instruction};
+use super::{FallbackInstaller, FomodChoices, FomodPrompt, InstallContext, Installer, Instruction};
 use crate::games::{self, GameSupport};
 
 pub struct InstallRequest<'a> {
@@ -23,6 +23,8 @@ pub struct InstallRequest<'a> {
     pub choices: Option<&'a FomodChoices>,
     pub file_list: Option<&'a [FileListItem]>,
     pub unattended: bool,
+    /// The FOMOD installer dialog, for installs a user can answer.
+    pub prompt: Option<&'a dyn FomodPrompt>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -87,6 +89,7 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
             mod_name: req.mod_name,
             choices: req.choices,
             unattended: req.unattended,
+            prompt: req.prompt,
         };
 
         let (installer_id, instructions) = match req.file_list.filter(|l| !l.is_empty()) {
@@ -177,13 +180,37 @@ fn unwrap_nested_archive(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn to_native(rel: &str) -> PathBuf {
-    rel.split('/').filter(|p| !p.is_empty()).collect()
+/// Installer paths come from archives and collections, so a malicious one
+/// could aim them anywhere: every source must stay in the extraction folder
+/// and every destination in the mod folder, or the install stops.
+fn source_path(extract_dir: &Path, rel: &str) -> Result<PathBuf> {
+    crate::fsops::confined_rel(rel)
+        .map(|r| extract_dir.join(r))
+        .ok_or_else(|| anyhow!("the installer refers to \"{rel}\", which is outside the archive; install stopped"))
+}
+
+fn dest_path(dest: &Path, rel: &str) -> Result<PathBuf> {
+    crate::fsops::confined_rel(rel)
+        .map(|r| dest.join(r))
+        .ok_or_else(|| anyhow!("the installer tried to write \"{rel}\", which is outside the mod folder; install stopped"))
 }
 
 /// Apply instructions: move/copy files from the extraction folder into `dest`.
 pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> Result<InstallOutcome> {
     fs::create_dir_all(dest)?;
+    // Check every path before touching anything.
+    for i in instructions {
+        match i {
+            Instruction::Copy { source, destination } => {
+                source_path(extract_dir, source)?;
+                dest_path(dest, destination)?;
+            }
+            Instruction::MkDir { destination } | Instruction::GenerateFile { destination, .. } => {
+                dest_path(dest, destination)?;
+            }
+            _ => {}
+        }
+    }
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for i in instructions {
         if let Instruction::Copy { source, .. } = i {
@@ -194,8 +221,8 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
     for i in instructions {
         match i {
             Instruction::Copy { source, destination } => {
-                let src = extract_dir.join(to_native(source));
-                let dst = dest.join(to_native(destination));
+                let src = source_path(extract_dir, source)?;
+                let dst = dest_path(dest, destination)?;
                 if src.is_dir() {
                     fs::create_dir_all(&dst)?;
                     continue;
@@ -213,10 +240,10 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
                 outcome.file_count += 1;
             }
             Instruction::MkDir { destination } => {
-                fs::create_dir_all(dest.join(to_native(destination)))?;
+                fs::create_dir_all(dest_path(dest, destination)?)?;
             }
             Instruction::GenerateFile { destination, data } => {
-                let dst = dest.join(to_native(destination));
+                let dst = dest_path(dest, destination)?;
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -236,4 +263,51 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
         }
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copy(source: &str, destination: &str) -> Instruction {
+        Instruction::Copy { source: source.into(), destination: destination.into() }
+    }
+
+    #[test]
+    fn apply_keeps_everything_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let extract = tmp.path().join("work/mod.extract");
+        let dest = tmp.path().join("work/mod.installing");
+        fs::create_dir_all(extract.join("data")).unwrap();
+        fs::write(extract.join("data/a.txt"), "a").unwrap();
+        let outside = tmp.path().join("precious.txt");
+        fs::write(&outside, "precious").unwrap();
+
+        let bad: Vec<Vec<Instruction>> = vec![
+            vec![copy("data/a.txt", "../../escaped.txt")],
+            vec![copy("data/a.txt", "data\\..\\..\\..\\escaped.txt")],
+            vec![copy("data/a.txt", "C:\\escaped.txt")],
+            // A source outside the archive: would be moved out of its place.
+            vec![copy("../../precious.txt", "stolen.txt")],
+            vec![Instruction::GenerateFile { destination: "../escaped.txt".into(), data: b"x".to_vec() }],
+            vec![Instruction::MkDir { destination: "../escaped".into() }],
+            // A good instruction before a bad one must not run either.
+            vec![copy("data/a.txt", "ok.txt"), copy("data/a.txt", "../escaped.txt")],
+        ];
+        for instructions in bad {
+            let err = apply(&extract, &dest, &instructions).unwrap_err().to_string();
+            assert!(err.contains("outside"), "{err}");
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "precious");
+        assert!(!tmp.path().join("escaped.txt").exists() && !tmp.path().join("work/escaped.txt").exists());
+        assert!(!tmp.path().join("escaped").exists() && !tmp.path().join("work/escaped").exists());
+        assert!(!dest.join("ok.txt").exists());
+        assert!(extract.join("data/a.txt").exists());
+
+        // Ordinary paths, including `.`, `\` and an inner `..`, still work.
+        let good = [copy("./data/a.txt", "x/../archive\\pc/a.txt")];
+        let out = apply(&extract, &dest, &good).unwrap();
+        assert_eq!(out.file_count, 1);
+        assert_eq!(fs::read_to_string(dest.join("archive/pc/a.txt")).unwrap(), "a");
+    }
 }

@@ -1,12 +1,16 @@
 //! Pages of the content pane.
 
+pub mod collection_dialogs;
 pub mod collections;
 pub mod dashboard;
 pub mod downloads;
+pub mod fomod_dialog;
 pub mod games;
 pub mod mods;
+pub mod plugins;
 pub mod profiles;
 pub mod settings;
+pub mod tools;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;

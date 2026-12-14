@@ -110,6 +110,9 @@ pub struct MemberView {
 pub enum InstallStage {
     Resolving,
     DownloadingCollection,
+    /// Downloaded and waiting for the user to choose a profile and start
+    /// (upstream's "collection added" dialog, driver step `query`).
+    Added,
     Preparing,
     Installing,
     Deploying,
@@ -124,6 +127,7 @@ impl InstallStage {
         match self {
             Self::Resolving => "Looking up collection",
             Self::DownloadingCollection => "Downloading collection",
+            Self::Added => "Ready to install",
             Self::Preparing => "Checking what is already here",
             Self::Installing => "Installing mods",
             Self::Deploying => "Deploying",
@@ -134,7 +138,7 @@ impl InstallStage {
         }
     }
     pub fn is_running(self) -> bool {
-        !matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+        !matches!(self, Self::Added | Self::Done | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -152,9 +156,67 @@ pub struct CollectionInstall {
     pub current_phase: Option<u32>,
     pub cancel: Arc<AtomicBool>,
     pub instructions: Option<String>,
+    /// The website's short description of the collection.
+    pub summary: Option<String>,
+    /// The curator asks for the collection to get a profile of its own.
+    pub recommend_new_profile: bool,
+    /// Game versions the curator made the collection with.
+    pub game_versions: Vec<String>,
+    /// The installed game's version, if it could be read.
+    pub installed_game_version: Option<String>,
+    /// Profile the mods go into, once the install was started.
+    pub profile: Option<String>,
+    /// Bethesda games: "Skip plugin rules" in the install dialog.
+    pub skip_plugin_rules: bool,
 }
 
 impl CollectionInstall {
+    /// A fresh entry for a collection being looked up.
+    pub(crate) fn new(slug: &str, revision: u32, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            revision,
+            author: String::new(),
+            stage: InstallStage::Resolving,
+            members: Vec::new(),
+            started: Instant::now(),
+            elapsed: None,
+            error: None,
+            current_phase: None,
+            cancel,
+            instructions: None,
+            summary: None,
+            recommend_new_profile: false,
+            game_versions: Vec::new(),
+            installed_game_version: None,
+            profile: None,
+            skip_plugin_rules: false,
+        }
+    }
+
+    /// The installed game is not one of the versions the collection was made
+    /// for (upstream's "Game version mismatch"). False when either is unknown.
+    pub fn game_version_mismatch(&self) -> bool {
+        match &self.installed_game_version {
+            Some(v) => !self.game_versions.is_empty() && !self.game_versions.iter().any(|g| g == v),
+            None => false,
+        }
+    }
+
+    /// Optional mods left out of the install.
+    pub fn optional_available(&self) -> usize {
+        self.members.iter().filter(|m| m.optional && m.status == MemberStatus::Skipped).count()
+    }
+
+    /// Mods that could not be installed: (required, optional).
+    pub fn failed_counts(&self) -> (usize, usize) {
+        let failed = |m: &&MemberView| matches!(m.status, MemberStatus::Failed | MemberStatus::Manual);
+        let required = self.members.iter().filter(failed).filter(|m| !m.optional).count();
+        let optional = self.members.iter().filter(failed).filter(|m| m.optional).count();
+        (required, optional)
+    }
+
     pub fn count(&self, status: MemberStatus) -> usize {
         self.members.iter().filter(|m| m.status == status).count()
     }
@@ -188,6 +250,23 @@ pub struct Snapshot {
     /// Mods changed since the last deployment ("Apply" button).
     pub needs_deploy: bool,
     pub deploying: bool,
+    /// Bethesda games: the installed plugins in load order (plugins page).
+    pub plugins: Option<Vec<games::gamebryo::plugins::PluginRow>>,
+    /// The plugins could not be read.
+    pub plugins_error: Option<String>,
+    pub sorting_plugins: bool,
+    /// The FOMOD installer dialog waiting for the user.
+    pub installer_dialog: Option<crate::installer_dialog::InstallerDialog>,
+    /// The active game's tools (Tools page), hidden ones included.
+    pub tools: Vec<crate::tools::ToolView>,
+    /// The tool Play starts; `None` starts the game.
+    pub primary_tool: Option<String>,
+    /// Tools pinned to the menu, in order.
+    pub pinned_tools: Vec<String>,
+    /// The game or an exclusive tool is running: Play waits, deploys refuse.
+    pub game_running: bool,
+    /// The last thing started, for the window's "On Start" behaviour.
+    pub started: Option<crate::starter::Started>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -214,6 +293,26 @@ pub struct Engine {
     pub(crate) nxm_waiters: Mutex<HashMap<(u64, u64), tokio::sync::oneshot::Sender<(String, i64)>>>,
     /// One website click-through at a time.
     pub(crate) manual_sem: Arc<tokio::sync::Semaphore>,
+    /// Where each game is installed, found once per run (store lookups read
+    /// the registry and library files).
+    discovered: Mutex<HashMap<String, GameLocation>>,
+    /// When each game's LOOT masterlist was last fetched.
+    masterlist_checked: Mutex<HashMap<String, Instant>>,
+    /// The FOMOD installer dialog on screen.
+    pub(crate) dialog: Mutex<Option<crate::installer_dialog::ActiveDialog>>,
+    /// Held by the install whose dialog shows; the next one waits.
+    pub(crate) dialog_turn: Mutex<()>,
+    /// The game and tools started from here that are still running.
+    pub(crate) running: Mutex<Vec<crate::starter::Running>>,
+    /// The process watcher is on.
+    pub(crate) monitoring: AtomicBool,
+}
+
+/// Where a game is installed, and how that was found.
+#[derive(Debug, Clone, Default)]
+pub struct GameLocation {
+    pub dir: Option<PathBuf>,
+    pub store: Option<Store>,
 }
 
 impl Engine {
@@ -251,6 +350,12 @@ impl Engine {
             hash_cache_dirty: AtomicBool::new(false),
             nxm_waiters: Mutex::new(HashMap::new()),
             manual_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            discovered: Mutex::new(HashMap::new()),
+            masterlist_checked: Mutex::new(HashMap::new()),
+            dialog: Mutex::new(None),
+            dialog_turn: Mutex::new(()),
+            running: Mutex::new(Vec::new()),
+            monitoring: AtomicBool::new(false),
         });
         engine.init();
         Ok(engine)
@@ -328,9 +433,14 @@ impl Engine {
     {
         let this = self.clone();
         self.rt.spawn(async move {
-            if let Err(e) = fut.await {
-                tracing::error!(error = %format!("{e:#}"), "task failed");
-                this.notify(Level::Error, format!("{e:#}"));
+            match fut.await {
+                Ok(()) => {}
+                // The user said so: nothing to report.
+                Err(e) if crate::install::Cancelled::caused(&e) => tracing::info!("{e:#}"),
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "task failed");
+                    this.notify(Level::Error, format!("{e:#}"));
+                }
             }
         });
     }
@@ -338,6 +448,16 @@ impl Engine {
     /// Run a future to completion (CLI use).
     pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
         self.rt.block_on(fut)
+    }
+
+    /// Debug builds only: put a made-up collection install on screen, so the
+    /// collection dialogs can be looked at without Nexus Mods (`--demo`).
+    #[cfg(debug_assertions)]
+    pub fn show_demo_install(&self, install: CollectionInstall) {
+        self.mutate(|s| {
+            s.installs.retain(|i| i.slug != install.slug);
+            s.installs.push(install);
+        });
     }
 
     pub fn notify(&self, level: Level, text: impl Into<String>) {
@@ -370,9 +490,14 @@ impl Engine {
         self.snapshot().game.as_ref().and_then(|g| g.dir.clone())
     }
 
-    pub fn select_game(self: &Arc<Self>, id: &str) {
-        let Some(game) = games::by_id(id) else { return };
-        self.flush();
+    /// Where `id` is installed: the folder set by hand, else the one its store
+    /// reports, as long as it has the game's required files (upstream game
+    /// discovery). Cached for the run; setting a folder updates it.
+    pub fn locate_game(&self, id: &str) -> GameLocation {
+        if let Some(found) = self.discovered.lock().get(id) {
+            return found.clone();
+        }
+        let Some(game) = games::by_id(id) else { return GameLocation::default() };
         let manual = self.snapshot().settings.game_paths.get(id).cloned();
         let (dir, store) = match manual {
             Some(p) => (Some(p), Some(Store::Manual)),
@@ -381,7 +506,18 @@ impl Engine {
                 None => (None, None),
             },
         };
-        let dir = dir.filter(|d| gamestore::has_required_files(d, game.required_files()));
+        let found = match dir.filter(|d| gamestore::has_required_files(d, game.required_files())) {
+            Some(dir) => GameLocation { dir: Some(dir), store },
+            None => GameLocation::default(),
+        };
+        self.discovered.lock().insert(id.to_string(), found.clone());
+        found
+    }
+
+    pub fn select_game(self: &Arc<Self>, id: &str) {
+        let Some(game) = games::by_id(id) else { return };
+        self.flush();
+        let GameLocation { dir, store } = self.locate_game(id);
         let state = GameState::load(&self.paths, id);
         let downloads = DownloadIndex::load(&self.paths, id);
         self.mutate(|s| {
@@ -389,18 +525,35 @@ impl Engine {
             s.game_state = state;
             s.downloads = downloads;
             s.settings.active_game = Some(id.to_string());
+            s.plugins = None;
+            s.plugins_error = None;
         });
         let _ = self.snapshot().settings.save(&self.paths);
+        if game.loot().is_some() {
+            self.refresh_plugins();
+        }
+        self.refresh_tools();
+        self.discover_tools();
+        self.backdate_archives();
     }
 
     pub fn set_game_dir(self: &Arc<Self>, dir: PathBuf) -> Result<()> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
+        self.set_game_dir_for(game.id(), dir)
+    }
+
+    /// Set where game `id` is installed, managed or not.
+    pub fn set_game_dir_for(self: &Arc<Self>, id: &str, dir: PathBuf) -> Result<()> {
+        let game = games::by_id(id).ok_or_else(|| anyhow!("unknown game {id}"))?;
         if !gamestore::has_required_files(&dir, game.required_files()) {
             anyhow::bail!("{} does not look like a {} installation", dir.display(), game.name());
         }
+        self.discovered
+            .lock()
+            .insert(id.to_string(), GameLocation { dir: Some(dir.clone()), store: Some(Store::Manual) });
         self.mutate(|s| {
-            s.settings.game_paths.insert(game.id().to_string(), dir.clone());
-            if let Some(g) = s.game.as_mut() {
+            s.settings.game_paths.insert(id.to_string(), dir.clone());
+            if let Some(g) = s.game.as_mut().filter(|g| g.id == id) {
                 g.dir = Some(dir);
                 g.store = Some(Store::Manual);
             }
@@ -482,34 +635,6 @@ impl Engine {
         });
     }
 
-    /// Start the game (through its store when it has one, so overlays and DRM work).
-    pub fn launch_game(self: &Arc<Self>) {
-        let this = self.clone();
-        self.spawn(async move {
-            let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
-            let (dir, store) = {
-                let s = this.snapshot();
-                let g = s.game.as_ref().ok_or_else(|| anyhow!("no game"))?;
-                (g.dir.clone().ok_or_else(|| anyhow!("{} installation not found", game.name()))?, g.store.clone())
-            };
-            if this.snapshot().needs_deploy {
-                this.deploy_now().await?;
-            }
-            match (store, game.store_ids().steam_app_id) {
-                (Some(Store::Steam), Some(app)) => crate::ipc::open_url(&format!("steam://rungameid/{app}"))?,
-                _ => {
-                    let exe = dir.join(game.executable());
-                    std::process::Command::new(&exe)
-                        .current_dir(exe.parent().unwrap_or(&dir))
-                        .spawn()
-                        .with_context(|| format!("starting {}", exe.display()))?;
-                }
-            }
-            this.notify(Level::Info, format!("Starting {}", game.name()));
-            Ok(())
-        });
-    }
-
     pub fn remove_mod(self: &Arc<Self>, id: &str) {
         let id = id.to_string();
         let this = self.clone();
@@ -558,9 +683,11 @@ impl Engine {
     /// external tools (REDmod); the deploy stays pending until a full one runs.
     pub(crate) async fn deploy_with(self: &Arc<Self>, run_tools: bool) -> Result<DeploySummary> {
         let _guard = self.deploy_lock.lock().await;
+        self.refuse_while_running()?;
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
         let game_dir = self.game_dir().ok_or_else(|| anyhow!("{} installation not found; set its folder in Settings", game.name()))?;
-        let theirs = deploy::vortex_deployed_files(&game_dir);
+        let theirs: usize =
+            games::deployment_roots(game.as_ref(), &game_dir).iter().map(|d| deploy::vortex_deployed_files(d)).sum();
         if theirs > 0 {
             anyhow::bail!(
                 "Vortex has {theirs} files deployed in {}. Purge them in Vortex first (Mods → Purge), \
@@ -570,15 +697,46 @@ impl Engine {
         }
         self.set_activity(Some("Deploying mods…".into()));
         self.mutate(|s| s.deploying = true);
-        let (mods, load_order) = {
-            let s = self.snapshot();
-            (s.game_state.mods.clone(), s.game_state.collection_load_order())
-        };
         let staging = self.paths.staging(game.id());
+        let (mods, load_order, setups, auto_sort) = {
+            let s = self.snapshot();
+            let gs = &s.game_state;
+            // A collection's plugin setup is applied by the full deploy that
+            // follows its install, not by those between its phases.
+            let pending = if run_tools { gs.active_profile().map(|p| p.pending_plugin_setup.clone()).unwrap_or_default() } else { Vec::new() };
+            let setups: Vec<games::PendingPluginSetup> = pending
+                .iter()
+                .filter_map(|slug| {
+                    let c = gs.collections.get(slug)?;
+                    Some(games::PendingPluginSetup {
+                        slug: slug.clone(),
+                        setup: c.plugin_setup.clone()?,
+                        skip_rules: c.skip_plugin_rules,
+                        members: gs
+                            .mods
+                            .values()
+                            .filter(|m| m.enabled && m.collection.as_deref() == Some(slug.as_str()))
+                            .map(|m| staging.join(&m.id))
+                            .collect(),
+                    })
+                })
+                .collect();
+            (gs.mods.clone(), gs.collection_load_order(), setups, s.settings.plugins_auto_sort)
+        };
+        let sort_plugins = run_tools && auto_sort;
+        if let Some(lg) = game.loot()
+            && (sort_plugins || (run_tools && !setups.is_empty()))
+            && let Some(problem) = self.update_masterlist(game.id(), &lg).await
+        {
+            self.notify(Level::Warning, problem);
+        }
+        let applied: Vec<String> = setups.iter().map(|s| s.slug.clone()).collect();
         let manifest = self.paths.deployment_manifest(game.id());
+        let (game_data, app_data) = (self.paths.game_root(game.id()), self.paths.root.clone());
         let started = Instant::now();
         let g = game.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<deploy::DeployReport> {
+        type Notices = Option<Vec<(Level, String)>>;
+        let result = tokio::task::spawn_blocking(move || -> Result<(deploy::DeployReport, Notices)> {
             let report = deploy::deploy(g.as_ref(), &game_dir, &staging, &mods, &manifest)?;
             let enabled: Vec<&crate::state::ModEntry> =
                 mods.values().filter(|m| m.enabled && m.mod_type != "collection").collect();
@@ -590,40 +748,136 @@ impl Engine {
                 .zip(dirs.iter())
                 .map(|(m, d)| games::DeployedMod { id: &m.id, name: &m.name, mod_type: &m.mod_type, staging: d })
                 .collect();
-            let ctx = games::DeployContext { game_dir: &game_dir, mods: &deployed, collection_load_order: load_order.as_ref(), run_tools };
+            let ctx = games::DeployContext {
+                game_dir: &game_dir,
+                mods: &deployed,
+                collection_load_order: load_order.as_ref(),
+                run_tools,
+                game_data: &game_data,
+                app_data: &app_data,
+                plugin_setups: &setups,
+                sort_plugins,
+                plugin_list_dir: None,
+            };
             let mut report = report;
-            if let Err(e) = g.after_deploy(&ctx) {
-                report.warnings.push(format!("post-deploy: {e:#}"));
-            }
-            Ok(report)
+            let post = match g.after_deploy(&ctx) {
+                Ok(post) => {
+                    report.warnings.extend(post.warnings);
+                    Some(post.notices)
+                }
+                Err(e) => {
+                    report.warnings.push(format!("post-deploy: {e:#}"));
+                    None
+                }
+            };
+            Ok((report, post))
         })
         .await;
         self.set_activity(None);
+        let ok = matches!(result, Ok(Ok(_)));
+        // The setups are done once the game's hook ran through.
+        let applied_ok = matches!(result, Ok(Ok((_, Some(_)))));
         self.mutate(|s| {
             s.deploying = false;
-            if matches!(result, Ok(Ok(_))) {
+            if ok {
                 s.needs_deploy = !run_tools;
             }
         });
-        let report = result??;
-        for w in report.warnings.iter().take(5) {
+        if applied_ok && !applied.is_empty() {
+            self.mutate_persisted(|s| {
+                let active = s.game_state.active_profile.clone();
+                if let Some(p) = s.game_state.profiles.get_mut(&active) {
+                    p.pending_plugin_setup.retain(|slug| !applied.contains(slug));
+                }
+            });
+        }
+        let (report, notices) = result??;
+        for (level, text) in notices.unwrap_or_default() {
+            self.notify(level, text);
+        }
+        if let Err(e) = self.bake_settings().await {
+            self.notify(Level::Error, format!("Failed to bake settings files: {e:#}"));
+        }
+        if game.loot().is_some() {
+            self.refresh_plugins_now().await;
+        }
+        for w in report.warnings.iter().take(50) {
             tracing::warn!("deploy: {w}");
+        }
+        if report.warnings.len() > 50 {
+            tracing::warn!("deploy: … and {} more warnings", report.warnings.len() - 50);
         }
         let summary = DeploySummary { at: Utc::now(), report, took: started.elapsed() };
         self.mutate(|s| s.last_deploy = Some(summary.clone()));
+        // A mod may have brought a tool (SKSE in a collection).
+        self.discover_tools();
         Ok(summary)
+    }
+
+    /// Fetch LOOT's masterlist and prelude for `game_id` (upstream
+    /// `util/masterlist.ts`: plain HTTPS from LOOT's GitHub repositories, on
+    /// LOOT start and when a collection installs, at most every 30 minutes).
+    /// On failure the files already there are used. Returns the problem, if any.
+    pub(crate) async fn update_masterlist(&self, game_id: &str, lg: &games::gamebryo::LootGame) -> Option<String> {
+        use games::gamebryo::loot;
+        {
+            let mut checked = self.masterlist_checked.lock();
+            if checked.get(game_id).is_some_and(|t| t.elapsed() < Duration::from_secs(30 * 60)) {
+                return None;
+            }
+            checked.insert(game_id.to_string(), Instant::now());
+        }
+        let files = loot::LootFiles::new(&self.paths.game_root(game_id), &self.paths.root);
+        let mut problems = Vec::new();
+        for (url, path) in [(loot::masterlist_url(lg.masterlist_repo), files.masterlist), (loot::prelude_url(), files.prelude)] {
+            let fetched = async {
+                let bytes = self.downloader.fetch(&url).await?;
+                let dir = path.parent().ok_or_else(|| anyhow!("no folder"))?;
+                tokio::fs::create_dir_all(dir).await?;
+                let tmp = path.with_extension("yaml.tmp");
+                tokio::fs::write(&tmp, &bytes).await?;
+                tokio::fs::rename(&tmp, &path).await?;
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(e) = fetched {
+                tracing::warn!("LOOT list {url}: {e:#}");
+                problems.push(format!("{e:#}"));
+            }
+        }
+        (!problems.is_empty()).then(|| format!("Failed to update the LOOT masterlist: {}", problems.join("; ")))
     }
 
     pub fn purge(self: &Arc<Self>) {
         let this = self.clone();
         self.spawn(async move {
             let _guard = this.deploy_lock.lock().await;
+            this.refuse_while_running()?;
             let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
             this.set_activity(Some("Purging deployed mods…".into()));
             let manifest = this.paths.deployment_manifest(game.id());
-            let n = tokio::task::spawn_blocking(move || deploy::purge(&manifest)).await??;
+            let result = tokio::task::spawn_blocking(move || deploy::purge(&manifest)).await;
             this.set_activity(None);
-            this.notify(Level::Success, format!("Purged {n} deployed files"));
+            let r = result??;
+            if let Err(e) = this.purge_settings().await {
+                this.notify(Level::Error, format!("Failed to purge ini edits: {e:#}"));
+            }
+            this.discover_tools();
+            for w in &r.warnings {
+                tracing::warn!("purge: {w}");
+            }
+            if r.warnings.is_empty() {
+                this.notify(Level::Success, format!("Purged {} deployed files", r.removed));
+            } else {
+                this.notify(
+                    Level::Warning,
+                    format!(
+                        "Purged {} deployed files; {} left in place or not restored (changed outside Vortex RS or in use, see the log)",
+                        r.removed,
+                        r.warnings.len()
+                    ),
+                );
+            }
             Ok(())
         });
     }
@@ -713,9 +967,8 @@ impl Engine {
             }
         };
         match parsed.kind {
-            crate::nexus::nxm::NxmKind::Collection { .. } => {
-                self.install_collection(url.to_string(), false, crate::profiles::ProfileTarget::Auto)
-            }
+            // Like upstream: download it, then ask (profile, start now or later).
+            crate::nexus::nxm::NxmKind::Collection { .. } => self.add_collection(url.to_string()),
             crate::nexus::nxm::NxmKind::Mod { mod_id, file_id } => {
                 let auth = parsed.key.clone().zip(parsed.expires);
                 if let Some(auth) = auth.clone() {
@@ -741,8 +994,8 @@ impl Engine {
         auth: Option<(String, i64)>,
     ) -> Result<()> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
-        if domain != game.nexus_domain() {
-            anyhow::bail!("That file is for \"{domain}\", but {} is the managed game", game.name());
+        if !domain.eq_ignore_ascii_case(game.nexus_domain()) {
+            return Err(games::other_game_error("That file", domain, game.as_ref()));
         }
         let info = self.nexus.file_info(domain, mod_id, file_id).await.ok();
         let name = info.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| format!("{mod_id}-{file_id}"));
@@ -796,6 +1049,7 @@ impl Engine {
         self.set_activity(Some(format!("Installing {mod_name}…")));
         let _permit = self.install_sem.clone().acquire_owned().await?;
         let (g, a, f, n) = (game.clone(), archive.clone(), folder.clone(), mod_name.clone());
+        let prompt = self.fomod_prompt();
         let outcome = tokio::task::spawn_blocking(move || {
             crate::install::pipeline::install(&crate::install::pipeline::InstallRequest {
                 archive: &a,
@@ -807,6 +1061,7 @@ impl Engine {
                 choices: None,
                 file_list: None,
                 unattended: false,
+                prompt: Some(prompt.as_ref()),
             })
         })
         .await?;

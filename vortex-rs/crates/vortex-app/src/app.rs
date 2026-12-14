@@ -4,7 +4,7 @@
 //! bumps a revision counter whenever state changes; a 100 ms ticker here
 //! compares it and redraws only when something changed (or progress moved).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -68,14 +68,25 @@ pub enum Page {
     Games,
     Settings,
     Mods,
+    Plugins,
     Collections,
     Profiles,
+    Tools,
     Downloads,
 }
 
 impl Page {
-    pub const ORDER: [Page; 7] =
-        [Page::Dashboard, Page::Mods, Page::Collections, Page::Profiles, Page::Downloads, Page::Games, Page::Settings];
+    pub const ORDER: [Page; 9] = [
+        Page::Dashboard,
+        Page::Mods,
+        Page::Plugins,
+        Page::Collections,
+        Page::Profiles,
+        Page::Tools,
+        Page::Downloads,
+        Page::Games,
+        Page::Settings,
+    ];
 
     /// For `--page <name>` on the command line.
     pub fn from_name(name: &str) -> Option<Page> {
@@ -86,7 +97,7 @@ impl Page {
     pub fn spine(self) -> Spine {
         match self {
             Page::Dashboard | Page::Games | Page::Settings => Spine::Home,
-            Page::Mods | Page::Collections | Page::Profiles => Spine::Game,
+            Page::Mods | Page::Plugins | Page::Collections | Page::Profiles | Page::Tools => Spine::Game,
             Page::Downloads => Spine::Downloads,
         }
     }
@@ -122,15 +133,34 @@ pub struct MainView {
     pub collection_url: Entity<InputState>,
     pub api_key: Entity<InputState>,
     pub mod_search: Entity<InputState>,
-    pub include_optional: bool,
-    /// Which profile a collection installed from the Collections page goes into.
-    pub collection_profile: vortex_core::profiles::ProfileTarget,
+
+    // Collection install dialogs
+    pub collection_query: Option<crate::pages::collection_dialogs::CollectionQuery>,
+    /// Added collections whose start dialog was shown, by `(slug, started)`.
+    pub queried: HashSet<(String, Instant)>,
+    /// The collection whose "installation complete" dialog is open.
+    pub finished_dialog: Option<String>,
+    /// Installs whose finished dialog was shown, by `(slug, started)`.
+    pub finished_seen: HashSet<(String, Instant)>,
+    /// The FOMOD dialog's option under the pointer.
+    pub fomod_hovered: Option<crate::pages::fomod_dialog::Hovered>,
+
+    // Tools
+    pub tool_editor: Option<crate::pages::tools::ToolEditor>,
+    /// A launch waiting for the "Pending deployment" answer.
+    pub pending_launch: Option<crate::pages::tools::LaunchTarget>,
+    /// The engine's last start that was acted on ("On Start").
+    pub started_seen: u64,
+    /// The tool whose end brings the window back.
+    pub recover_after: Option<String>,
 
     // Profiles page
     pub profile_name: Entity<InputState>,
     pub profile_dialog: Option<crate::pages::profiles::ProfileDialog>,
     pub profile_copy_active: bool,
     pub confirm_delete_profile: Option<String>,
+    /// A deleted profile's own save games: asks whether to remove them.
+    pub deleted_profile_saves: Option<std::path::PathBuf>,
 
     // Mods page
     pub mod_filter: crate::pages::mods::ModFilter,
@@ -139,12 +169,15 @@ pub struct MainView {
     pub selected_mod: Option<String>,
     pub confirm_remove: Option<String>,
     pub mods_scroll: UniformListScrollHandle,
+    pub plugins_scroll: UniformListScrollHandle,
+    pub plugin_rows: Vec<vortex_core::games::gamebryo::plugins::PluginRow>,
 
     // Collections page
     pub selected_collection: Option<String>,
     pub collection_tab: crate::pages::collections::Tab,
     pub members_scroll: UniformListScrollHandle,
     pub detail_members: Vec<vortex_core::engine::MemberView>,
+    pub member_filter: crate::pages::collection_dialogs::MemberFilter,
 
     // Downloads page
     pub downloads_scroll: UniformListScrollHandle,
@@ -180,7 +213,7 @@ impl MainView {
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&collection_url, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
-                this.start_collection_install(window, cx);
+                this.add_collection_from_input(window, cx);
             }
         }));
         subs.push(cx.subscribe_in(&api_key, window, |this, _, ev: &InputEvent, window, cx| {
@@ -214,6 +247,7 @@ impl MainView {
         if page == Page::Mods {
             window.focus(&list_focus, cx);
         }
+        let engine_started = engine.snapshot().started.as_ref().map_or(0, |s| s.seq);
         Self {
             engine,
             page,
@@ -231,22 +265,33 @@ impl MainView {
             collection_url,
             api_key,
             mod_search,
-            include_optional: false,
-            collection_profile: Default::default(),
+            collection_query: None,
+            queried: HashSet::new(),
+            finished_dialog: None,
+            finished_seen: HashSet::new(),
+            fomod_hovered: None,
+            tool_editor: None,
+            pending_launch: None,
+            started_seen: engine_started,
+            recover_after: None,
             profile_name,
             profile_dialog: None,
             profile_copy_active: false,
             confirm_delete_profile: None,
+            deleted_profile_saves: None,
             mod_filter: Default::default(),
             mod_rows: Vec::new(),
             mod_rows_key: (u64::MAX, String::new(), Default::default()),
             selected_mod: None,
             confirm_remove: None,
             mods_scroll: UniformListScrollHandle::new(),
+            plugins_scroll: UniformListScrollHandle::new(),
+            plugin_rows: Vec::new(),
             selected_collection: None,
             collection_tab: Default::default(),
             members_scroll: UniformListScrollHandle::new(),
             detail_members: Vec::new(),
+            member_filter: Default::default(),
             downloads_scroll: UniformListScrollHandle::new(),
             download_rows: Vec::new(),
             download_rows_key: u64::MAX,
@@ -273,6 +318,7 @@ impl MainView {
         };
         if rev != self.seen_revision {
             self.seen_revision = rev;
+            self.check_collection_dialogs(window, cx);
             cx.notify();
         } else if busy && self.last_busy_draw.elapsed() >= Duration::from_millis(250) {
             // Progress lives in atomics (no revision bump): redraw at 4 Hz.
@@ -317,7 +363,9 @@ impl MainView {
         cx.notify();
     }
 
-    pub fn start_collection_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Add the pasted collection. Once it is downloaded, the "collection
+    /// added" dialog asks which profile to install it into.
+    pub fn add_collection_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.collection_url.read(cx).value().trim().to_string();
         if url.is_empty() {
             return;
@@ -329,10 +377,9 @@ impl MainView {
         }
         match vortex_core::nexus::nxm::parse_collection_reference(&url) {
             Ok((_, slug, _)) => {
-                self.engine.install_collection(url, self.include_optional, self.collection_profile);
+                self.engine.add_collection(url);
                 self.collection_url.update(cx, |s, cx| s.set_value("", window, cx));
-                self.selected_collection = Some(slug);
-                self.page = Page::Collections;
+                self.show_collection(slug, Default::default(), window, cx);
             }
             Err(e) => self.engine.notify(Level::Error, format!("{e:#}")),
         }
@@ -733,11 +780,16 @@ impl MainView {
                 let mods = s.game_state.mods.len();
                 let running = s.installs.iter().filter(|i| i.stage.is_running()).count();
                 let profiles = s.game_state.profiles.len();
-                vec![
-                    (Page::Mods, "puzzle", "Mods", Some(mods.to_string()).filter(|_| mods > 0)),
-                    (Page::Collections, "library", "Collections", Some(format!("{running} installing")).filter(|_| running > 0)),
-                    (Page::Profiles, "users", "Profiles", Some(profiles.to_string()).filter(|_| profiles > 1)),
-                ]
+                let plugins = s.plugins.as_ref().map(|p| p.iter().filter(|r| r.enabled).count());
+                let mut items = vec![(Page::Mods, "puzzle", "Mods", Some(mods.to_string()).filter(|_| mods > 0))];
+                // Upstream's Plugins page exists for games with plugins.
+                if let Some(enabled) = plugins {
+                    items.push((Page::Plugins, "layers", "Plugins", Some(enabled.to_string()).filter(|_| enabled > 0)));
+                }
+                items.push((Page::Collections, "library", "Collections", Some(format!("{running} installing")).filter(|_| running > 0)));
+                items.push((Page::Profiles, "users", "Profiles", Some(profiles.to_string()).filter(|_| profiles > 1)));
+                items.push((Page::Tools, "wrench", "Tools", None));
+                items
             }
             Spine::Downloads => {
                 let n = self.engine.snapshot().active_downloads.len();
@@ -775,10 +827,15 @@ impl MainView {
         }
 
         let show_actions = spine != Spine::Home && self.engine.snapshot().game.as_ref().is_some_and(|g| g.dir.is_some());
-        let (needs_deploy, deploying) = {
+        let (needs_deploy, deploying, running, game_name, launcher) = {
             let s = self.engine.snapshot();
-            (s.needs_deploy, s.deploying)
+            let launcher = s.primary_tool.as_ref().and_then(|id| s.tools.iter().find(|t| &t.id == id)).map(|t| t.name.clone());
+            (s.needs_deploy, s.deploying, s.game_running, s.game.as_ref().map(|g| g.name.clone()).unwrap_or_default(), launcher)
         };
+        // Upstream disables Play while the game, the launcher or an exclusive
+        // tool runs, and during a deployment.
+        let play_disabled = running || deploying;
+        let pinned = if show_actions { self.render_pinned_tools(collapsed, cx) } else { None };
 
         div()
             .relative()
@@ -797,6 +854,7 @@ impl MainView {
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .children(pinned)
                         .when(needs_deploy || deploying, |d| {
                             d.child(
                                 div()
@@ -838,11 +896,25 @@ impl MainView {
                                 .text_color(p.text_inverted)
                                 .text_size(px(16.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(p.text_subdued))
+                                .when(play_disabled, |d| d.opacity(0.5))
+                                .when(!play_disabled, |d| d.cursor_pointer().hover(|s| s.bg(p.text_subdued)))
                                 .child(icon("play").with_size(px(22.)))
-                                .when(!collapsed, |d| d.child("Play"))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.launch_game())),
+                                .when(!collapsed, |d| d.child(if running { "Running..." } else { "Play" }))
+                                .tooltip(move |window, cx| {
+                                    let mut lines = vec![if running { "Running...".to_string() } else { format!("Play {game_name}") }];
+                                    if deploying {
+                                        lines.push("Waiting for mod changes to apply".into());
+                                    }
+                                    if let Some(tool) = &launcher {
+                                        lines.push(format!("Launch with {tool}"));
+                                    }
+                                    gpui_kit::component::tooltip::Tooltip::new(lines.join("\n")).build(window, cx)
+                                })
+                                .when(!play_disabled, |d| {
+                                    d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.launch(crate::pages::tools::LaunchTarget::Play, window, cx)
+                                    }))
+                                }),
                         ),
                 )
             })
@@ -854,8 +926,10 @@ impl MainView {
             Page::Games => self.render_games(window, cx),
             Page::Settings => self.render_settings(window, cx),
             Page::Mods => self.render_mods(window, cx),
+            Page::Plugins => self.render_plugins(window, cx),
             Page::Collections => self.render_collections(window, cx),
             Page::Profiles => self.render_profiles(window, cx),
+            Page::Tools => self.render_tools(window, cx),
             Page::Downloads => self.render_downloads(window, cx),
         }
     }
@@ -1161,7 +1235,9 @@ pub fn c_rgb(hex: u32) -> Hsla {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        self.apply_on_start(window, cx);
         let content = self.render_content(window, cx);
+        let has_installer_dialog = self.engine.snapshot().installer_dialog.is_some();
         div()
             .id("vortex-root")
             .key_context("VortexMain")
@@ -1210,7 +1286,10 @@ impl Render for MainView {
                 this.account_menu_open = false;
                 this.profile_dialog = None;
                 this.confirm_delete_profile = None;
+                this.deleted_profile_saves = None;
                 this.confirm_remove = None;
+                this.tool_editor = None;
+                this.pending_launch = None;
                 cx.notify();
             }))
             .child(self.render_spine(cx))
@@ -1253,7 +1332,14 @@ impl Render for MainView {
             .when(self.tray_open, |d| d.child(self.render_tray(cx)))
             .when(self.account_menu_open, |d| d.child(self.render_account_menu(cx)))
             .when(self.profile_dialog.is_some(), |d| d.child(self.render_profile_dialog(cx)))
+            .when(self.deleted_profile_saves.is_some(), |d| d.child(self.render_deleted_profile_saves(cx)))
+            .when(self.collection_query.is_some(), |d| d.child(self.render_collection_query(cx)))
+            .when(self.finished_dialog.is_some(), |d| d.child(self.render_collection_finished(cx)))
             .when(self.login_open, |d| d.child(self.render_login_dialog(cx)))
+            .when(self.tool_editor.is_some(), |d| d.child(self.render_tool_editor(cx)))
+            .when(self.pending_launch.is_some(), |d| d.child(self.render_pending_deployment(cx)))
+            // Last: an install is waiting on it, whatever else is open.
+            .when(has_installer_dialog, |d| d.child(self.render_installer_dialog(cx)))
     }
 }
 

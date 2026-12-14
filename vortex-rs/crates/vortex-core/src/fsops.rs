@@ -94,6 +94,70 @@ pub fn remove_empty_dirs_up_to(dir: &Path, stop: &Path) {
     }
 }
 
+/// Rename `from` to `to`, failing with `AlreadyExists` rather than replacing
+/// whatever is at `to` (std's `rename` replaces it). Used wherever the file at
+/// `to` may belong to the user.
+pub fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let (from, to) = (wide(from), wide(to));
+        // No MOVEFILE_REPLACE_EXISTING: fails with ERROR_ALREADY_EXISTS instead.
+        // SAFETY: both buffers are NUL-terminated and outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata(to) {
+            Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(from, to),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// NUL-terminated UTF-16 path for Win32 calls. Long absolute paths get the
+/// `\\?\` prefix, without which most calls stop at 260 characters.
+#[cfg(windows)]
+fn wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let s = p.as_os_str();
+    let mut out: Vec<u16> = Vec::with_capacity(s.len() + 8);
+    let unc = s.encode_wide().take(2).eq([b'\\' as u16; 2]);
+    if s.len() > 240 && p.is_absolute() && !unc {
+        out.extend(r"\\?\".encode_utf16());
+        out.extend(s.encode_wide().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }));
+    } else {
+        out.extend(s.encode_wide());
+    }
+    out.push(0);
+    out
+}
+
+/// Turn a relative path from an installer, a collection or a mod's metadata
+/// into a native relative path that stays inside whatever folder it is joined
+/// to. Both `/` and `\` separate. `.` and empty parts are dropped, `..` steps
+/// back within the path. `None` when it would climb out, or when a part could
+/// name something else on Windows: a drive (`C:`), an NTFS stream (`a:b`), or
+/// a name Windows trims to nothing or to `..` (`...`, `.. `).
+pub fn confined_rel(rel: &str) -> Option<std::path::PathBuf> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rel.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p if p.contains(':') || p.trim_end_matches(['.', ' ']).is_empty() => return None,
+            p => parts.push(p),
+        }
+    }
+    Some(parts.iter().collect())
+}
+
 /// Make a string safe as a single path component on every platform.
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
@@ -120,5 +184,44 @@ mod tests {
         let v: serde_json::Value = read_json(&p).unwrap().unwrap();
         assert_eq!(v["a"], 1);
         assert!(read_json::<serde_json::Value>(&dir.path().join("missing.json")).unwrap().is_none());
+    }
+
+    #[test]
+    fn confined_rel_stays_inside() {
+        use std::path::PathBuf;
+        let p = |s: &str| confined_rel(s);
+        assert_eq!(p("a/b.txt"), Some(PathBuf::from("a").join("b.txt")));
+        assert_eq!(p("a\\b.txt"), Some(PathBuf::from("a").join("b.txt")));
+        assert_eq!(p("./a//b/"), Some(PathBuf::from("a").join("b")));
+        assert_eq!(p("/a/b"), Some(PathBuf::from("a").join("b")));
+        assert_eq!(p("a/x/../b"), Some(PathBuf::from("a").join("b")));
+        assert_eq!(p(""), Some(PathBuf::new()));
+        assert_eq!(p("../evil"), None);
+        assert_eq!(p("a/../../evil"), None);
+        assert_eq!(p("a\\..\\..\\evil"), None);
+        assert_eq!(p("C:\\Windows\\x.dll"), None);
+        assert_eq!(p("C:x"), None);
+        assert_eq!(p("a/file.txt:stream"), None);
+        assert_eq!(p("a/.../b"), None);
+        assert_eq!(p("a/.. /b"), None);
+        // Leading separators (UNC or rooted paths) are kept inside too.
+        assert_eq!(p("\\\\server\\share\\x"), Some(["server", "share", "x"].iter().collect()));
+    }
+
+    #[test]
+    fn rename_no_clobber_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let err = rename_no_clobber(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        let c = dir.path().join("c");
+        rename_no_clobber(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&c).unwrap(), "a");
+        let missing = rename_no_clobber(&dir.path().join("nope"), &dir.path().join("d")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
     }
 }

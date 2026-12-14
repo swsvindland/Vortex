@@ -118,6 +118,8 @@ struct Ctx {
     cancel: Arc<AtomicBool>,
     plans: parking_lot::Mutex<Vec<Plan>>,
     premium: bool,
+    /// Profile the members are enabled in (maybe not the active one).
+    profile: String,
 }
 
 impl Ctx {
@@ -144,10 +146,31 @@ impl Ctx {
 }
 
 impl Engine {
-    /// Install a collection from a website URL or nxm:// link.
-    pub fn install_collection(self: &Arc<Self>, input: String, include_optional: bool, target: ProfileTarget) {
+    /// Add a collection from a website URL or nxm:// link: download it, then
+    /// wait in [`InstallStage::Added`] until the user picks a profile and
+    /// starts it with [`Engine::begin_collection_install`], like upstream's
+    /// "collection added" dialog (InstallDriver step `query`).
+    pub fn add_collection(self: &Arc<Self>, input: String) {
         let this = self.clone();
-        self.spawn(async move { this.install_collection_async(input, include_optional, target).await });
+        self.spawn(async move { this.add_collection_async(input).await.map(|_| ()) });
+    }
+
+    /// Start installing an added collection into `profile`. With `switch`
+    /// that profile is made active first; without, its mods are installed and
+    /// enabled in that profile while the active one stays as it is (upstream's
+    /// "No" to "Do you want to switch to this profile?").
+    /// "Skip plugin rules" in the install dialog (Bethesda games).
+    pub fn set_skip_plugin_rules(&self, slug: &str, skip: bool) {
+        self.mutate(|s| {
+            if let Some(i) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                i.skip_plugin_rules = skip;
+            }
+        });
+    }
+
+    pub fn begin_collection_install(self: &Arc<Self>, slug: String, profile: String, switch: bool, include_optional: bool) {
+        let this = self.clone();
+        self.spawn(async move { this.begin_collection_install_async(&slug, &profile, switch, include_optional).await });
     }
 
     pub fn cancel_collection_install(&self, slug: &str) {
@@ -166,12 +189,27 @@ impl Engine {
         }
     }
 
+    /// Add and install in one go, without asking (the CLI): `target` picks
+    /// the profile, which is made active.
     pub async fn install_collection_async(
         self: &Arc<Self>,
         input: String,
         include_optional: bool,
         target: ProfileTarget,
     ) -> Result<()> {
+        let slug = self.add_collection_async(input).await?;
+        let (name, recommends_new) = {
+            let s = self.snapshot();
+            let i = s.installs.iter().find(|i| i.slug == slug).ok_or_else(|| anyhow!("collection {slug} vanished"))?;
+            (i.name.clone(), i.recommend_new_profile)
+        };
+        self.profile_for_collection(&slug, &name, target, recommends_new).await?;
+        let profile = self.snapshot().game_state.active_profile.clone();
+        self.begin_collection_install_async(&slug, &profile, false, include_optional).await
+    }
+
+    /// See [`Engine::add_collection`]. Returns the collection's slug.
+    pub async fn add_collection_async(self: &Arc<Self>, input: String) -> Result<String> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
         let game_dir = self
             .game_dir()
@@ -180,8 +218,8 @@ impl Engine {
             bail!("Log in to Nexus Mods first (Settings → Nexus Mods)");
         }
         let (domain, slug, revision) = parse_collection_reference(&input)?;
-        if domain != game.nexus_domain() {
-            bail!("This collection is for \"{domain}\", but {} is the managed game", game.name());
+        if !domain.eq_ignore_ascii_case(game.nexus_domain()) {
+            return Err(crate::games::other_game_error("This collection", &domain, game.as_ref()));
         }
         if self.snapshot().installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
             bail!("That collection is already being installed");
@@ -189,28 +227,118 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         self.mutate(|s| {
             s.installs.retain(|i| i.slug != slug);
-            s.installs.push(CollectionInstall {
-                slug: slug.clone(),
-                name: slug.clone(),
-                revision: revision.unwrap_or(0),
-                author: String::new(),
-                stage: InstallStage::Resolving,
-                members: Vec::new(),
-                started: Instant::now(),
-                elapsed: None,
-                error: None,
-                current_phase: None,
-                cancel: cancel.clone(),
-                instructions: None,
-            })
+            s.installs.push(CollectionInstall::new(&slug, revision.unwrap_or(0), cancel));
+        });
+        let added = self.read_added_collection(game, game_dir, &slug, revision).await;
+        self.mutate(|s| {
+            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                match &added {
+                    Ok(()) => v.stage = InstallStage::Added,
+                    Err(e) => {
+                        v.stage = InstallStage::Failed;
+                        v.error = Some(format!("{e:#}"));
+                        v.elapsed = Some(v.started.elapsed());
+                    }
+                }
+            }
+        });
+        added.map(|()| slug)
+    }
+
+    /// Download the collection and fill in what the start dialog shows.
+    async fn read_added_collection(
+        self: &Arc<Self>,
+        game: Arc<dyn GameSupport>,
+        game_dir: PathBuf,
+        slug: &str,
+        revision: Option<u32>,
+    ) -> Result<()> {
+        let (meta, folder, _) = self.fetch_collection(game.id(), slug, revision).await?;
+        let bytes = fs::read(folder.join("collection.json")).context("reading collection.json")?;
+        let collection: CollectionJson = serde_json::from_slice(&bytes).context("parsing collection.json")?;
+        let recommend_new_profile = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.pointer("/collectionConfig/recommendNewProfile").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        let installed_game_version = tokio::task::spawn_blocking(move || game.installed_version(&game_dir)).await.ok().flatten();
+        let views = member_views(&collection);
+        self.mutate(|s| {
+            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                v.name = if meta.name.is_empty() { collection.info.name.clone() } else { meta.name.clone() };
+                v.revision = meta.revision;
+                if v.author.is_empty() {
+                    v.author = collection.info.author.clone();
+                }
+                v.summary = meta.summary.clone();
+                v.instructions = collection.info.install_instructions.clone().filter(|t| !t.trim().is_empty());
+                v.recommend_new_profile = recommend_new_profile;
+                v.game_versions = collection.info.game_versions.clone().unwrap_or_default();
+                v.installed_game_version = installed_game_version;
+                v.members = views;
+            }
+        });
+        Ok(())
+    }
+
+    /// See [`Engine::begin_collection_install`].
+    pub async fn begin_collection_install_async(
+        self: &Arc<Self>,
+        slug: &str,
+        profile: &str,
+        switch: bool,
+        include_optional: bool,
+    ) -> Result<()> {
+        let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
+        let game_dir = self
+            .game_dir()
+            .ok_or_else(|| anyhow!("{} installation not found; set its folder in Settings", game.name()))?;
+        if !self.nexus.has_api_key() {
+            bail!("Log in to Nexus Mods first (Settings → Nexus Mods)");
+        }
+        let revision = {
+            let s = self.snapshot();
+            if s.installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
+                bail!("That collection is already being installed");
+            }
+            if !s.game_state.profiles.contains_key(profile) {
+                bail!("There is no profile with id {profile}");
+            }
+            s.installs
+                .iter()
+                .find(|i| i.slug == slug)
+                .map(|i| i.revision)
+                .filter(|&r| r != 0)
+                .or_else(|| s.game_state.collections.get(slug).map(|c| c.revision))
+        };
+        if switch {
+            // Refused while another collection installs; deploys the profile's mods.
+            self.switch_profile_async(profile).await?;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.mutate(|s| {
+            let v = match s.installs.iter().position(|i| i.slug == slug) {
+                Some(ix) => &mut s.installs[ix],
+                None => {
+                    s.installs.push(CollectionInstall::new(slug, revision.unwrap_or(0), cancel.clone()));
+                    s.installs.last_mut().expect("just pushed")
+                }
+            };
+            v.stage = InstallStage::Resolving;
+            v.cancel = cancel.clone();
+            v.started = Instant::now();
+            v.elapsed = None;
+            v.error = None;
+            v.current_phase = None;
+            v.profile = Some(profile.to_string());
         });
         let premium = match self.nexus.user() {
             Some(u) => u.is_premium,
             None => self.nexus.validate().await.map(|u| u.is_premium).unwrap_or(false),
         };
         let started = Instant::now();
+        let domain = game.nexus_domain().to_string();
         let result = self
-            .run_collection(game, game_dir, domain, slug.clone(), revision, include_optional, target, cancel.clone(), premium)
+            .run_collection(game, game_dir, domain, slug, revision, profile, include_optional, cancel.clone(), premium)
             .await;
         let was_cancelled = cancel.load(Ordering::Relaxed);
         self.mutate(|s| {
@@ -241,15 +369,18 @@ impl Engine {
         game: Arc<dyn GameSupport>,
         game_dir: PathBuf,
         domain: String,
-        slug: String,
+        slug: &str,
         revision: Option<u32>,
+        profile: &str,
         include_optional: bool,
-        target: ProfileTarget,
         cancel: Arc<AtomicBool>,
         premium: bool,
     ) -> Result<()> {
         // Fail before downloading gigabytes if deploying would be refused.
-        let theirs = crate::deploy::vortex_deployed_files(&game_dir);
+        let theirs: usize = crate::games::deployment_roots(game.as_ref(), &game_dir)
+            .iter()
+            .map(|d| crate::deploy::vortex_deployed_files(d))
+            .sum();
         if theirs > 0 {
             bail!(
                 "Vortex has {theirs} files deployed in {}. Purge them in Vortex first (Mods → Purge), \
@@ -257,19 +388,21 @@ impl Engine {
                 game_dir.display()
             );
         }
-        let (meta, collection_folder, folder_name) = self.fetch_collection(game.id(), &slug, revision).await?;
-
-        // The profile goes first: mods this install enables are enabled in it.
-        let recommends_new = fs::read(collection_folder.join("collection.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.pointer("/collectionConfig/recommendNewProfile").and_then(serde_json::Value::as_bool))
-            .unwrap_or(false);
-        let name = if meta.name.is_empty() { slug.clone() } else { meta.name.clone() };
-        self.profile_for_collection(&slug, &name, target, recommends_new).await?;
-
-        self.install_from_folder(game, game_dir, domain, meta, collection_folder, folder_name, include_optional, cancel, premium)
-            .await
+        // Reuses the archive and folder the add step left.
+        let (meta, collection_folder, folder_name) = self.fetch_collection(game.id(), slug, revision).await?;
+        self.install_from_folder(
+            game,
+            game_dir,
+            domain,
+            meta,
+            collection_folder,
+            folder_name,
+            include_optional,
+            cancel,
+            premium,
+            profile.to_string(),
+        )
+        .await
     }
 
     /// Resolve a collection revision and unpack its archive into staging
@@ -375,6 +508,7 @@ impl Engine {
         include_optional: bool,
         cancel: Arc<AtomicBool>,
         premium: bool,
+        profile: String,
     ) -> Result<()> {
         let slug = meta.slug.clone();
         let rev_no = meta.revision;
@@ -398,32 +532,11 @@ impl Engine {
                 mod_id: None,
             })
             .collect();
-        let views: Vec<MemberView> = collection
-            .mods
-            .iter()
-            .map(|m| MemberView {
-                name: m.name.clone(),
-                version: m.version.clone().unwrap_or_default(),
-                phase: m.phase(),
-                optional: m.optional,
-                source: match m.source.kind {
-                    SourceType::Nexus => "Nexus Mods",
-                    SourceType::Bundle => "Bundled",
-                    SourceType::Direct => "Direct",
-                    SourceType::Browse => "Browse",
-                    SourceType::Manual => "Manual",
-                    SourceType::Unknown => "Unknown",
-                },
-                status: MemberStatus::Pending,
-                message: None,
-                size: m.source.file_size,
-                progress: None,
-                mod_id: None,
-                reused: None,
-            })
-            .collect();
+        let views = member_views(&collection);
         let required = collection.mods.iter().filter(|m| !m.optional).count();
         let optional = collection.mods.len() - required;
+        let skip_plugin_rules =
+            self.snapshot().installs.iter().find(|i| i.slug == slug).is_some_and(|i| i.skip_plugin_rules);
         self.mutate_persisted(|s| {
             if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
                 v.members = views;
@@ -449,6 +562,8 @@ impl Engine {
                     optional,
                     failed: Vec::new(),
                     load_order: collection.load_orders(),
+                    plugin_setup: game.loot().map(|_| collection.plugin_setup()),
+                    skip_plugin_rules,
                 },
             );
         });
@@ -463,7 +578,12 @@ impl Engine {
             cancel: cancel.clone(),
             plans: parking_lot::Mutex::new(plans),
             premium,
+            profile: profile.clone(),
         });
+        // Mods go into an inactive profile without being deployed: they are
+        // deployed when that profile is switched to. (Switching is refused
+        // while a collection installs, so this holds for the whole install.)
+        let deploys = self.snapshot().game_state.active_profile == profile;
 
         // 4. What do we already have?
         prepare(&ctx, include_optional).await?;
@@ -568,7 +688,7 @@ impl Engine {
                     Ok(None) | Err(_) => {}
                 }
             }
-            if installed_this_phase > 0 {
+            if installed_this_phase > 0 && deploys {
                 ctx.view(|v| v.stage = InstallStage::Deploying);
                 self.deploy_with(false).await.with_context(|| format!("deploying phase {phase}"))?;
                 ctx.view(|v| v.stage = InstallStage::Installing);
@@ -578,8 +698,27 @@ impl Engine {
         // 7. Rules, final deploy, load order.
         ctx.view(|v| v.stage = InstallStage::Finalizing);
         apply_collection_rules(&ctx, &collection);
-        ctx.view(|v| v.stage = InstallStage::Deploying);
-        let summary = self.deploy_now().await?;
+        // Bethesda games: the collection's plugins and LOOT rules apply after
+        // the profile's next full deploy, the one just below when it is the
+        // active profile (upstream's parser runs right after the final deploy).
+        if game.loot().is_some() {
+            self.mutate_persisted(|s| {
+                if let Some(p) = s.game_state.profiles.get_mut(&profile)
+                    && !p.pending_plugin_setup.contains(&slug)
+                {
+                    p.pending_plugin_setup.push(slug.clone());
+                }
+            });
+        }
+        let deployed_files = if deploys {
+            ctx.view(|v| v.stage = InstallStage::Deploying);
+            let summary = self.deploy_now().await?;
+            // The phase deploys already linked most files, so the final
+            // deploy's `linked` is ~0: count what is deployed in total.
+            Some(summary.report.linked + summary.report.unchanged)
+        } else {
+            None
+        };
         let failed: Vec<String> = ctx
             .plans
             .lock()
@@ -596,17 +735,22 @@ impl Engine {
         let installed = ctx.plans.lock().iter().filter(|p| p.status == MemberStatus::Installed).count();
         let elapsed = self.snapshot().installs.iter().find(|i| i.slug == slug).map(|i| i.started.elapsed()).unwrap_or_default();
         if failed.is_empty() {
-            self.notify(
-                Level::Success,
-                format!(
-                    // The phase deploys already linked most files, so the final
-                    // deploy's `linked` is ~0: count what is deployed in total.
-                    "{}: {installed} mods installed and deployed in {} ({} files deployed)",
+            let text = match deployed_files {
+                Some(files) => format!(
+                    "{}: {installed} mods installed and deployed in {} ({files} files deployed)",
                     collection.info.name,
                     fmt_duration(elapsed),
-                    summary.report.linked + summary.report.unchanged
                 ),
-            );
+                None => {
+                    let profile_name = self.snapshot().game_state.profiles.get(&profile).map(|p| p.name.clone()).unwrap_or_default();
+                    format!(
+                        "{}: {installed} mods installed in {} into profile \"{profile_name}\". They are deployed when you switch to it.",
+                        collection.info.name,
+                        fmt_duration(elapsed),
+                    )
+                }
+            };
+            self.notify(Level::Success, text);
             Ok(())
         } else {
             self.notify(
@@ -623,6 +767,34 @@ impl Engine {
     {
         tokio::spawn(fut);
     }
+}
+
+/// One row per collection member, all pending.
+fn member_views(collection: &CollectionJson) -> Vec<MemberView> {
+    collection
+        .mods
+        .iter()
+        .map(|m| MemberView {
+            name: m.name.clone(),
+            version: m.version.clone().unwrap_or_default(),
+            phase: m.phase(),
+            optional: m.optional,
+            source: match m.source.kind {
+                SourceType::Nexus => "Nexus Mods",
+                SourceType::Bundle => "Bundled",
+                SourceType::Direct => "Direct",
+                SourceType::Browse => "Browse",
+                SourceType::Manual => "Manual",
+                SourceType::Unknown => "Unknown",
+            },
+            status: MemberStatus::Pending,
+            message: None,
+            size: m.source.file_size,
+            progress: None,
+            mod_id: None,
+            reused: None,
+        })
+        .collect()
 }
 
 fn fmt_duration(d: Duration) -> String {
@@ -656,12 +828,12 @@ async fn prepare(ctx: &Arc<Ctx>, include_optional: bool) -> Result<()> {
         if let Some(existing) = find_installed(&mods, &spec, &ctx.slug) {
             let id = existing.id.clone();
             engine.mutate_persisted(|s| {
-                if let Some(m) = s.game_state.mods.get_mut(&id) {
-                    m.enabled = true;
-                    if m.collection.is_none() {
-                        m.collection = Some(ctx.slug.clone());
-                    }
+                if let Some(m) = s.game_state.mods.get_mut(&id)
+                    && m.collection.is_none()
+                {
+                    m.collection = Some(ctx.slug.clone());
                 }
+                s.game_state.set_enabled_in(&ctx.profile, &id, true);
             });
             ctx.plans.lock()[i].mod_id = Some(id.clone());
             ctx.view(|v| {
@@ -975,6 +1147,8 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let collection_folder = ctx.collection_folder.clone();
     let spec2 = spec.clone();
     let folder2 = folder.clone();
+    // A member without recorded choices asks, as upstream's does.
+    let prompt = engine.fomod_prompt();
     let outcome = tokio::task::spawn_blocking(move || -> Result<crate::install::pipeline::InstallOutcome> {
         let source = match &payload {
             Payload::Archive(p) | Payload::BundledDir(p) => p.clone(),
@@ -989,6 +1163,7 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
             choices: spec2.choices.as_ref(),
             file_list: spec2.hashes.as_deref(),
             unattended: true,
+            prompt: Some(prompt.as_ref()),
         };
         let mut outcome = install(&req)?;
         if let Some(patches) = spec2.patches.as_ref().filter(|p| !p.is_empty()) {
@@ -1024,7 +1199,8 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
             .and_then(|d| d.kind.clone())
             .filter(|t| !t.is_empty() && outcome.mod_type.is_empty())
             .unwrap_or(outcome.mod_type.clone()),
-        enabled: true,
+        // Enabled below, in the profile the collection installs into.
+        enabled: false,
         installed_at: Utc::now(),
         archive_name: match &plan.payload {
             Some(Payload::Archive(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()),
@@ -1057,6 +1233,7 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     };
     engine.mutate_persisted(|s| {
         s.game_state.mods.insert(folder.clone(), entry);
+        s.game_state.set_enabled_in(&ctx.profile, &folder, true);
     });
     Ok(folder)
 }
@@ -1085,7 +1262,11 @@ fn relativize_overrides(overrides: &[String], mod_root: &Path) -> Vec<String> {
 fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap<String, String>) -> Vec<String> {
     let mut warnings = Vec::new();
     for (rel, expected_crc) in patches {
-        let rel_native: PathBuf = rel.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        // Patch paths come from the collection: never patch outside the mod.
+        let Some(rel_native) = crate::fsops::confined_rel(rel).filter(|r| !r.as_os_str().is_empty()) else {
+            warnings.push(format!("{rel}: patch skipped, the path points outside the mod"));
+            continue;
+        };
         let src = mod_dir.join(&rel_native);
         let diff = patch_dir.join(format!("{}.diff", rel_native.display()));
         let result = (|| -> Result<bool> {
@@ -1221,6 +1402,25 @@ mod tests {
         hex::encode(Md5::digest(data))
     }
 
+    #[test]
+    fn patches_stay_inside_the_mod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = tmp.path().join("staging/mod");
+        let patch_dir = tmp.path().join("collection/patches/mod");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&patch_dir).unwrap();
+        // A file next to staging that a hostile collection aims at.
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"keep me").unwrap();
+        let crc = format!("{:08X}", crc32fast::hash(b"keep me"));
+        let patches: BTreeMap<String, String> =
+            [("../../victim.txt".to_string(), crc.clone()), ("C:/victim.txt".to_string(), crc)].into();
+        let warnings = apply_patches(&mod_dir, &patch_dir, &patches);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.contains("outside the mod")), "{warnings:?}");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+    }
+
     /// A whole collection, offline: bundled mods across phases, a hash-list
     /// ("replicate") install, a binary patch, a rule, and the final deploy.
     #[test]
@@ -1277,22 +1477,8 @@ mod tests {
         write(&cfolder.join("collection.json"), serde_json::to_vec_pretty(&manifest).unwrap().as_slice());
 
         let cancel = Arc::new(AtomicBool::new(false));
-        engine.mutate(|s| {
-            s.installs.push(CollectionInstall {
-                slug: "test".into(),
-                name: "Test Collection".into(),
-                revision: 1,
-                author: "tester".into(),
-                stage: InstallStage::Preparing,
-                members: Vec::new(),
-                started: Instant::now(),
-                elapsed: None,
-                error: None,
-                current_phase: None,
-                cancel: cancel.clone(),
-                instructions: None,
-            })
-        });
+        engine.mutate(|s| s.installs.push(CollectionInstall::new("test", 1, cancel.clone())));
+        let profile = engine.snapshot().game_state.active_profile.clone();
         let meta = CollectionMeta {
             slug: "test".into(),
             revision: 1,
@@ -1304,7 +1490,8 @@ mod tests {
         let e2 = engine.clone();
         engine
             .block_on(async move {
-                e2.install_from_folder(game, game_dir.clone(), "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true).await
+                e2.install_from_folder(game, game_dir.clone(), "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true, profile)
+                    .await
             })
             .unwrap();
 
@@ -1347,8 +1534,9 @@ mod tests {
         let engine = Engine::with_paths(paths.clone()).unwrap();
         assert_eq!(engine.game_dir().as_deref(), Some(game_dir.as_path()), "must never touch the real game");
 
-        // One bundled archive mod per collection.
-        let install = |slug: &str, mod_name: &str, archive: &str, load_order: serde_json::Value| {
+        // One bundled archive mod per collection, into `profile` (default: the active one).
+        let install = |slug: &str, mod_name: &str, archive: &str, load_order: serde_json::Value, profile: Option<&str>| {
+            let profile = profile.map(str::to_string).unwrap_or_else(|| engine.snapshot().game_state.active_profile.clone());
             let folder_name = format!("collection-{slug}-rev1");
             let cfolder = paths.staging("cyberpunk2077").join(&folder_name);
             write(&cfolder.join(format!("bundled/{mod_name}/archive/pc/mod/{archive}")), slug.as_bytes());
@@ -1372,7 +1560,8 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             engine
                 .block_on(async move {
-                    e.install_from_folder(game, dir, "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true).await
+                    e.install_from_folder(game, dir, "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true, profile)
+                        .await
                 })
                 .unwrap();
         };
@@ -1386,7 +1575,7 @@ mod tests {
 
         // Existing state lands in the Default profile.
         assert_eq!(engine.snapshot().game_state.active_profile, crate::state::DEFAULT_PROFILE_ID);
-        install("alpha", "Mod A", "a.archive", json!([ { "id": "a.archive" } ]));
+        install("alpha", "Mod A", "a.archive", json!([ { "id": "a.archive" } ]), None);
         assert!(deployed("a.archive"));
 
         // Beta into a new profile: Alpha's mod is disabled there and undeployed.
@@ -1395,7 +1584,7 @@ mod tests {
             .block_on(async move { e.profile_for_collection("beta", "Beta", ProfileTarget::New, false).await })
             .unwrap();
         assert_eq!(switched.as_deref(), Some("Beta"));
-        install("beta", "Mod B", "b.archive", json!([ { "id": "b.archive" } ]));
+        install("beta", "Mod B", "b.archive", json!([ { "id": "b.archive" } ]), None);
         assert_eq!(enabled_names(), ["Mod B"]);
         assert!(deployed("b.archive") && !deployed("a.archive"));
         {
@@ -1427,6 +1616,30 @@ mod tests {
         assert_eq!(reloaded.profiles.len(), 2);
         assert_eq!(reloaded.active_profile().unwrap().name, "Beta");
         assert_eq!(reloaded.enabled_in(crate::state::DEFAULT_PROFILE_ID).len(), 1);
+
+        // Gamma into Default while Beta stays active (upstream's "No" to
+        // switching): enabled in Default only, deployed once Default is active.
+        install("gamma", "Mod G", "g.archive", json!([]), Some(crate::state::DEFAULT_PROFILE_ID));
+        assert_eq!(enabled_names(), ["Mod B"], "the active profile is untouched");
+        assert!(!deployed("g.archive"), "not deployed while its profile is inactive");
+        let e = engine.clone();
+        engine.block_on(async move { e.switch_profile_async(crate::state::DEFAULT_PROFILE_ID).await }).unwrap();
+        assert_eq!(enabled_names(), ["Mod A", "Mod G"]);
+        assert!(deployed("a.archive") && deployed("g.archive") && !deployed("b.archive"));
+    }
+
+    #[test]
+    fn game_version_mismatch() {
+        let mut i = CollectionInstall::new("x", 1, Arc::new(AtomicBool::new(false)));
+        assert!(!i.game_version_mismatch(), "nothing known");
+        i.game_versions = vec!["2.5.0.0".into()];
+        assert!(!i.game_version_mismatch(), "installed version unknown");
+        i.installed_game_version = Some("2.5.0.0".into());
+        assert!(!i.game_version_mismatch());
+        i.installed_game_version = Some("2.3.1.0".into());
+        assert!(i.game_version_mismatch());
+        i.game_versions.clear();
+        assert!(!i.game_version_mismatch(), "the curator named none");
     }
 
     #[test]

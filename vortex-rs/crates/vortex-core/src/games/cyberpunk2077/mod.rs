@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::games::{DeployContext, GameSupport, ModType};
+use crate::games::{DeployContext, GameSupport, ModType, ToolDef};
 use crate::gamestore::StoreIds;
 use crate::install::Installer;
 
@@ -33,6 +33,30 @@ pub(crate) const GAME_ID: &str = "cyberpunk2077";
 const GAME_EXE_RELATIVE_PATH: &str = "bin/x64/Cyberpunk2077.exe";
 
 pub struct Cyberpunk2077;
+
+/// The extension's `supportedTools` (`tools.redmodding.ts`, `tools.external.ts`).
+/// "REDmod Deploy Latest Load Order" is left out: the REDmod deploy it starts
+/// runs after every deployment here (see `after_deploy`).
+const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        short_name: Some("cp2077.exe -modded"),
+        relative: true,
+        parameters: &["-modded"],
+        ..ToolDef::new("V2077-game-exe-modded", "Launch Game with REDmods Enabled", &[GAME_EXE_RELATIVE_PATH])
+    },
+    ToolDef {
+        short_name: Some("REDLauncher"),
+        relative: true,
+        parameters: &["-modded"],
+        ..ToolDef::new("REDprelauncher.exe", "REDLauncher (GOG/Steam/Epic)", &["REDprelauncher.exe"])
+    },
+    ToolDef {
+        short_name: Some("CyberCAT"),
+        required_files: &["CyberCAT/CP2077SaveEditor.exe", "CyberCAT/licenses/CyberCAT.Core.LICENSE.txt"],
+        relative: true,
+        ..ToolDef::new("CyberCat", "CyberCAT Save Editor", &["CyberCAT/CP2077SaveEditor.exe"])
+    },
+];
 
 impl GameSupport for Cyberpunk2077 {
     fn id(&self) -> &'static str {
@@ -58,6 +82,14 @@ impl GameSupport for Cyberpunk2077 {
     fn executable(&self) -> &'static str {
         GAME_EXE_RELATIVE_PATH
     }
+    /// REDmods only load with `-modded` (the extension sets it while
+    /// REDmodding is on, which it always is here).
+    fn parameters(&self) -> &'static [&'static str] {
+        &["-modded"]
+    }
+    fn environment(&self) -> &'static [(&'static str, &'static str)] {
+        &[("SteamAPPId", "1091500")]
+    }
     fn installers(&self) -> Vec<Arc<dyn Installer>> {
         vec![Arc::new(pipeline::PipelineInstaller)]
     }
@@ -65,11 +97,14 @@ impl GameSupport for Cyberpunk2077 {
         // Upstream registers none: every mod deploys relative to the game folder.
         Vec::new()
     }
+    fn tools(&self) -> &'static [ToolDef] {
+        TOOLS
+    }
 
     /// The archive modlist and the REDmod modlist: upstream keeps both load
     /// orders per profile, and the port reads them back from these files.
-    fn profile_files(&self) -> &'static [&'static str] {
-        &["archive/pc/mod/modlist.txt", "V2077/modlist.txt"]
+    fn profile_files(&self, game_dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+        crate::games::in_game_dir(game_dir, &["archive/pc/mod/modlist.txt", "V2077/modlist.txt"])
     }
 
     /// Upstream writes the archive modlist whenever its load order changes,
@@ -77,7 +112,13 @@ impl GameSupport for Cyberpunk2077 {
     /// Without load order state or launch hooks, both happen here, after
     /// every deployment, with a collection's orders taking precedence. The
     /// REDmod deploy (slow) is skipped between collection install phases.
-    fn after_deploy(&self, ctx: &DeployContext) -> Result<()> {
+    fn after_deploy(&self, ctx: &DeployContext) -> Result<crate::games::PostDeploy> {
+        self.write_load_orders(ctx).map(|()| crate::games::PostDeploy::default())
+    }
+}
+
+impl Cyberpunk2077 {
+    fn write_load_orders(&self, ctx: &DeployContext) -> Result<()> {
         let game_dir = ctx.game_dir;
         redmod_deploy::ensure_dirs(game_dir);
 
@@ -120,7 +161,7 @@ mod tests {
     #[test]
     fn profile_files_are_the_load_order_files() {
         let game = std::path::Path::new("G");
-        let files: Vec<std::path::PathBuf> = Cyberpunk2077.profile_files().iter().map(|f| game.join(f)).collect();
+        let files: Vec<std::path::PathBuf> = Cyberpunk2077.profile_files(game).into_iter().map(|(_, f)| f).collect();
         assert_eq!(
             files,
             [
@@ -160,12 +201,7 @@ mod tests {
             staging: staging.path(),
         }];
         let order = json!({ "fbLoadOrders": [{ "id": "cyberpunk2077-archive", "entries": [{ "id": "b.archive" }, { "id": "a.archive" }] }] });
-        let ctx = DeployContext {
-            game_dir: game.path(),
-            mods: &mods,
-            collection_load_order: Some(&order),
-            run_tools: true,
-        };
+        let ctx = DeployContext { collection_load_order: Some(&order), ..DeployContext::simple(game.path(), &mods, staging.path()) };
         Cyberpunk2077.after_deploy(&ctx).unwrap();
 
         assert_eq!(

@@ -2,6 +2,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(debug_assertions)]
+mod demo;
 mod fmt;
 mod nxm_handler;
 mod pages;
@@ -61,6 +63,16 @@ fn main() {
     }
     for link in &links {
         engine.handle_nxm(link);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(kind) = args.iter().position(|a| a == "--demo").and_then(|i| args.get(i + 1)) {
+        demo::show(&engine, kind);
+    }
+    // Debug builds: `--install <archive>` installs it like Install From File.
+    #[cfg(debug_assertions)]
+    if let Some(archive) = args.iter().position(|a| a == "--install").and_then(|i| args.get(i + 1)) {
+        let (e, archive) = (engine.clone(), std::path::PathBuf::from(archive));
+        engine.spawn(async move { e.install_archive(archive, None).await });
     }
 
     // AllAssets: the full Lucide set, so icons can match Vortex's (puzzle, library, …).

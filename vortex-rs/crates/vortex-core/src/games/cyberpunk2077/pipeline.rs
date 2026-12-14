@@ -191,6 +191,7 @@ mod tests {
             mod_name: "Foo",
             choices: None,
             unattended: true,
+            prompt: None,
         }
     }
 

@@ -34,9 +34,19 @@ sha2 = "0.11"
 rand = "0.9"
 percent-encoding = "2"
 crc32fast = "1"
+pelite = "0.10.0"
+same-file = "1"
+# LOOT's load order library (plugins.txt / loadorder.txt for every Bethesda game).
+libloadorder = "18"
+# LOOT itself: masterlist/userlist metadata and plugin sorting (upstream uses
+# the same library through its Node binding).
+libloot = "0.29"
+# Plugin headers (master and light flags) for the plugins page.
+esplugin = "6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

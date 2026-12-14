@@ -51,6 +51,7 @@ impl Fixture {
             mod_name: "Test Mod",
             choices,
             unattended: true,
+            prompt: None,
         };
         let installer = FomodInstaller;
         assert!(installer.test(&self.files, &ctx)?.supported, "FOMOD not detected in {:?}", self.files);
@@ -168,6 +169,7 @@ fn detects_module_config_in_any_case_and_wrapper_folder() {
         mod_name: "a",
         choices: None,
         unattended: true,
+        prompt: None,
     };
     let files: Vec<String> = [
         "Wrapper/",
@@ -809,4 +811,253 @@ fn hidden_steps_install_nothing_even_when_recorded() {
     let installed = fixture.install(None).unwrap();
     assert_eq!(installed.destinations(), ["always.txt", "extra.esp"]);
     assert_eq!(installed.source_of("extra.esp"), "full/extra.esp");
+}
+
+// ---------------------------------------------------------------- dialog
+
+use std::sync::Mutex;
+
+use super::{Advance, FomodDialog, Pick};
+use crate::install::{Cancelled, FomodPrompt};
+
+/// Answers the dialog with a script, as a user would by clicking.
+struct Scripted<F> {
+    answer: F,
+    asked: Mutex<Vec<String>>,
+}
+
+impl<F: Fn(&mut FomodDialog) -> bool + Send + Sync> Scripted<F> {
+    fn new(answer: F) -> Self {
+        Scripted { answer, asked: Mutex::new(Vec::new()) }
+    }
+}
+
+impl<F: Fn(&mut FomodDialog) -> bool + Send + Sync> FomodPrompt for Scripted<F> {
+    fn ask(&self, mod_name: &str, mut dialog: FomodDialog) -> Option<FomodChoices> {
+        self.asked.lock().unwrap().push(mod_name.to_string());
+        (self.answer)(&mut dialog).then(|| dialog.choices())
+    }
+}
+
+impl Fixture {
+    fn install_asking(&self, choices: Option<&FomodChoices>, unattended: bool, prompt: &dyn FomodPrompt) -> Result<Installed> {
+        let ctx = InstallContext {
+            game_id: "skyrimse",
+            game_dir: self.game.path(),
+            extracted: self.extracted.path(),
+            archive_name: "test.7z",
+            mod_name: "Test Mod",
+            choices,
+            unattended,
+            prompt: Some(prompt),
+        };
+        Ok(Installed::from(FomodInstaller.install(&self.files, &ctx)?))
+    }
+}
+
+const DIALOG_XML: &str = r#"<config>
+  <moduleName>Dialog Test</moduleName>
+  <moduleImage path="fomod\images\cover.png"/>
+  <installSteps order="Explicit">
+    <installStep name="Main">
+      <optionalFileGroups order="Explicit">
+        <group name="Core" type="SelectExactlyOne">
+          <plugins order="Explicit">
+            <plugin name="Full">
+              <description>
+                Everything.
+                Recommended.
+              </description>
+              <image path="fomod/images/full.png"/>
+              <conditionFlags><flag name="full">On</flag></conditionFlags>
+              <files><file source="full/core.esp" destination="core.esp"/></files>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor>
+            </plugin>
+            <plugin name="Lite"><description>Less.</description>
+              <files><file source="lite/core.esp" destination="core.esp"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor>
+            </plugin>
+          </plugins>
+        </group>
+        <group name="Patches" type="SelectAtMostOne">
+          <plugins order="Explicit">
+            <plugin name="Patch A"><description/>
+              <files><file source="patches/a.esp" destination="a.esp"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+            <plugin name="Patch B"><description/>
+              <files><file source="patches/b.esp" destination="b.esp"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+    <installStep name="Full Options">
+      <visible><flagDependency flag="full" value="On"/></visible>
+      <optionalFileGroups order="Explicit">
+        <group name="Textures" type="SelectAtLeastOne">
+          <plugins order="Explicit">
+            <plugin name="2K"><description/>
+              <files><file source="tex/2k.txt" destination="2k.txt"/></files>
+              <typeDescriptor><type name="Required"/></typeDescriptor></plugin>
+            <plugin name="4K"><description/>
+              <files><file source="tex/4k.txt" destination="4k.txt"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+            <plugin name="8K"><description/>
+              <files><file source="tex/8k.txt" destination="8k.txt"/></files>
+              <typeDescriptor><dependencyType><defaultType name="NotUsable"/><patterns>
+                <pattern><dependencies><fileDependency file="Big GPU.esp" state="Active"/></dependencies><type name="Optional"/></pattern>
+              </patterns></dependencyType></typeDescriptor></plugin>
+          </plugins>
+        </group>
+        <group name="Extras" type="SelectAtLeastOne">
+          <plugins order="Explicit">
+            <plugin name="Grass"><description/>
+              <files><file source="extras/grass.txt" destination="grass.txt"/></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+  </installSteps>
+  <conditionalFileInstalls><patterns>
+    <pattern><dependencies><flagDependency flag="full" value="On"/></dependencies>
+      <files><file source="full/readme.txt" destination="readme.txt"/></files></pattern>
+  </patterns></conditionalFileInstalls>
+</config>"#;
+
+fn dialog_fixture() -> Fixture {
+    Fixture::new(
+        "fomod/ModuleConfig.xml",
+        DIALOG_XML.as_bytes(),
+        &[
+            "fomod/images/cover.png",
+            "fomod/images/full.png",
+            "full/core.esp",
+            "full/readme.txt",
+            "lite/core.esp",
+            "patches/a.esp",
+            "patches/b.esp",
+            "tex/2k.txt",
+            "tex/4k.txt",
+            "tex/8k.txt",
+            "extras/grass.txt",
+        ],
+    )
+}
+
+#[test]
+fn the_dialog_starts_with_the_defaults_and_installs_what_was_picked() {
+    let fixture = dialog_fixture();
+    let root = fixture.extracted.path().to_path_buf();
+    let prompt = Scripted::new(move |dialog| {
+        let view = dialog.view();
+        assert_eq!((view.module_name.as_str(), view.step_name.as_str()), ("Dialog Test", "Main"));
+        assert_eq!(view.module_image, Some(root.join("fomod").join("images").join("cover.png")));
+        assert_eq!((view.step, view.last, view.previous.as_deref(), view.next.as_deref()), (0, 1, None, Some("Full Options")));
+        let core = &view.groups[0];
+        assert_eq!(core.pick, Pick::ExactlyOne);
+        assert!(core.options[0].selected && !core.options[1].selected, "the Recommended option is preselected");
+        assert_eq!(core.options[0].description, "Everything.\nRecommended.");
+        assert_eq!(core.options[0].image, Some(root.join("fomod").join("images").join("full.png")));
+        let patches = &view.groups[1];
+        assert_eq!(patches.pick, Pick::AtMostOne);
+        assert!(patches.options.iter().all(|o| !o.selected) && patches.problem.is_none());
+
+        // Lite: the "full" flag goes, so the next step won't show.
+        dialog.select(0, 1);
+        dialog.select(1, 1);
+        let view = dialog.view();
+        assert!(view.groups[0].options[1].selected && !view.groups[0].options[0].selected);
+        assert_eq!(view.next, None, "Finish");
+        // "None" clears an at-most-one group.
+        dialog.select_none(1);
+        dialog.select(1, 0);
+        dialog.advance() == Advance::Finished
+    });
+    let installed = fixture.install_asking(None, false, &prompt).unwrap();
+    assert_eq!(*prompt.asked.lock().unwrap(), ["Test Mod"]);
+    assert_eq!(installed.destinations(), ["a.esp", "core.esp"]);
+    assert_eq!(installed.source_of("core.esp"), "lite/core.esp");
+    assert_eq!(installed.selected("Main", "Core"), ["Lite"]);
+    let hidden = installed.choices.options.iter().find(|s| s.name == "Full Options").unwrap();
+    assert!(hidden.groups.is_empty());
+}
+
+#[test]
+fn steps_follow_flags_and_going_back_keeps_choices() {
+    let fixture = dialog_fixture();
+    let prompt = Scripted::new(|dialog| {
+        assert_eq!(dialog.advance(), Advance::Moved);
+        let view = dialog.view();
+        assert_eq!((view.step_name.as_str(), view.previous.as_deref(), view.next.as_deref()), ("Full Options", Some("Main"), None));
+        let textures = &view.groups[0];
+        assert!(textures.options[0].selected && textures.options[0].locked, "Required");
+        assert!(textures.options[2].unusable && textures.options[2].locked && !textures.options[2].selected);
+        // The rule of an at-least-one group blocks Finish when it is broken.
+        dialog.select(1, 0);
+        assert_eq!(dialog.view().groups[1].problem, Some("Select at least one"));
+        assert_eq!(dialog.advance(), Advance::Blocked);
+        dialog.select(1, 0);
+        // Locked options don't change.
+        dialog.select(0, 0);
+        dialog.select(0, 2);
+        dialog.select(0, 1);
+        let view = dialog.view();
+        assert_eq!(view.groups[0].options.iter().map(|o| o.selected).collect::<Vec<_>>(), [true, true, false]);
+
+        dialog.back();
+        assert_eq!(dialog.view().step_name, "Main");
+        assert!(dialog.view().groups[0].options[0].selected);
+        assert_eq!(dialog.advance(), Advance::Moved);
+        assert!(dialog.view().groups[0].options[1].selected, "4K is still picked");
+        dialog.advance() == Advance::Finished
+    });
+    let installed = fixture.install_asking(None, false, &prompt).unwrap();
+    assert_eq!(installed.destinations(), ["2k.txt", "4k.txt", "core.esp", "grass.txt", "readme.txt"]);
+    assert_eq!(installed.selected("Full Options", "Textures"), ["2K", "4K"]);
+}
+
+#[test]
+fn cancelling_the_dialog_cancels_the_install() {
+    let fixture = dialog_fixture();
+    let prompt = Scripted::new(|_| false);
+    let error = fixture.install_asking(None, false, &prompt).unwrap_err();
+    assert!(Cancelled::caused(&error), "{error:#}");
+}
+
+#[test]
+fn recorded_choices_preselect_or_skip_the_dialog() {
+    let fixture = dialog_fixture();
+    let choices = preset(&[("Main", &[("Core", &[("Lite", 1)][..]), ("Patches", &[("Patch B", 1)][..])][..])]);
+
+    // A collection with choices: no dialog.
+    let prompt = Scripted::new(|_| panic!("the dialog showed"));
+    let installed = fixture.install_asking(Some(&choices), true, &prompt).unwrap();
+    assert_eq!(installed.destinations(), ["b.esp", "core.esp"]);
+
+    // A collection member without choices asks, as upstream's does.
+    let prompt = Scripted::new(|dialog| dialog.advance() == Advance::Moved && dialog.advance() == Advance::Finished);
+    fixture.install_asking(None, true, &prompt).unwrap();
+    assert_eq!(prompt.asked.lock().unwrap().len(), 1);
+
+    // Attended with choices (a reinstall): they are preselected and marked.
+    let prompt = Scripted::new(|dialog| {
+        let view = dialog.view();
+        assert!(view.groups[0].options[1].selected && view.groups[0].options[1].preset);
+        assert!(!view.groups[0].options[0].preset);
+        assert!(view.groups[1].options[1].selected && view.groups[1].options[1].preset);
+        dialog.advance() == Advance::Finished
+    });
+    let installed = fixture.install_asking(Some(&choices), false, &prompt).unwrap();
+    assert_eq!(installed.destinations(), ["b.esp", "core.esp"]);
+}
+
+#[test]
+fn a_script_without_steps_installs_without_asking() {
+    let xml = r#"<config><moduleName>Plain</moduleName>
+      <requiredInstallFiles><file source="a.esp"/></requiredInstallFiles></config>"#;
+    let fixture = Fixture::new("fomod/ModuleConfig.xml", xml.as_bytes(), &["a.esp"]);
+    let prompt = Scripted::new(|_| panic!("the dialog showed"));
+    let installed = fixture.install_asking(None, false, &prompt).unwrap();
+    assert_eq!(installed.destinations(), ["a.esp"]);
 }

@@ -80,6 +80,19 @@ pub struct Settings {
     /// Upstream Vortex download folder (default `%APPDATA%\Vortex\downloads`).
     pub vortex_downloads_path: Option<PathBuf>,
     pub sidebar_collapsed: bool,
+    /// Bethesda games: sort plugins with LOOT after every deploy (upstream
+    /// `settings.plugins.autoSort`, on by default). A collection install
+    /// sorts once at its end either way.
+    pub plugins_auto_sort: bool,
+    /// Each game's tools as found or set up by the user (upstream
+    /// `settings.gameMode.discovered[game].tools`).
+    pub tools: BTreeMap<String, crate::tools::GameTools>,
+    /// The tool Play starts, by game (upstream `settings.interface.primaryTool`):
+    /// no entry lets a supported tool become it when found (SKSE), `null` is
+    /// the game itself by the user's choice.
+    pub primary_tool: BTreeMap<String, Option<String>>,
+    /// Tools pinned to the menu, in order (upstream `settings.interface.tools.pinned`).
+    pub pinned_tools: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -93,6 +106,10 @@ impl Default for Settings {
             reuse_vortex_downloads: true,
             vortex_downloads_path: None,
             sidebar_collapsed: false,
+            plugins_auto_sort: true,
+            tools: BTreeMap::new(),
+            primary_tool: BTreeMap::new(),
+            pinned_tools: BTreeMap::new(),
         }
     }
 }
@@ -229,6 +246,13 @@ pub struct CollectionEntry {
     /// Raw `loadOrder` from collection.json, applied after deploy.
     #[serde(default)]
     pub load_order: Option<Value>,
+    /// Bethesda games: the collection's plugin states and LOOT rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_setup: Option<crate::collections::types::PluginSetup>,
+    /// "Skip plugin rules" in the install dialog: the plugin states still
+    /// apply, the curator's LOOT rules don't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_plugin_rules: bool,
 }
 
 /// A named set of enabled mods (upstream `IProfile`). Mods themselves are
@@ -248,6 +272,47 @@ pub struct Profile {
     /// Slug of the collection this profile was made for; its load order applies.
     #[serde(default)]
     pub collection: Option<String>,
+    /// Slugs of collections installed into this profile whose plugin setup
+    /// (Bethesda games) is applied by the profile's next deploy, once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_plugin_setup: Vec<String>,
+    /// "Game Settings": the profile has its own INI files (upstream feature
+    /// `local_game_settings`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_game_settings: bool,
+    /// "Save Games": the profile has its own save games (`local_saves`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_saves: bool,
+}
+
+#[cfg(test)]
+impl ModEntry {
+    /// An enabled mod of the default type, staged in folder `id`.
+    pub fn new_for_test(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: id.into(),
+            version: None,
+            mod_type: String::new(),
+            enabled: true,
+            installed_at: Utc::now(),
+            archive_name: None,
+            archive_md5: None,
+            archive_size: None,
+            nexus: None,
+            collection: None,
+            tag: None,
+            author: None,
+            category: None,
+            installer: String::new(),
+            installer_choices: None,
+            patches: None,
+            file_list_hash: None,
+            file_overrides: vec![],
+            rules: vec![],
+            attributes: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -296,6 +361,9 @@ impl GameState {
                     last_activated: Some(Utc::now()),
                     enabled,
                     collection: None,
+                    pending_plugin_setup: Vec::new(),
+                    local_game_settings: false,
+                    local_saves: false,
                 },
             );
         }
@@ -323,6 +391,21 @@ impl GameState {
             .get(profile_id)
             .map(|p| p.enabled.iter().filter(|id| self.mods.contains_key(*id)).cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Enable or disable an installed mod in a profile, active or not.
+    pub fn set_enabled_in(&mut self, profile_id: &str, mod_id: &str, enabled: bool) {
+        if profile_id == self.active_profile {
+            if let Some(m) = self.mods.get_mut(mod_id) {
+                m.enabled = enabled;
+            }
+        } else if let Some(p) = self.profiles.get_mut(profile_id) {
+            if enabled {
+                p.enabled.insert(mod_id.to_string());
+            } else {
+                p.enabled.remove(mod_id);
+            }
+        }
     }
 
     /// Profiles sorted for display: the active one first, then by name.
@@ -387,7 +470,17 @@ impl GameState {
         let name = self.unique_profile_name(name, None);
         self.profiles.insert(
             id.clone(),
-            Profile { id: id.clone(), name, created_at: Utc::now(), last_activated: None, enabled, collection },
+            Profile {
+                id: id.clone(),
+                name,
+                created_at: Utc::now(),
+                last_activated: None,
+                enabled,
+                collection,
+                pending_plugin_setup: Vec::new(),
+                local_game_settings: false,
+                local_saves: false,
+            },
         );
         id
     }
