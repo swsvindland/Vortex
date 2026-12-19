@@ -259,10 +259,21 @@ impl Engine {
                 }
                 Some(id) => {
                     let view = this.snapshot().tools.iter().find(|v| &v.id == id).cloned().ok_or_else(|| anyhow!("unknown tool {id}"))?;
-                    let launch = Launch::of(&view).ok_or_else(|| anyhow!("{} is not set up: edit it to choose its program", view.name))?;
-                    launch.command().spawn().with_context(|| format!("Failed to run tool {}", view.name))?;
+                    let mut launch = Launch::of(&view).ok_or_else(|| anyhow!("{} is not set up: edit it to choose its program", view.name))?;
+                    // `{PROFILE_PATH}` and the like (upstream `tool_variables_base`).
+                    let vars = this.tool_variables(&launch.env);
+                    launch.args = launch.args.iter().map(|a| crate::tool_variables::apply(a, &vars)).collect();
+                    // Scripts run with their interpreter (`interpreters.rs`).
+                    let (mut command, program) = match crate::interpreters::command(&launch) {
+                        Ok(c) => c,
+                        Err(missing) => {
+                            this.missing_interpreter(&missing);
+                            return Ok(());
+                        }
+                    };
+                    command.spawn().with_context(|| format!("Failed to run tool {}", view.name))?;
                     tracing::info!(tool = view.id, exe = %launch.exe.display(), args = ?launch.args, "started tool");
-                    this.track(Some(view.id.clone()), launch.exe.clone(), view.exclusive, Duration::from_secs(3));
+                    this.track(Some(view.id.clone()), program, view.exclusive, Duration::from_secs(3));
                     if view.exclusive {
                         // Loaders such as SKSE start the game and exit.
                         this.track(None, game_exe, true, Duration::from_secs(20));
@@ -317,6 +328,10 @@ impl Engine {
     fn track(self: &Arc<Self>, id: Option<String>, exe: PathBuf, exclusive: bool, grace: Duration) {
         {
             let mut running = self.running.lock();
+            if running.is_empty() {
+                // Script extender logs from before don't count.
+                self.extender_launched();
+            }
             running.retain(|r| !(r.id == id && same_path(&r.exe, &exe)));
             running.push(Running { id, exe, exclusive, started: Instant::now(), grace });
         }
@@ -342,6 +357,10 @@ impl Engine {
                 };
                 if changed {
                     this.refresh_tools();
+                }
+                if changed && empty {
+                    // Everything started from here has stopped: what did the script extender say?
+                    this.check_extender_errors();
                 }
                 if empty {
                     this.monitoring.store(false, Ordering::Release);

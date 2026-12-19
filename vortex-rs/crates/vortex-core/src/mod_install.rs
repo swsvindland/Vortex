@@ -217,6 +217,39 @@ impl Engine {
         self.install_as(entry, target, None).await.map(Some)
     }
 
+    /// What an install of a download does when the archive was the problem:
+    /// "Delete" in the "Archive damaged" dialog deletes the download
+    /// (upstream `queryContinue`), and a damaged archive is marked and
+    /// reported with Delete and "Delete & Redownload" (upstream's
+    /// `ArchiveBrokenError` notification). Returns the error to pass on,
+    /// a [`Cancelled`] one once reported.
+    pub(crate) fn archive_install_failed(self: &Arc<Self>, e: anyhow::Error, entry: Option<&DownloadEntry>) -> anyhow::Error {
+        use crate::install::pipeline::{ArchiveBroken, DeleteArchive};
+        // (Context types: found by `downcast_ref`, not in `chain()`.)
+        if e.downcast_ref::<DeleteArchive>().is_some() {
+            if let Some(entry) = entry {
+                tracing::info!(archive = %entry.path.display(), "deleting the damaged archive");
+                if let Err(err) = self.delete_downloads(std::slice::from_ref(&entry.id)) {
+                    self.notify(Level::Error, format!("Failed to remove archive\n{err:#}"));
+                }
+            }
+            return e;
+        }
+        let Some(entry) = entry.filter(|_| e.downcast_ref::<ArchiveBroken>().is_some()) else { return e };
+        tracing::warn!(archive = %entry.path.display(), error = %format!("{e:#}"), "archive is damaged");
+        self.mutate_persisted(|s| {
+            s.downloads.broken.insert(entry.id.clone(), format!("{e:#}"));
+        });
+        let mut actions = vec![NoteAction { label: "Delete".into(), command: NoteCommand::DeleteDownload(entry.id.clone()) }];
+        let source_known = entry.nexus.is_some() || self.snapshot().downloads.sources.contains_key(&entry.id);
+        if source_known {
+            actions.push(NoteAction { label: "Delete & Redownload".into(), command: NoteCommand::Redownload(entry.id.clone()) });
+        }
+        self.notify_with(Level::Error, format!("Installation failed, archive is damaged\n{}", entry.file_name), actions);
+        // Reported: the caller has nothing to add.
+        anyhow::Error::from(Cancelled).context(format!("{} is damaged", entry.file_name))
+    }
+
     /// Run the installer on a download and add or replace the mod.
     async fn install_as(self: &Arc<Self>, entry: DownloadEntry, target: Target, choices: Option<FomodChoices>) -> Result<String> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
@@ -266,25 +299,7 @@ impl Engine {
         })
         .await;
         self.set_activity(None);
-        let outcome = match outcome? {
-            Ok(o) => o,
-            // (A context type: found by `downcast_ref`, not in `chain()`.)
-            Err(e) if e.downcast_ref::<crate::install::pipeline::ArchiveBroken>().is_some() => {
-                tracing::warn!(archive = %entry.path.display(), error = %format!("{e:#}"), "archive is damaged");
-                self.mutate_persisted(|s| {
-                    s.downloads.broken.insert(entry.id.clone(), format!("{e:#}"));
-                });
-                let mut actions = vec![NoteAction { label: "Delete".into(), command: NoteCommand::DeleteDownload(entry.id.clone()) }];
-                let source_known = entry.nexus.is_some() || self.snapshot().downloads.sources.contains_key(&entry.id);
-                if source_known {
-                    actions.push(NoteAction { label: "Delete & Redownload".into(), command: NoteCommand::Redownload(entry.id.clone()) });
-                }
-                self.notify_with(Level::Error, format!("Installation failed, archive is damaged\n{}", entry.file_name), actions);
-                // Reported: the caller has nothing to add.
-                return Err(anyhow::Error::from(Cancelled).context(format!("{} is damaged", entry.file_name)));
-            }
-            Err(e) => return Err(e),
-        };
+        let outcome = outcome?.map_err(|e| self.archive_install_failed(e, Some(&entry)))?;
 
         let fresh = ModEntry {
             id: folder.clone(),

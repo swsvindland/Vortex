@@ -250,9 +250,9 @@ pub struct OpenFolder {
 
 impl crate::engine::Engine {
     /// "Open Mod Staging Folder", "Open Game Folder", "Open Game Mods
-    /// Folder", "Open Game Settings Folder" (`Documents\My Games\…`) and
-    /// "Open Game Application Data Folder" (`%LOCALAPPDATA%\…`, where the
-    /// plugin list is), the last two for games that have them.
+    /// Folder", "Open Game Settings Folder" (`Documents\My Games\…`), "Open
+    /// Save Games" and "Open Game Application Data Folder" (`%LOCALAPPDATA%\…`,
+    /// where the plugin list is), the last three for games that have them.
     pub fn open_folders(&self) -> Vec<OpenFolder> {
         let Some(game) = self.game() else { return Vec::new() };
         let mut out = vec![OpenFolder { label: "Open Mod Staging Folder", path: self.paths.staging(game.id()), fallback: None }];
@@ -265,6 +265,12 @@ impl crate::engine::Engine {
                 && let Some(root) = crate::game_settings::my_games_root()
             {
                 out.push(OpenFolder { label: "Open Game Settings Folder", path: root.join(settings.my_games), fallback: None });
+            }
+            // Upstream's savegames "Open Save Games" (the active profile's;
+            // the game's settings folder until the game made it).
+            if let Some(saves) = self.saves_dir_of(&crate::saves::SaveSource::Active) {
+                let fallback = game.game_settings(store.as_ref()).zip(crate::game_settings::my_games_root()).map(|(s, root)| root.join(s.my_games));
+                out.push(OpenFolder { label: "Open Save Games", path: saves, fallback });
             }
             if let Some(lg) = game.loot()
                 && let Some(list) = crate::games::gamebryo::plugins::plugin_list_file(lg.load_order_id, &dir)

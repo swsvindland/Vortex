@@ -44,7 +44,8 @@ pub(crate) struct ActiveDialog {
 
 /// The question on screen and where its answer goes.
 pub(crate) struct ActiveQuestion {
-    reply: mpsc::Sender<Option<usize>>,
+    /// The button clicked and the text typed (empty without a text field).
+    reply: mpsc::Sender<Option<(usize, String)>>,
 }
 
 struct Prompt {
@@ -66,6 +67,10 @@ impl FomodPrompt for Prompt {
     }
 
     fn question(&self, mod_name: &str, question: Question) -> Option<usize> {
+        ask_question(&self.engine, mod_name, question).map(|(index, _)| index)
+    }
+
+    fn question_with_input(&self, mod_name: &str, question: Question) -> Option<(usize, String)> {
         ask_question(&self.engine, mod_name, question)
     }
 
@@ -89,7 +94,7 @@ impl FomodPrompt for Prompt {
     }
 }
 
-fn ask_question(engine: &Engine, mod_name: &str, question: Question) -> Option<usize> {
+fn ask_question(engine: &Engine, mod_name: &str, question: Question) -> Option<(usize, String)> {
     let _turn = engine.dialog_turn.lock();
     let (reply, answer) = mpsc::channel();
     let shown = InstallQuestion { mod_name: mod_name.to_string(), question };
@@ -97,7 +102,8 @@ fn ask_question(engine: &Engine, mod_name: &str, question: Question) -> Option<u
     *engine.question.lock() = Some(ActiveQuestion { reply });
     engine.mutate(|s| s.install_question = Some(shown));
     let answer = answer.recv().ok().flatten();
-    tracing::info!(mod_name, ?answer, "answered");
+    // Only the button: the text may be a password.
+    tracing::info!(mod_name, answer = ?answer.as_ref().map(|(index, _)| index), "answered");
     answer
 }
 
@@ -169,9 +175,15 @@ impl Engine {
 
     /// The question's button `index` was clicked.
     pub fn answer_install_question(&self, index: usize) {
+        self.answer_install_question_with(index, String::new());
+    }
+
+    /// The question's button `index` was clicked with `text` in its text
+    /// field ([`Question::input`]: a password, so never logged).
+    pub fn answer_install_question_with(&self, index: usize, text: String) {
         if let Some(active) = self.question.lock().take() {
             self.mutate(|s| s.install_question = None);
-            let _ = active.reply.send(Some(index));
+            let _ = active.reply.send(Some((index, text)));
         }
     }
 
@@ -240,6 +252,22 @@ mod tests {
         engine.answer_install_question(1);
         assert_eq!(asking.join().unwrap().as_deref(), Some("Continue"));
         assert!(engine.snapshot().install_question.is_none());
+    }
+
+    #[test]
+    fn questions_return_the_text_typed() {
+        let (_tmp, engine) = engine();
+        let prompt = engine.fomod_prompt();
+        let asking = std::thread::spawn(move || {
+            Question::new(QuestionKind::Info, "Password Protected", "", &["Cancel", "Continue"])
+                .password_input("A password is required to extract this archive")
+                .ask_input(prompt.as_ref(), "Mod")
+        });
+        wait_for(&engine, |s| s.install_question.is_some());
+        let shown = engine.snapshot().install_question.clone().unwrap();
+        assert!(shown.question.input.as_ref().is_some_and(|i| i.password));
+        engine.answer_install_question_with(1, "SECRET".into());
+        assert_eq!(asking.join().unwrap(), Some(("Continue".to_string(), "SECRET".to_string())));
     }
 
     #[test]

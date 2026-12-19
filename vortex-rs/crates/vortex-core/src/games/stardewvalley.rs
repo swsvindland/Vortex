@@ -22,7 +22,7 @@ pub const SMAPI_EXE: &str = "StardewModdingAPI.exe";
 pub const SMAPI_URL: &str = "https://www.nexusmods.com/stardewvalley/mods/2400";
 const MOD_MANIFEST: &str = "manifest.json";
 /// SMAPI's bundled mods upstream starts from (`_SMAPI_BUNDLED_MODS`).
-const BUNDLED_MODS: &[&str] = &["ErrorHandler", "ConsoleCommands", "SaveBackup"];
+pub(crate) const BUNDLED_MODS: &[&str] = &["ErrorHandler", "ConsoleCommands", "SaveBackup"];
 /// Where SMAPI's `install.dat` is unpacked, inside the extraction folder.
 const SMAPI_DATA_DIR: &str = "__vortex_smapi_install";
 

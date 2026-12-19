@@ -26,10 +26,11 @@ impl AppPaths {
     /// `VORTEX_RS_DATA` overrides; default `<data dir>/vortex-rs`
     /// (Windows `%APPDATA%\vortex-rs`, Linux `~/.local/share/vortex-rs`).
     pub fn default_location() -> Self {
-        let root = std::env::var_os("VORTEX_RS_DATA")
-            .map(PathBuf::from)
-            .or_else(|| dirs::data_dir().map(|d| d.join("vortex-rs")))
-            .unwrap_or_else(|| PathBuf::from("vortex-rs-data"));
+        let root = std::env::var_os("VORTEX_RS_DATA").map(PathBuf::from).unwrap_or_else(|| {
+            let per_user = dirs::data_dir().map(|d| d.join("vortex-rs")).unwrap_or_else(|| PathBuf::from("vortex-rs-data"));
+            // "Multi-User Mode" may point to the shared folder instead.
+            crate::multi_user::resolve(&per_user, crate::multi_user::shared_root().as_deref(), crate::multi_user::grant_users)
+        });
         Self { root }
     }
     pub fn settings(&self) -> PathBuf {
@@ -157,6 +158,10 @@ pub struct Settings {
     pub hide_top_level_category: bool,
     /// The Health Check's settings and hidden entries.
     pub health_check: crate::health_check::HealthSettings,
+    /// The game version seen last, by game (upstream `persistent.gameMode.versions`).
+    pub game_versions: BTreeMap<String, String>,
+    /// FNIS integration (upstream `settings.fnis`).
+    pub fnis: crate::fnis::FnisSettings,
 }
 
 impl Default for Settings {
@@ -189,6 +194,8 @@ impl Default for Settings {
             mods_table: Default::default(),
             hide_top_level_category: false,
             health_check: Default::default(),
+            game_versions: BTreeMap::new(),
+            fnis: Default::default(),
         }
     }
 }

@@ -1,26 +1,32 @@
 //! Pages of the content pane.
 
+pub mod bethesda_checks;
 pub mod categories;
 pub mod collection_dialogs;
 pub mod collection_manage;
 pub mod collections;
 pub mod conflicts;
+pub mod about;
 pub mod dashboard;
 pub mod downloads;
 pub mod external_changes;
+pub mod extras;
 pub mod fomod_dialog;
 pub mod install_question;
 pub mod games;
 pub mod import_dialog;
 pub mod interface_settings;
 pub mod health_check;
+pub mod history_dialog;
 pub mod load_order;
+pub mod logs_dialog;
 pub mod mod_details;
 pub mod mods;
 pub mod mods_table;
 pub mod plugins;
 pub mod profiles;
 pub mod question_dialog;
+pub mod saves;
 pub mod scan;
 pub mod settings;
 pub mod shell;

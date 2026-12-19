@@ -291,7 +291,7 @@ impl Engine {
         let saves = self
             .local_settings(game.as_ref())
             .filter(|_| removed.local_saves)
-            .map(|(_, my_games, _)| my_games.join("Saves").join(&removed.id))
+            .map(|(settings, my_games, _)| crate::saves::saves_dir(&my_games, &settings, &removed.id, true))
             .filter(|dir| fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()));
         self.flush();
         let dir = self.paths.profile_dir(game.id(), id);
@@ -309,8 +309,8 @@ impl Engine {
     /// the game's `Saves`.
     pub fn remove_profile_saves(&self, dir: &Path) -> Result<()> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
-        let (_, my_games, _) = self.local_settings(game.as_ref()).ok_or_else(|| anyhow!("this game has no save games"))?;
-        if dir.parent() != Some(my_games.join("Saves").as_path()) {
+        let (settings, my_games, _) = self.local_settings(game.as_ref()).ok_or_else(|| anyhow!("this game has no save games"))?;
+        if dir.parent() != Some(crate::saves::saves_dir(&my_games, &settings, "", false).as_path()) {
             bail!("{} is not a profile's save games folder", dir.display());
         }
         let profile = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

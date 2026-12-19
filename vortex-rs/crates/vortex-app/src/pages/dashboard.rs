@@ -159,7 +159,10 @@ impl MainView {
                 s.installs.iter().filter(|i| i.stage.is_running()).map(|i| (i.slug.clone(), i.name.clone(), i.done_count(), i.members.len())).collect();
             (s.settings.interface.clone(), facts, running)
         };
-        let todo_items = todos(&facts, &settings.dismissed_steps, &interface::free_space);
+        let mut todo_items = todos(&facts, &settings.dismissed_steps, &interface::free_space);
+        // FNIS and BSA redirection (`bethesda_checks.rs`).
+        todo_items.extend(self.check_todos().into_iter().filter(|t| !settings.dismissed_steps.contains(t.id)));
+        todo_items.sort_by_key(|t| t.priority);
 
         let defs: Vec<&DashletDef> = DASHLETS.iter().filter(|d| settings.dashlet_enabled(d) && self.dashlet_visible(d, &todo_items)).collect();
         let ordered = interface::order(&defs, &settings.dashboard_layout);
@@ -432,7 +435,7 @@ impl MainView {
                             this.go(Page::Settings, window, cx)
                         }
                         "manual-scan" => this.open_scan_dialog(cx),
-                        _ => {}
+                        other => this.click_check_todo(other, cx),
                     }))
             }))
             .into_any_element()

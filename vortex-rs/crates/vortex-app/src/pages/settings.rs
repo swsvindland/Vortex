@@ -328,10 +328,12 @@ impl MainView {
 
         let about = section("About", "Vortex RS is a Rust port of Vortex (GPL-3.0). Not affiliated with Nexus Mods.")
             .child(label_value("Version", env!("CARGO_PKG_VERSION")))
-            .child(label_value("Ported from upstream", include_str!("../../../../UPSTREAM_BASE").trim().chars().take(12).collect::<String>()));
+            .child(label_value("Ported from upstream", include_str!("../../../../UPSTREAM_BASE").trim().chars().take(12).collect::<String>()))
+            .child(self.render_about_buttons(cx));
 
         // Updates and Support live in `updates.rs` and `support.rs`.
         let updates = self.render_update_settings(cx);
+        let multi_user = self.render_multi_user_setting(cx);
         let support = self.render_support_settings(cx);
 
         // Language, start-up, notifications and dashlets (`interface_settings.rs`).
@@ -344,8 +346,10 @@ impl MainView {
             .child(automation)
             .children(extras)
             .child(plugins)
+            .children(self.render_fnis_settings(cx))
             .child(links)
             .child(updates)
+            .child(multi_user)
             .child(import)
             .child(support)
             .child(keys)
@@ -671,6 +675,8 @@ impl MainView {
             .when(backups.is_empty(), |d| d.child(hint("No backups yet.")));
 
         let mut body = page_body("settings-body").child(caution);
+        // Oblivion, Fallout 3 and New Vegas: BSA redirection (`bethesda_checks.rs`).
+        body = body.children(self.render_bsa_redirection_settings(cx));
         if !problems.is_empty() {
             body = body.child(self.problems_panel(&problems, cx));
         }

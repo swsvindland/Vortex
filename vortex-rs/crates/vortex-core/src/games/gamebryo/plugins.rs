@@ -23,7 +23,12 @@
 //! the plugins seen so far are kept in `<data>/<game>/plugins-seen.txt`
 //! (upstream keeps every plugin in its own load order state).
 //!
-//! Not ported yet: ghosting.
+//! Ghosting (upstream `util/ghost.ts`, `makeSetPluginGhost`): a ghosted
+//! plugin is renamed to `<name>.ghost`, which the game doesn't load but
+//! libloadorder and LOOT still list (inactive, in its place). A mod's
+//! plugin is renamed in its staging folder too (`deploy::rename_deployed`),
+//! as upstream. libloadorder unghosts a plugin it activates; deployments
+//! follow that rename (`deploy::follow_plugin_renames_at`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -48,12 +53,47 @@ fn plugins_in(staging: &Path) -> Vec<String> {
     let mut out: Vec<String> = rd
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        // Move deployment leaves `<plugin>.vortex_lnk` while the plugin is in Data.
-        .map(|e| crate::deploy::staged_name(&e.file_name().to_string_lossy()).to_string())
+        // Move deployment leaves `<plugin>.vortex_lnk` while the plugin is in
+        // Data; a ghosted plugin is `<plugin>.ghost`.
+        .map(|e| unghosted(crate::deploy::staged_name(&e.file_name().to_string_lossy())).to_string())
         .filter(|n| is_plugin(n))
         .collect();
     out.sort();
     out
+}
+
+/// `x.esp.ghost` → `x.esp` (upstream `unghost`); other names as they are.
+pub fn unghosted(name: &str) -> &str {
+    match name.len().checked_sub(6) {
+        Some(end) if name.is_char_boundary(end) && name[end..].eq_ignore_ascii_case(".ghost") => &name[..end],
+        _ => name,
+    }
+}
+
+/// Where a plugin's file is in the data folder: `<name>`, or
+/// `<name>.ghost` while it is ghosted. The second value says it is.
+pub fn plugin_file(data: &Path, name: &str) -> (PathBuf, bool) {
+    let plain = data.join(name);
+    if fs::symlink_metadata(&plain).is_err() {
+        let ghost = data.join(format!("{name}.ghost"));
+        if fs::symlink_metadata(&ghost).is_ok() {
+            return (ghost, true);
+        }
+    }
+    (plain, false)
+}
+
+/// The plugins in the data folder, ghosted ones included (lowercased, without
+/// `.ghost`): what a save's plugin list is checked against.
+pub fn installed(lg: &LootGame, game_dir: &Path, local: Option<&Path>) -> Result<BTreeSet<String>> {
+    let data = settings(lg.load_order_id, game_dir, local)?.plugins_directory();
+    let Ok(rd) = fs::read_dir(&data) else { return Ok(BTreeSet::new()) };
+    Ok(rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+        .map(|e| unghosted(&e.file_name().to_string_lossy()).to_lowercase())
+        .filter(|n| is_plugin(n))
+        .collect())
 }
 
 /// The plugins of each enabled mod that deploys into the Data folder (the
@@ -212,6 +252,9 @@ pub struct PluginRow {
     pub index: Option<String>,
     /// The mod the plugin comes from.
     pub mod_name: Option<String>,
+    /// Renamed to `<name>.ghost` so the game doesn't see it (upstream
+    /// status "Ghost").
+    pub ghost: bool,
 }
 
 /// Every installed plugin in load order, as the game will load them.
@@ -231,7 +274,8 @@ pub fn list(lg: &LootGame, game_dir: &Path, local: Option<&Path>, providers: &BT
     let (mut full, mut light) = (0u32, 0u32);
     let mut rows = Vec::new();
     for name in lo.plugin_names() {
-        let mut header = esplugin::Plugin::new(esp_id, &data.join(name));
+        let (path, ghost) = plugin_file(&data, name);
+        let mut header = esplugin::Plugin::new(esp_id, &path);
         let parsed = header.parse_file(esplugin::ParseOptions::header_only()).is_ok();
         let lower = name.to_lowercase();
         let is_light = parsed && header.is_light_plugin();
@@ -254,6 +298,7 @@ pub fn list(lg: &LootGame, game_dir: &Path, local: Option<&Path>, providers: &BT
             light: is_light,
             index,
             mod_name: providers.get(&lower).cloned(),
+            ghost,
         });
     }
     Ok(rows)
@@ -269,6 +314,130 @@ pub fn set_enabled(lg: &LootGame, game_dir: &Path, local: Option<&Path>, names: 
         if enabled { lo.activate(name) } else { lo.deactivate(name) }.with_context(|| name.clone())?;
     }
     save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)
+}
+
+/// Move a plugin `by` places up (negative) or down the load order
+/// (upstream `morrowind-plugin-management`'s drag and drop: Morrowind's
+/// order is the plugins' dates and `[Game Files]`, which libloadorder both
+/// writes). The game's rules (masters first) are kept: a move that breaks
+/// them fails.
+pub fn move_plugin(lg: &LootGame, game_dir: &Path, local: Option<&Path>, name: &str, by: isize) -> Result<()> {
+    let settings = settings(lg.load_order_id, game_dir, local)?;
+    let plugins_file = settings.active_plugins_file().clone();
+    let mut lo = settings.into_load_order();
+    lo.load().context("reading the plugin list")?;
+    let mut order: Vec<String> = lo.plugin_names().iter().map(|n| n.to_string()).collect();
+    let at = order.iter().position(|n| n.eq_ignore_ascii_case(name)).with_context(|| format!("{name} is not installed"))?;
+    let to = at.saturating_add_signed(by).min(order.len().saturating_sub(1));
+    if to == at {
+        return Ok(());
+    }
+    let moved = order.remove(at);
+    order.insert(to, moved);
+    // The whole order, so libloadorder checks it all (masters first).
+    let refs: Vec<&str> = order.iter().map(String::as_str).collect();
+    lo.set_load_order(&refs).with_context(|| format!("{name} can't load there"))?;
+    save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)
+}
+
+/// Ghost plugins or unghost them (upstream `makeSetPluginGhost`). Ghosting
+/// turns them off first and leaves the game's own plugins alone; a plugin
+/// we deployed is renamed in its mod's staging folder too, through the
+/// deployment manifest at `manifest`. Returns what failed, by plugin.
+pub fn set_ghosted(
+    lg: &LootGame,
+    game_dir: &Path,
+    local: Option<&Path>,
+    manifest: &Path,
+    names: &[String],
+    ghost: bool,
+) -> Result<Vec<String>> {
+    let settings = settings(lg.load_order_id, game_dir, local)?;
+    let data = settings.plugins_directory();
+    let plugins_file = settings.active_plugins_file().clone();
+    let natives: HashSet<String> = settings
+        .implicitly_active_plugins()
+        .iter()
+        .map(|n| n.to_lowercase())
+        .chain(lg.natives.iter().map(|n| n.to_lowercase()))
+        .collect();
+    let names: Vec<&String> = names.iter().filter(|n| !ghost || !natives.contains(&n.to_lowercase())).collect();
+    if ghost {
+        let mut lo = settings.into_load_order();
+        lo.load().context("reading the plugin list")?;
+        let active: Vec<&&String> = names.iter().filter(|n| lo.is_active(n)).collect();
+        if !active.is_empty() {
+            for name in active {
+                lo.deactivate(name).with_context(|| name.to_string())?;
+            }
+            save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)?;
+        }
+    }
+    let mut problems = Vec::new();
+    for name in names {
+        let (from, ghosted) = plugin_file(&data, name);
+        if ghosted == ghost {
+            continue;
+        }
+        let to = if ghost { data.join(format!("{name}.ghost")) } else { data.join(name.as_str()) };
+        let result = match crate::deploy::rename_deployed(manifest, &from, &to) {
+            Ok(true) => Ok(()),
+            Ok(false) => crate::fsops::rename_no_clobber(&from, &to).map_err(anyhow::Error::from),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            problems.push(format!("{name}: {e:#}"));
+        }
+    }
+    Ok(problems)
+}
+
+/// Apply a save's plugin list (upstream `set-plugin-list` from "Restore
+/// Save Game Plugins"): its plugins first, in its order, and on; the others
+/// after them, off. Where the save's order breaks the game's rules, the
+/// rules win: the game's early loaders first, then masters before the rest;
+/// an order libloadorder still refuses is left as it was. Plugins the save
+/// lists that aren't installed are skipped. Returns warnings.
+pub fn set_plugin_list(lg: &LootGame, game_dir: &Path, local: Option<&Path>, list: &[String]) -> Result<Vec<String>> {
+    let settings = settings(lg.load_order_id, game_dir, local)?;
+    let data = settings.plugins_directory();
+    let plugins_file = settings.active_plugins_file().clone();
+    let early: Vec<String> = settings.early_loading_plugins().iter().map(|n| n.to_lowercase()).collect();
+    let implicit: Vec<String> = settings.implicitly_active_plugins().iter().map(|n| n.to_lowercase()).collect();
+    let mut lo = settings.into_load_order();
+    lo.load().context("reading the plugin list")?;
+    let installed: Vec<String> = lo.plugin_names().iter().map(|n| n.to_string()).collect();
+    let by_lower: BTreeMap<String, &String> = installed.iter().map(|n| (n.to_lowercase(), n)).collect();
+    let mut seen = HashSet::new();
+    let mut order: Vec<String> =
+        list.iter().filter_map(|n| by_lower.get(&n.to_lowercase())).filter(|n| seen.insert(n.to_lowercase())).map(|n| n.to_string()).collect();
+    let mut active = order.clone();
+    order.extend(installed.iter().filter(|n| seen.insert(n.to_lowercase())).cloned());
+    let esp_id = lg.load_order_id.to_esplugin_id();
+    order.sort_by_cached_key(|n| {
+        let lower = n.to_lowercase();
+        if let Some(i) = early.iter().position(|e| *e == lower) {
+            return (i, 0u8);
+        }
+        let mut header = esplugin::Plugin::new(esp_id, &plugin_file(&data, n).0);
+        let master = header.parse_file(esplugin::ParseOptions::header_only()).is_ok() && header.is_master_file();
+        (early.len(), if master { 0 } else { 1 })
+    });
+    let mut warnings = Vec::new();
+    let refs: Vec<&str> = order.iter().map(String::as_str).collect();
+    if let Err(e) = lo.set_load_order(&refs) {
+        warnings.push(format!("The save's load order can't be used, the plugins keep theirs: {e}"));
+    }
+    // The game loads these anyway; libloadorder wants them listed.
+    for n in &installed {
+        if implicit.contains(&n.to_lowercase()) && !active.iter().any(|a| a.eq_ignore_ascii_case(n)) {
+            active.push(n.clone());
+        }
+    }
+    let refs: Vec<&str> = active.iter().map(String::as_str).collect();
+    lo.set_active_plugins(&refs).context("enabling the save's plugins")?;
+    save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)?;
+    Ok(warnings)
 }
 
 /// Enable plugins added to the game outside Vortex RS: in the Data folder,
@@ -293,12 +462,15 @@ pub fn enable_external(
         return Ok(Vec::new());
     }
     let plugins_file = settings.active_plugins_file().clone();
+    let data = settings.plugins_directory();
     let mut lo = settings.into_load_order();
     lo.load().context("reading the plugin list")?;
     let new: Vec<String> = lo
         .plugin_names()
         .iter()
         .filter(|n| !known.contains(&n.to_lowercase()) && !providers.contains_key(&n.to_lowercase()) && !lo.is_active(n))
+        // Activating would unghost it.
+        .filter(|n| !plugin_file(&data, n).1)
         .map(|n| n.to_string())
         .collect();
     let mut enabled = Vec::new();
@@ -340,6 +512,7 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
         known.extend(read_names(f));
     }
     let plugins_file = settings.active_plugins_file().clone();
+    let data = settings.plugins_directory();
     let mut lo = settings.into_load_order();
     lo.load().context("reading the plugin list")?;
 
@@ -364,6 +537,8 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
             .iter()
             .filter(|p| !known.contains(&p.to_lowercase()) && !covered.contains(&p.to_lowercase()))
             .filter(|p| lo.index_of(p).is_some())
+            // A ghosted plugin stays as the user left it.
+            .filter(|p| !plugin_file(&data, p).1)
             .collect();
         if new.is_empty() || lg.new_plugins == NewPlugins::Leave {
             continue;
@@ -751,5 +926,69 @@ pub(crate) mod tests {
         // Nothing new the second time.
         let game = loot::open(SKYRIM.game_type, &f.game(), Some(&f.local())).unwrap();
         assert!(!loot::merge_rules(&game, &files.userlist, &rules).unwrap());
+    }
+
+    fn row<'a>(rows: &'a [PluginRow], name: &str) -> &'a PluginRow {
+        rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name} not listed: {rows:?}"))
+    }
+
+    #[test]
+    fn ghosted_plugins_stay_listed_and_off() {
+        let f = Fixture::new();
+        f.add("a", &["A.esp", "B.esp"]);
+        fs::write(f.local().join("Plugins.txt"), "*A.esp\n*B.esp\n").unwrap();
+        let (game, local) = (f.game(), f.local());
+        let manifest = f.data().join("deployment.json");
+        let rows_now = || list(&SKYRIM, &game, Some(&local), &BTreeMap::new()).unwrap();
+
+        let names = vec!["A.esp".to_string(), "Skyrim.esm".to_string()];
+        assert!(set_ghosted(&SKYRIM, &game, Some(&local), &manifest, &names, true).unwrap().is_empty());
+        assert!(game.join("Data/A.esp.ghost").is_file() && !game.join("Data/A.esp").exists());
+        assert!(game.join("Data/Skyrim.esm").is_file(), "the game's own plugins are never ghosted");
+        let rows = rows_now();
+        assert!(row(&rows, "A.esp").ghost && !row(&rows, "A.esp").enabled, "{rows:?}");
+        assert!(!row(&rows, "B.esp").ghost && row(&rows, "B.esp").enabled);
+        // Still listed, off, in its place.
+        assert_eq!(f.plugins_txt().lines().collect::<Vec<_>>(), ["A.esp", "*B.esp"]);
+        assert!(installed(&SKYRIM, &game, Some(&local)).unwrap().contains("a.esp"));
+        // Staged plugins of a mod are found under their ghosted name too.
+        fs::rename(f.staging("a").join("A.esp"), f.staging("a").join("A.esp.ghost")).unwrap();
+        assert_eq!(plugins_in(&f.staging("a")), ["A.esp", "B.esp"]);
+
+        // Enabling unghosts it (libloadorder does).
+        set_enabled(&SKYRIM, &game, Some(&local), &["A.esp".to_string()], true).unwrap();
+        assert!(game.join("Data/A.esp").is_file() && !game.join("Data/A.esp.ghost").exists());
+        assert!(!row(&rows_now(), "A.esp").ghost);
+
+        // Unghosting alone leaves it off.
+        set_ghosted(&SKYRIM, &game, Some(&local), &manifest, &names, true).unwrap();
+        assert!(set_ghosted(&SKYRIM, &game, Some(&local), &manifest, &names, false).unwrap().is_empty());
+        let rows = rows_now();
+        assert!(!row(&rows, "A.esp").ghost && !row(&rows, "A.esp").enabled, "{rows:?}");
+        // Never onto another file.
+        fs::write(game.join("Data/B.esp.ghost"), b"in the way").unwrap();
+        let problems = set_ghosted(&SKYRIM, &game, Some(&local), &manifest, &["B.esp".to_string()], true).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(game.join("Data/B.esp").is_file());
+    }
+
+    #[test]
+    fn a_saves_plugin_list_is_restored() {
+        let f = Fixture::new();
+        f.add("a", &["A.esp", "B.esp", "C.esp"]);
+        plugin(&f.game().join("Data/M.esm"), true);
+        fs::write(f.local().join("Plugins.txt"), "*M.esm\n*A.esp\n*B.esp\nC.esp\n").unwrap();
+        let (game, local) = (f.game(), f.local());
+        let manifest = f.data().join("deployment.json");
+        set_ghosted(&SKYRIM, &game, Some(&local), &manifest, &["C.esp".to_string()], true).unwrap();
+
+        // The save: C before A, a master after them, and a plugin not installed.
+        let save: Vec<String> =
+            ["Skyrim.esm", "C.esp", "a.esp", "M.esm", "Missing.esp"].iter().map(|s| s.to_string()).collect();
+        let warnings = set_plugin_list(&SKYRIM, &game, Some(&local), &save).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Masters first; the save's plugins on in its order, B after them, off.
+        assert_eq!(f.plugins_txt().lines().collect::<Vec<_>>(), ["*M.esm", "*C.esp", "*A.esp", "B.esp"]);
+        assert!(game.join("Data/C.esp").is_file(), "an enabled plugin is unghosted");
     }
 }

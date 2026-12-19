@@ -73,6 +73,7 @@ pub enum Page {
     Settings,
     Mods,
     Plugins,
+    Saves,
     LoadOrder,
     Collections,
     Profiles,
@@ -82,10 +83,11 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ORDER: [Page; 11] = [
+    pub const ORDER: [Page; 12] = [
         Page::Dashboard,
         Page::Mods,
         Page::Plugins,
+        Page::Saves,
         Page::LoadOrder,
         Page::Collections,
         Page::Profiles,
@@ -105,7 +107,7 @@ impl Page {
     pub fn spine(self) -> Spine {
         match self {
             Page::Dashboard | Page::Games | Page::Settings => Spine::Home,
-            Page::Mods | Page::Plugins | Page::LoadOrder | Page::Collections | Page::Profiles | Page::Tools | Page::HealthCheck => {
+            Page::Mods | Page::Plugins | Page::Saves | Page::LoadOrder | Page::Collections | Page::Profiles | Page::Tools | Page::HealthCheck => {
                 Spine::Game
             }
             Page::Downloads => Spine::Downloads,
@@ -197,6 +199,8 @@ pub struct MainView {
     pub plugins_scroll: UniformListScrollHandle,
     pub plugin_rows: Vec<vortex_core::games::gamebryo::plugins::PluginRow>,
     pub plugins_ui: crate::pages::plugins::PluginsUi,
+    /// The Saves page (`pages/saves.rs`).
+    pub saves_ui: crate::pages::saves::SavesUi,
 
     // Load order page
     pub load_order_tab: Option<String>,
@@ -233,6 +237,10 @@ pub struct MainView {
     // The engine's question dialog: its text field, and the question it holds.
     pub question_input: Entity<InputState>,
     pub question_input_for: Option<u64>,
+    // The install question's password field (`pages/install_question.rs`),
+    // and whether it has had the focus since its question showed.
+    pub install_question_input: Entity<InputState>,
+    pub install_question_focused: bool,
 
     // Settings page: tabs, folder inputs and its dialogs.
     pub settings_ui: crate::pages::settings::SettingsUi,
@@ -245,6 +253,8 @@ pub struct MainView {
 
     // The shell: notification center, dashboard, scan dialog, theme editor (`pages/shell.rs`).
     pub shell: crate::pages::shell::ShellUi,
+    // Help menu, event history, logs, About, report upload (`pages/extras.rs`).
+    pub extras: crate::pages::extras::ExtrasUi,
 }
 
 impl MainView {
@@ -267,6 +277,7 @@ impl MainView {
         let profile_name = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
         let download_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…  or  nxm://…"));
         let question_input = cx.new(|cx| InputState::new(window, cx));
+        let install_question_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let load_order_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let load_order_index = cx.new(|cx| InputState::new(window, cx));
 
@@ -297,6 +308,11 @@ impl MainView {
                 this.engine.question_input(id, &value);
             }
         }));
+        subs.push(cx.subscribe_in(&install_question_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.submit_install_question(window, cx);
+            }
+        }));
         subs.push(cx.subscribe_in(&mod_search, window, |_, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
                 cx.notify();
@@ -314,6 +330,12 @@ impl MainView {
                 cx.notify();
             }
             _ => {}
+        }));
+        // Upstream reads the saves again whenever the window gets focus.
+        subs.push(cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() && this.page == Page::Saves && !this.saves_ui.transfer {
+                this.engine.refresh_saves();
+            }
         }));
 
         let ticker = cx.spawn_in(window, async move |this, cx| {
@@ -387,6 +409,7 @@ impl MainView {
             load_order_confirm: None,
             load_order_seen: None,
             plugins_ui: Default::default(),
+            saves_ui: Default::default(),
             selected_collection: None,
             collection_tab: Default::default(),
             members_scroll: UniformListScrollHandle::new(),
@@ -402,12 +425,15 @@ impl MainView {
             download_url,
             question_input,
             question_input_for: None,
+            install_question_input,
+            install_question_focused: false,
             settings_ui,
             speed_samples: VecDeque::with_capacity(32),
             speed_now: 0.0,
             speed_last: HashMap::new(),
             speed_at: Instant::now(),
             shell: Default::default(),
+            extras: Default::default(),
         }
     }
 
@@ -487,6 +513,10 @@ impl MainView {
             self.load_order_editing = None;
             self.engine.refresh_load_orders();
         }
+        if page == Page::Saves {
+            // The saves are read again whenever the page opens.
+            self.saves_ui.reopen();
+        }
         cx.notify();
     }
 
@@ -547,7 +577,8 @@ impl MainView {
         match command {
             NoteCommand::ShowPlugins(mod_name) => self.show_plugins_of(mod_name.clone(), window, cx),
             NoteCommand::ShowCycle => self.open_cycle_dialog(),
-            _ => return false,
+            NoteCommand::ShowSaves => self.show_unreadable_saves(window, cx),
+            _ => return self.run_extras_note_command(command, cx),
         }
         true
     }
@@ -858,6 +889,7 @@ impl MainView {
             .items_center()
             .gap_2()
             .pr_2()
+            .child(self.render_help_button(cx))
             .child(div().text_size(px(12.)).text_color(p.stroke_subdued).child(concat!("v", env!("CARGO_PKG_VERSION"))))
             .child(account)
             .child(div().h(px(24.)).w(px(2.)).rounded(px(6.)).bg(p.stroke_weak));
@@ -892,6 +924,10 @@ impl MainView {
                 // Upstream's Plugins page exists for games with plugins.
                 if let Some(enabled) = plugins {
                     items.push((Page::Plugins, "layers", "Plugins", Some(enabled.to_string()).filter(|_| enabled > 0)));
+                }
+                // Upstream's "Save games" page, for the games it reads saves of.
+                if self.engine.has_saves() {
+                    items.push((Page::Saves, "save", "Save Games", None));
                 }
                 // Games with a load order (upstream `registerLoadOrder`).
                 if self.engine.has_load_order() {
@@ -1040,6 +1076,7 @@ impl MainView {
             Page::Settings => self.render_settings(window, cx),
             Page::Mods => self.render_mods(window, cx),
             Page::Plugins => self.render_plugins(window, cx),
+            Page::Saves => self.render_saves(window, cx),
             Page::LoadOrder => self.render_load_order(window, cx),
             Page::Collections => self.render_collections(window, cx),
             Page::Profiles => self.render_profiles(window, cx),
@@ -1315,6 +1352,7 @@ impl Render for MainView {
                 this.shell.theme.clone = None;
                 this.shell.theme.confirm_remove = None;
                 this.mods_ui.close_overlays();
+                this.extras.close_all();
                 cx.notify();
             }))
             .child(self.render_spine(cx))
@@ -1370,9 +1408,10 @@ impl Render for MainView {
             .when(self.confirm_channel.is_some(), |d| d.child(self.render_confirm_channel(cx)))
             .when(!self.crash_reports.is_empty(), |d| d.child(self.render_crash_reports(cx)))
             .children(self.render_import_dialog(cx))
-            .when_some(question, |d, q| d.child(self.render_question(q, window, cx)))
             .when_some(self.render_settings_dialogs(cx), |d, dialog| d.child(dialog))
             .children(self.render_conflict_dialogs(cx))
+            // Over the override editor: its "Preview" asks which files to open.
+            .when_some(question, |d, q| d.child(self.render_question(q, window, cx)))
             .children(self.render_collection_manage(cx))
             .children(self.render_external_changes(cx))
             .children(self.render_categories_dialog(cx))
@@ -1381,9 +1420,10 @@ impl Render for MainView {
             // "Select directories to scan", the theme dialogs (`pages/scan.rs`, `pages/theme_settings.rs`).
             .children(self.render_scan_dialog(cx))
             .children(self.render_theme_dialogs(cx))
+            .children(self.render_extras_dialogs(cx))
             // Last: an install is waiting on it, whatever else is open.
             .when(has_installer_dialog, |d| d.child(self.render_installer_dialog(cx)))
-            .when(has_install_question, |d| d.child(self.render_install_question(cx)))
+            .when(has_install_question, |d| d.child(self.render_install_question(window, cx)))
     }
 }
 

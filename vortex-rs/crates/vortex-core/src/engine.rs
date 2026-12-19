@@ -75,6 +75,20 @@ pub enum NoteCommand {
     ShowPlugins(String),
     /// "More": the dialog for the cycle that stopped LOOT's sort (the app's).
     ShowCycle,
+    /// A button of a check's notification (`test_runner.rs`); the notification stays.
+    Check(String, crate::test_runner::CheckAction),
+    /// A button of the script extender errors notice (`script_extender.rs`).
+    ExtenderErrors(crate::script_extender::ExtenderAction),
+    /// "Download": open a web page (a missing interpreter's, `interpreters.rs`).
+    OpenUrl(String),
+    /// "Save to file": a mod report, by its notification id (the app's).
+    SaveModReport(String),
+    /// "Share": upload a mod report (the app's).
+    ShareModReport(String),
+    /// "Save copy": a state backup, saved where the user picks (the app's).
+    SaveBackupCopy(PathBuf),
+    /// "Show": the Saves page, with the saves that couldn't be read (the app's).
+    ShowSaves,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +369,8 @@ pub struct Snapshot {
     pub mod_meta: crate::mod_meta::MetaView,
     /// The Health Check's result.
     pub health: crate::health_check::HealthView,
+    /// The Saves page (Bethesda games).
+    pub saves: crate::saves::SavesState,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -421,6 +437,14 @@ pub struct Engine {
     pub(crate) mod_meta: crate::mod_meta::MetaState,
     /// The Health Check's caches (`health_check.rs`).
     pub(crate) health: crate::health_check::HealthState,
+    /// The checks of the setup (`test_runner.rs`).
+    pub(crate) checks: crate::test_runner::Runner,
+    /// Script extender errors seen since the game last ran (`script_extender.rs`).
+    pub(crate) extender: crate::script_extender::ExtenderState,
+    /// The event history (`history.rs`).
+    pub(crate) history: crate::history::HistoryState,
+    /// Mod reports waiting to be saved or shared (`mod_report`).
+    pub(crate) mod_reports: crate::mod_report::Reports,
 }
 
 /// Where a game is installed, and how that was found.
@@ -489,6 +513,10 @@ impl Engine {
             import: Mutex::new(Default::default()),
             mod_meta: Default::default(),
             health: Default::default(),
+            checks: Default::default(),
+            extender: Default::default(),
+            history: Default::default(),
+            mod_reports: Default::default(),
         });
         if let Some(e) = settings_problem {
             engine.note_state_problem(crate::storage_ops::StateProblem::Settings(e));
@@ -552,6 +580,8 @@ impl Engine {
         if self.restoring.load(Ordering::Acquire) {
             return;
         }
+        // What changed since the last save goes into the event history.
+        self.record_history();
         // Running downloads: save how far they got, so they continue after a restart.
         if self.sync_download_checkpoints() {
             self.dirty.store(true, Ordering::Release);
@@ -657,6 +687,12 @@ impl Engine {
             .find(|n| n.id == note)
             .and_then(|n| n.actions.get(index))
             .map(|a| a.command.clone());
+        match &command {
+            // These notifications stay until what they report is gone.
+            Some(NoteCommand::Check(id, action)) => return self.run_check_action(id, *action),
+            Some(NoteCommand::ExtenderErrors(action)) => return self.run_extender_action(*action),
+            _ => {}
+        }
         self.dismiss_notification(note);
         match command {
             Some(NoteCommand::UpdateMods(ids)) => self.update_mods(ids),
@@ -677,9 +713,14 @@ impl Engine {
                 }
             }
             Some(NoteCommand::EnablePlugins(names)) => self.set_plugins_enabled(names, true),
+            Some(NoteCommand::OpenUrl(url)) => {
+                if let Err(e) = crate::ipc::open_url(&url) {
+                    self.notify(Level::Error, format!("Failed to open {url}: {e}"));
+                }
+            }
             // Pages and dialogs: the app opens them.
-            Some(NoteCommand::ShowPlugins(_) | NoteCommand::ShowCycle) => {}
-            None => {}
+            Some(NoteCommand::ShowPlugins(_) | NoteCommand::ShowCycle | NoteCommand::ShowSaves | NoteCommand::SaveModReport(_) | NoteCommand::ShareModReport(_) | NoteCommand::SaveBackupCopy(_)) => {}
+            Some(NoteCommand::Check(..) | NoteCommand::ExtenderErrors(_)) | None => {}
         }
     }
 
@@ -739,6 +780,7 @@ impl Engine {
             s.plugins = None;
             s.plugins_error = None;
             s.deploy_methods.clear();
+            s.saves = Default::default();
             s.load_orders = None;
         });
         let _ = self.snapshot().settings.save(&self.paths);
@@ -757,6 +799,8 @@ impl Engine {
         self.load_categories();
         self.maybe_fetch_categories();
         self.setup_game();
+        self.trigger_checks(crate::test_runner::Event::GameActivated);
+        self.check_extender_errors();
     }
 
     /// The game's `setup` (mod folders, config files, notices), off the UI thread.
@@ -885,6 +929,8 @@ impl Engine {
         let this = self.clone();
         self.spawn(async move {
             let game = this.game().ok_or_else(|| anyhow!("no game"))?;
+            // Files the game added to the mod's folders go with it (`new_file_monitor.rs`).
+            this.check_added_files().await;
             this.mutate_persisted(|s| {
                 s.game_state.mods.remove(&id);
                 s.game_state.forget_mod(&id);
@@ -951,10 +997,19 @@ impl Engine {
             );
         }
         let method = self.deploy_method_now(game.clone(), game_dir.clone()).await?;
+        // Plugins libloadorder unghosted are ours still, not external changes.
+        if game.loot().is_some()
+            && let Err(e) = deploy::follow_plugin_renames_at(&self.paths.deployment_manifest(game.id()))
+        {
+            tracing::warn!("following renamed plugins: {e:#}");
+        }
         // Files changed outside Vortex RS since the last deployment: the user decides first.
         self.settle_external_changes(&game_dir).await?;
+        // Files added to deployed mods' folders since the last deployment (`new_file_monitor.rs`).
+        self.check_added_files().await;
         self.set_activity(Some("Deploying mods…".into()));
         self.mutate(|s| s.deploying = true);
+        self.add_history(crate::history::MODS, game.id(), crate::history::Event::WillDeploy);
         let staging = self.paths.staging(game.id());
         let (mods, load_order, setups, auto_sort) = {
             let s = self.snapshot();
@@ -981,6 +1036,10 @@ impl Engine {
                 .collect();
             (gs.mods.clone(), gs.collection_load_order(), setups, s.settings.plugins_auto_sort)
         };
+        // FNIS (`fnis.rs`): its data mod is deployed once FNIS ran, after the rest.
+        let mut mods = mods;
+        let fnis = if run_tools { self.fnis_before_deploy(game.clone(), &game_dir, &mut mods).await } else { None };
+        let fnis_dir = game_dir.clone();
         let sort_plugins = run_tools && auto_sort;
         if let Some(lg) = game.loot()
             && lg.autosort
@@ -1081,6 +1140,21 @@ impl Engine {
             });
         }
         let (report, post, orders) = result??;
+        let mut report = report;
+        if let Some(run) = fnis {
+            match self.fnis_after_deploy(run, game.clone(), fnis_dir, method).await {
+                Ok(Some(more)) => {
+                    report.linked += more.linked;
+                    report.warnings.extend(more.warnings);
+                }
+                Ok(None) => {}
+                Err(e) => self.notify(Level::Error, format!("Failed to deploy FNIS Data: {e:#}")),
+            }
+        }
+        self.add_history(crate::history::MODS, game.id(), crate::history::Event::DidDeploy);
+        if sort_plugins && game.loot().is_some() {
+            self.add_history(crate::history::PLUGINS, game.id(), crate::history::Event::PluginsSorted);
+        }
         let post = post.unwrap_or_default();
         for (level, text) in post.notices {
             self.notify(level, text);
@@ -1104,6 +1178,7 @@ impl Engine {
         if report.warnings.len() > 50 {
             tracing::warn!("deploy: … and {} more warnings", report.warnings.len() - 50);
         }
+        self.save_file_snapshot(false).await;
         let summary = DeploySummary { at: Utc::now(), report, took: started.elapsed() };
         self.mutate(|s| s.last_deploy = Some(summary.clone()));
         // A mod may have brought a tool (SKSE in a collection).
@@ -1152,6 +1227,7 @@ impl Engine {
             this.refuse_while_running()?;
             let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
             this.refuse_while_state_broken(game.id())?;
+            this.check_added_files().await;
             this.set_activity(Some("Purging deployed mods…".into()));
             let manifest = this.paths.deployment_manifest(game.id());
             let (g, game_dir, game_data) = (game.clone(), this.game_dir(), this.paths.game_root(game.id()));
@@ -1176,6 +1252,7 @@ impl Engine {
             for (level, text) in notices {
                 this.notify(level, text);
             }
+            this.save_file_snapshot(true).await;
             if let Err(e) = this.purge_settings().await {
                 this.notify(Level::Error, format!("Failed to purge ini edits: {e:#}"));
             }
@@ -1386,7 +1463,7 @@ impl Engine {
         })
         .await?;
         self.set_activity(None);
-        let outcome = outcome?;
+        let outcome = outcome.map_err(|e| self.archive_install_failed(e, entry.as_ref()))?;
         let (auto_enable, auto_deploy) = {
             let s = &self.snapshot().settings;
             (s.auto_enable, s.auto_deploy)

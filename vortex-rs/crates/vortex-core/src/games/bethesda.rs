@@ -1140,6 +1140,30 @@ mod tests {
         assert!(text.contains("Gamma=1\n[Game Files]\nGameFile0=Morrowind.esm"), "{text}");
     }
 
+    /// Morrowind's plugins move up and down (upstream's drag and drop on
+    /// its plugins page) and are ghosted like the other games'.
+    #[test]
+    fn morrowind_plugins_move_and_ghost() {
+        let pg = PluginGame::new(&MORROWIND, &["Morrowind.esm"]);
+        let ini = pg.dir().join("Morrowind.ini");
+        fs::write(&ini, "[Game Files]\r\nGameFile0=Morrowind.esm\r\n").unwrap();
+        pg.add("a", &["A.esp", "B.esp"]);
+        plugins::set_enabled(&pg.lg(), &pg.dir(), None, &["A.esp".into(), "B.esp".into()], true).unwrap();
+        let names = || pg.rows().into_iter().map(|r| r.name).collect::<Vec<_>>();
+        let last = names()[2].clone();
+        plugins::move_plugin(&pg.lg(), &pg.dir(), None, &last, -1).unwrap();
+        assert_eq!(names()[1], last);
+        let text = fs::read_to_string(&ini).unwrap();
+        assert!(text.contains(&format!("GameFile1={last}")), "{text}");
+        assert!(plugins::move_plugin(&pg.lg(), &pg.dir(), None, "Morrowind.esm", 1).is_err(), "masters stay first");
+
+        let manifest = pg.app_data().join("deployment.json");
+        assert!(plugins::set_ghosted(&pg.lg(), &pg.dir(), None, &manifest, std::slice::from_ref(&last), true).unwrap().is_empty());
+        assert!(pg.data().join(format!("{last}.ghost")).is_file());
+        assert!(!fs::read_to_string(&ini).unwrap().contains(&last), "a ghosted plugin is off");
+        assert!(pg.rows().iter().any(|r| r.name == last && r.ghost && !r.enabled));
+    }
+
     /// Epic copies of the older Fallouts are a folder per language.
     #[test]
     fn epic_language_folders() {

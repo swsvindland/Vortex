@@ -49,6 +49,10 @@ semver = "1"
 backtrace = "0.3"
 # Baldur's Gate 3 paks: zlib and zstd compressed files (LZ4 is decoded in place).
 flate2 = "1"
+# The mod report's "Share": PrivateBin's encryption (the versions zip already uses).
+aes = "0.9"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+base64 = "0.22"
 zstd = "0.14"
 # Tool icons: an executable's icon saved as PNG (upstream `icon-extract`).
 png = "0.18"
@@ -61,3 +65,5 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [dev-dependencies]
 tempfile = "3"
+# Checks the mod report's AES-GCM against AWS-LC (already built for rustls).
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

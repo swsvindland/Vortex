@@ -479,7 +479,9 @@ impl Engine {
             let paths = this.paths.clone();
             let path = tokio::task::spawn_blocking(move || backups::create(&paths, kind)).await??;
             if kind == BackupKind::Manual {
-                this.notify(Level::Success, format!("Backup created: {}", path.display()));
+                // Upstream `recovery`: "Save copy" puts a copy where the user picks.
+                let save = crate::engine::NoteAction { label: "Save copy".into(), command: crate::engine::NoteCommand::SaveBackupCopy(path) };
+                this.send_note(crate::notifications::Note::new(Level::Success, "Backup created").display(Duration::from_secs(4)).actions(vec![save]));
             }
             Ok(())
         });

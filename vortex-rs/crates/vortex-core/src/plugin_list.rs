@@ -142,12 +142,20 @@ impl Engine {
             self.mutate(|s| s.plugin_list_changed = true);
         }
         let may_write = auto_enable && guard.is_some() && !changed_outside;
+        let follow = guard.is_some().then(|| self.paths.deployment_manifest(game.id()));
         let rows = tokio::task::spawn_blocking(move || {
             let providers = plugins::providers(mods.iter().map(|(n, p)| (n.as_str(), p.as_path())));
             let enabled =
                 if may_write { plugins::enable_external(&lg, &game_dir, None, &game_data, &providers)? } else { Vec::new() };
             let info = if need_info { loot::read_info(&game_data) } else { BTreeMap::new() };
-            plugins::list(&lg, &game_dir, None, &providers).map(|rows| (rows, enabled, info))
+            let rows = plugins::list(&lg, &game_dir, None, &providers);
+            // Reading the list unghosts the active plugins: their staged files follow.
+            if let Some(manifest) = follow
+                && let Err(e) = crate::deploy::follow_unghosted_plugins_at(&manifest)
+            {
+                tracing::warn!("following renamed plugins: {e:#}");
+            }
+            rows.map(|rows| (rows, enabled, info))
         })
         .await
         .map_err(|e| anyhow!("{e}"))
@@ -178,7 +186,8 @@ impl Engine {
         });
     }
 
-    /// Turn plugins on or off (the plugins page's toggles).
+    /// Turn plugins on or off (the plugins page's toggles). Ghosted plugins
+    /// are unghosted first, as upstream's "Enable" and "Disable".
     pub fn set_plugins_enabled(self: &Arc<Self>, names: Vec<String>, enabled: bool) {
         let this = self.clone();
         self.spawn(async move {
@@ -186,10 +195,61 @@ impl Engine {
             let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
             let lg = game.loot().ok_or_else(|| anyhow!("{} has no plugins", game.name()))?;
             let game_dir = this.game_dir().ok_or_else(|| anyhow!("{} installation not found", game.name()))?;
-            let result = tokio::task::spawn_blocking(move || plugins::set_enabled(&lg, &game_dir, None, &names, enabled)).await?;
+            let manifest = this.paths.deployment_manifest(game.id());
+            let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                let problems = plugins::set_ghosted(&lg, &game_dir, None, &manifest, &names, false)?;
+                plugins::set_enabled(&lg, &game_dir, None, &names, enabled)?;
+                crate::deploy::follow_unghosted_plugins_at(&manifest)?;
+                Ok(problems)
+            })
+            .await?;
+            this.remember_plugin_list();
+            this.refresh_plugins_now().await;
+            let problems = result?;
+            if !problems.is_empty() {
+                this.notify(Level::Warning, format!("Failed to unghost plugins:\n{}", problems.join("\n")));
+            }
+            Ok(())
+        });
+    }
+
+    /// Move a plugin up (negative) or down the load order: Morrowind's
+    /// "Move up" and "Move down" (upstream's drag and drop).
+    pub fn move_plugin(self: &Arc<Self>, name: String, by: isize) {
+        let this = self.clone();
+        self.spawn(async move {
+            let _guard = this.deploy_lock.lock().await;
+            let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
+            let lg = game.loot().ok_or_else(|| anyhow!("{} has no plugins", game.name()))?;
+            let game_dir = this.game_dir().ok_or_else(|| anyhow!("{} installation not found", game.name()))?;
+            let result = tokio::task::spawn_blocking(move || plugins::move_plugin(&lg, &game_dir, None, &name, by)).await?;
             this.remember_plugin_list();
             this.refresh_plugins_now().await;
             result
+        });
+    }
+
+    /// Ghost plugins or unghost them (the plugins page's "Ghost" and the
+    /// "Ghost" status, upstream `makeSetPluginGhost`): a ghosted plugin is
+    /// off and the game doesn't see it, but it keeps its place in the list.
+    pub fn set_plugins_ghosted(self: &Arc<Self>, names: Vec<String>, ghost: bool) {
+        let this = self.clone();
+        self.spawn(async move {
+            let _guard = this.deploy_lock.lock().await;
+            let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
+            let lg = game.loot().ok_or_else(|| anyhow!("{} has no plugins", game.name()))?;
+            let game_dir = this.game_dir().ok_or_else(|| anyhow!("{} installation not found", game.name()))?;
+            let manifest = this.paths.deployment_manifest(game.id());
+            let result =
+                tokio::task::spawn_blocking(move || plugins::set_ghosted(&lg, &game_dir, None, &manifest, &names, ghost)).await?;
+            this.remember_plugin_list();
+            this.refresh_plugins_now().await;
+            let problems = result?;
+            if !problems.is_empty() {
+                let what = if ghost { "Failed to ghost plugins" } else { "Failed to unghost plugins" };
+                this.notify(Level::Warning, format!("{what}:\n{}", problems.join("\n")));
+            }
+            Ok(())
         });
     }
 
@@ -201,6 +261,7 @@ impl Engine {
             let game = this.game().ok_or_else(|| anyhow!("no game selected"))?;
             let lg = game.loot().ok_or_else(|| anyhow!("{} has no plugins", game.name()))?;
             let game_dir = this.game_dir().ok_or_else(|| anyhow!("{} installation not found", game.name()))?;
+            this.add_history(crate::history::PLUGINS, game.id(), crate::history::Event::PluginsSorted);
             this.dismiss_cycle_notices();
             this.mutate(|s| s.sorting_plugins = true);
             this.set_activity(Some("Sorting plugins with LOOT…".into()));

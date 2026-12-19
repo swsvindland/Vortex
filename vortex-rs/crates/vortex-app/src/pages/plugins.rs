@@ -5,7 +5,9 @@
 //! shows its details; the toolbar opens the rule editor ("Manage Rules",
 //! `UserlistEditor.tsx`), the group editor ("Manage Groups",
 //! `GroupEditor.tsx`, as lists rather than a graph) and "Reset Plugin Rules".
-//! The cycle dialog of autosort's `reportCycle` lives here too.
+//! The cycle dialog of autosort's `reportCycle` lives here too. Ghosted
+//! plugins show the "Ghost" status; the details have "Enable", "Disable"
+//! and "Ghost".
 
 use std::ops::Range;
 
@@ -19,6 +21,7 @@ use vortex_core::games::gamebryo::loot::{self, CycleFix, MessageKind, RuleKind, 
 use vortex_core::games::gamebryo::plugins::PluginRow;
 
 use crate::app::{MainView, Page};
+use crate::i18n::t;
 use crate::pages::page_header;
 use crate::theme::palette;
 use crate::widgets::{empty_state, icon, icon_button, label_value, pill, section_title, status_chip, th};
@@ -92,6 +95,24 @@ fn footer() -> Div {
     div().flex().flex_row().justify_end().gap_2()
 }
 
+/// The status of a ghosted plugin (upstream's "Ghost").
+fn ghost_chip() -> Div {
+    let p = palette();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(p.status_disabled)
+        .text_size(px(12.))
+        .text_color(p.text_subdued)
+        .child(icon("ghost").with_size(px(14.)))
+        .child(t("Ghost"))
+}
+
 fn message_color(kind: MessageKind) -> Hsla {
     let p = palette();
     match kind {
@@ -147,6 +168,9 @@ impl MainView {
             .child(tool("reset-plugin-rules", "undo", "Reset Plugin Rules").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.plugins_ui.dialog = Some(PluginDialog::ConfirmReset);
                 cx.notify();
+            })))
+            .child(tool("plugins-history", "list-clock", "History").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_history(vortex_core::history::PLUGINS, cx);
             })))
             .child(tool("refresh-plugins", "refresh-cw", "Refresh").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.engine.refresh_plugins();
@@ -268,7 +292,7 @@ impl MainView {
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
             let Some(r) = self.plugin_rows.get(ix).cloned() else { continue };
-            let PluginRow { name, enabled, native, master, light, index, mod_name } = r;
+            let PluginRow { name, enabled, native, master, light, index, mod_name, ghost } = r;
             let lower = name.to_lowercase();
             let loot_info = info.get(&lower);
             let toggle_name = name.clone();
@@ -276,15 +300,15 @@ impl MainView {
                 // Upstream shows no toggle for plugins the game always loads.
                 div().w(px(104.)).flex_none().text_color(p.text_subdued).child("Always loaded")
             } else {
-                div().w(px(104.)).flex_none().child(
-                    status_chip(enabled).id(("plugin-toggle", ix)).cursor_pointer().hover(|s| s.opacity(0.85)).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.engine.set_plugins_enabled(vec![toggle_name.clone()], !enabled);
-                            cx.notify();
-                        },
-                    )),
-                )
+                // A ghosted plugin's toggle unghosts and enables it (upstream).
+                let chip = if ghost { ghost_chip() } else { status_chip(enabled) };
+                div().w(px(104.)).flex_none().child(chip.id(("plugin-toggle", ix)).cursor_pointer().hover(|s| s.opacity(0.85)).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.engine.set_plugins_enabled(vec![toggle_name.clone()], ghost || !enabled);
+                        cx.notify();
+                    }),
+                ))
             };
             let mut flags = div().w(px(150.)).flex_none().flex().flex_row().gap_1().overflow_hidden();
             if native {
@@ -343,6 +367,7 @@ impl MainView {
                     .px_6()
                     .text_size(px(12.))
                     .text_color(if enabled || native { p.text_strong } else { p.text_subdued })
+                    .when(ghost, |d| d.italic())
                     .when(is_selected, |d| d.bg(p.tint_mid))
                     .hover(|s| s.bg(p.tint_low))
                     .cursor_pointer()
@@ -386,6 +411,65 @@ impl MainView {
         }
         let text = |t: String| div().text_size(px(12.)).text_color(p.text_moderate).child(t);
         let mut body = div().flex().flex_col().gap_2().p_4();
+        // Upstream's plugin actions: "Enable", "Disable" and "Ghost" (which
+        // the game's own plugins don't have).
+        if !row.native {
+            let action = |id: &'static str, ic: &'static str, label: &str| Button::new(id).small().ghost().icon(icon(ic)).label(t(label));
+            let (on, off, ghost, is_ghost) = (name.to_string(), name.to_string(), name.to_string(), row.ghost);
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(action("plugin-enable", "toggle-right", "Enable").disabled(row.enabled && !row.ghost).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.engine.set_plugins_enabled(vec![on.clone()], true);
+                            cx.notify();
+                        },
+                    )))
+                    .child(action("plugin-disable", "toggle-left", "Disable").disabled(!row.enabled && !row.ghost).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.engine.set_plugins_enabled(vec![off.clone()], false);
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        action("plugin-ghost", "ghost", if row.ghost { "Unghost" } else { "Ghost" })
+                            .tooltip(t("Hide the plugin from the game: it is renamed to .ghost and kept in its place"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.engine.set_plugins_ghosted(vec![ghost.clone()], !is_ghost);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        // Morrowind's own plugins page orders its plugins by hand (upstream
+        // `morrowind-plugin-management`, drag and drop there).
+        if self.engine.game().is_some_and(|g| g.id() == "morrowind") {
+            let (up, down) = (name.to_string(), name.to_string());
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(Button::new("plugin-up").small().ghost().icon(icon("arrow-up")).label(t("Move up")).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.engine.move_plugin(up.clone(), -1);
+                            cx.notify();
+                        },
+                    )))
+                    .child(Button::new("plugin-down").small().ghost().icon(icon("arrow-down")).label(t("Move down")).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.engine.move_plugin(down.clone(), 1);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        if row.ghost {
+            flags.push("Ghost");
+        }
         body = body
             .child(label_value("Mod", row.mod_name.clone().unwrap_or_else(|| "-".into())))
             .child(label_value("Group", if custom { format!("{group} (manually assigned)") } else { group }))

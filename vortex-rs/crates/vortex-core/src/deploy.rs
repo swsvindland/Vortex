@@ -439,6 +439,144 @@ fn remove_if_ours(method: DeployMethod, target: &Path, f: &ManifestFile) -> Remo
     }
 }
 
+/// The other name of a plugin when it is ghosted (`x.esp` ↔ `x.esp.ghost`,
+/// upstream `util/ghost.ts`); `None` for files that aren't plugins.
+fn toggled_ghost(name: &str) -> Option<String> {
+    use crate::games::gamebryo::plugins::is_plugin;
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_suffix(".ghost") {
+        Some(_) if is_plugin(&name[..name.len() - 6]) => Some(name[..name.len() - 6].to_string()),
+        Some(_) => None,
+        None => is_plugin(name).then(|| format!("{name}.ghost")),
+    }
+}
+
+/// Rename a staged file and what we deployed of it at `from` to the name of
+/// `to` (ghosting a mod's plugin, upstream `renamePlugin`): the staged file
+/// and the deployed one change together, so the next deployment finds both
+/// where the manifest says. The deployed file must still be ours. Returns
+/// `false` when `from` isn't a file we deployed.
+pub fn rename_deployed(manifest_path: &Path, from: &Path, to: &Path) -> Result<bool> {
+    let Some(mut manifest) = read_manifest(manifest_path)? else { return Ok(false) };
+    let Some(target) = manifest.files.keys().find(|t| key(t) == key(from)).cloned() else { return Ok(false) };
+    let f = manifest.files[&target].clone();
+    let method = manifest.method;
+    if on_disk(method, &target, &f) != OnDisk::Ours {
+        bail!("{} was changed outside Vortex RS", target.display());
+    }
+    let Some(to_name) = to.file_name() else { bail!("{}: not a file name", to.display()) };
+    let source = f.source.with_file_name(to_name);
+    if manifest.files.keys().any(|t| key(t) == key(to)) || fs::symlink_metadata(to).is_ok() {
+        bail!("{} exists already", to.display());
+    }
+    if fs::symlink_metadata(&source).is_ok() {
+        bail!("{} exists already", source.display());
+    }
+    match method {
+        DeployMethod::Hardlink => {
+            rename_no_clobber(&f.source, &source)?;
+            if let Err(e) = rename_no_clobber(&target, to) {
+                let _ = rename_no_clobber(&source, &f.source);
+                return Err(e.into());
+            }
+        }
+        DeployMethod::Symlink => {
+            rename_no_clobber(&f.source, &source)?;
+            if let Err(e) = symlink_file(&source, to) {
+                let _ = rename_no_clobber(&source, &f.source);
+                return Err(e.into());
+            }
+            let _ = fs::remove_file(&target);
+        }
+        DeployMethod::Move => {
+            rename_no_clobber(&target, to)?;
+            let _ = rename_no_clobber(&lnk_path(&f.source), &lnk_path(&source));
+        }
+    }
+    manifest.files.remove(&target);
+    manifest.files.insert(to.to_path_buf(), ManifestFile { source, ..f });
+    write_json_atomic(manifest_path, &manifest)?;
+    Ok(true)
+}
+
+/// Follow plugins that were ghosted or unghosted in the game folder alone
+/// (libloadorder unghosts a plugin it activates): the staged file takes the
+/// new name too, and the manifest the new place, so the deployment doesn't
+/// take the renamed file for a foreign one and the old place for a lost
+/// file. Returns how many were followed.
+fn follow_plugin_renames(manifest: &mut Manifest) -> usize {
+    let method = manifest.method;
+    let renamed: Vec<(PathBuf, PathBuf)> = manifest
+        .files
+        .iter()
+        .filter_map(|(t, f)| {
+            let other = toggled_ghost(&t.file_name()?.to_string_lossy())?;
+            if on_disk_quick(method, t, f) != OnDisk::Missing {
+                return None;
+            }
+            let to = t.with_file_name(other);
+            (on_disk(method, &to, f) == OnDisk::Ours).then(|| (t.clone(), to))
+        })
+        .collect();
+    let mut followed = 0;
+    for (from, to) in renamed {
+        if manifest.files.keys().any(|t| key(t) == key(&to)) {
+            continue;
+        }
+        let Some(f) = manifest.files.get(&from).cloned() else { continue };
+        let Some(name) = to.file_name() else { continue };
+        let source = f.source.with_file_name(name);
+        let result = match method {
+            DeployMethod::Hardlink => rename_no_clobber(&f.source, &source),
+            // The link was renamed and still points at the old name.
+            DeployMethod::Symlink => rename_no_clobber(&f.source, &source).and_then(|()| {
+                fs::remove_file(&to)?;
+                symlink_file(&source, &to)
+            }),
+            DeployMethod::Move => match rename_no_clobber(&lnk_path(&f.source), &lnk_path(&source)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        match result {
+            Ok(()) => {
+                manifest.files.remove(&from);
+                manifest.files.insert(to, ManifestFile { source, ..f });
+                followed += 1;
+            }
+            Err(e) => tracing::warn!("{}: not followed to {}: {e}", from.display(), to.display()),
+        }
+    }
+    followed
+}
+
+/// [`follow_plugin_renames`] for the manifest at `path`, before anything
+/// compares the game folder with it (the check for external changes).
+pub fn follow_plugin_renames_at(path: &Path) -> Result<usize> {
+    let Some(mut manifest) = read_manifest(path)? else { return Ok(0) };
+    let followed = follow_plugin_renames(&mut manifest);
+    if followed > 0 {
+        write_json_atomic(path, &manifest)?;
+    }
+    Ok(followed)
+}
+
+/// [`follow_plugin_renames_at`] after libloadorder touched the plugins: it
+/// only unghosts plugins we ghosted, whose names in the manifest end in
+/// `.ghost`. Without one, the manifest (172k files for a big collection) isn't
+/// parsed. Deploy and purge still follow every rename.
+pub fn follow_unghosted_plugins_at(path: &Path) -> Result<usize> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    if !bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b".ghost")) {
+        return Ok(0);
+    }
+    follow_plugin_renames_at(path)
+}
+
 /// Manifest backup keys by [`key`], so lookups match the way the file system does.
 fn backup_index(manifest: &Manifest) -> HashMap<String, PathBuf> {
     manifest.backups.keys().map(|t| (key(t), t.clone())).collect()
@@ -757,7 +895,19 @@ fn staged_files(root: &Path, method: DeployMethod) -> Vec<(PathBuf, PathBuf)> {
             };
             Some((source.strip_prefix(root).ok()?.to_path_buf(), source))
         })
+        .filter(|(rel, _)| !deploy_blacklisted(rel))
         .collect()
+}
+
+/// Files never deployed (upstream `DEPLOY_BLACKLIST`, matched without regard
+/// to case): version control files, macOS metadata, MO2's `meta.ini` and
+/// the installer override file (`vortex_override_instructions.json`).
+fn deploy_blacklisted(rel: &Path) -> bool {
+    let parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+    let Some((name, dirs)) = parts.split_last() else { return false };
+    dirs.iter().any(|d| matches!(d.as_str(), ".git" | "_macosx" | "__macosx"))
+        || matches!(name.as_str(), ".gitignore" | ".hgignore" | ".gitattributes" | "meta.ini")
+        || name == crate::install::overrides::OVERRIDE_INSTRUCTIONS_FILENAME
 }
 
 /// Deploy all enabled mods by hard links. `mods` is every mod of the game.
@@ -820,6 +970,7 @@ pub fn deploy_full(
     let mut report = DeployReport::default();
     let started = std::time::Instant::now();
     let mut manifest: Manifest = read_json(manifest_path)?.unwrap_or_default();
+    follow_plugin_renames(&mut manifest);
     // A staging folder that is gone (a disconnected drive, a typo in the
     // settings) would look like "no mods": every deployed file would go.
     if !manifest.files.is_empty() && !staging_root.is_dir() {
@@ -1182,6 +1333,7 @@ pub fn purge(manifest_path: &Path) -> Result<PurgeReport> {
 
 fn purge_manifest(manifest: &mut Manifest) -> PurgeReport {
     let mut report = PurgeReport::default();
+    follow_plugin_renames(manifest);
     let method = manifest.method;
     let mut backups = backup_index(manifest);
     let removals: Vec<(PathBuf, Removal)> =
@@ -1270,6 +1422,33 @@ mod tests {
         fs::write(dir.path().join("vortex.deployment.json"), r#"{"version":1,"files":[]}"#).unwrap();
         fs::write(dir.path().join("vortex.deployment.dinput.json"), r#"{"version":1,"files":[]}"#).unwrap();
         assert_eq!(vortex_deployed_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn blacklisted_files_are_not_deployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mod");
+        for f in [
+            "archive/pc/mod/a.archive",
+            "vortex_override_instructions.json",
+            "sub/Vortex_Override_Instructions.json",
+            "meta.ini",
+            ".gitignore",
+            "x/.git/HEAD",
+            "__MACOSX/archive/._a.archive",
+            "r6/.gitattributes",
+            "git/readme.txt",
+        ] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, f).unwrap();
+        }
+        let mut deployed: Vec<String> = staged_files(&root, DeployMethod::Hardlink)
+            .into_iter()
+            .map(|(rel, _)| rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        deployed.sort();
+        assert_eq!(deployed, ["archive/pc/mod/a.archive", "git/readme.txt"]);
     }
 
     #[test]
@@ -1634,6 +1813,78 @@ mod tests {
             assert_eq!(s.lnks(), 0, "{method:?}");
             assert!(read_manifest(&s.manifest).unwrap().unwrap().files.is_empty());
         }
+    }
+
+    #[test]
+    fn ghosted_plugins_stay_deployed_by_every_method() {
+        for method in usable_methods(&setup(&[("x", "x", "x")])) {
+            let s = setup(&[("m1", "Data/a.esp", "plugin"), ("m1", "Data/b.txt", "b")]);
+            assert!(s.deploy_by(method).warnings.is_empty());
+            let data = s.game_dir.join("Data");
+            let staged_name = |rel: &str| match method {
+                DeployMethod::Move => s.staging.join("m1").join(format!("{rel}{LNK_EXT}")).is_file(),
+                _ => s.staged("m1", rel).is_some(),
+            };
+
+            // Ghosted from the plugins page: the staged file is renamed too.
+            assert!(rename_deployed(&s.manifest, &data.join("a.esp"), &data.join("a.esp.ghost")).unwrap());
+            assert_eq!((s.read("Data/a.esp"), s.read("Data/a.esp.ghost").as_deref()), (None, Some("plugin")), "{method:?}");
+            assert!(staged_name("Data/a.esp.ghost") && !staged_name("Data/a.esp"), "{method:?}");
+            let r = s.deploy_by(method);
+            assert_eq!((r.linked, r.removed, r.unchanged), (0, 0, 2), "{method:?}: {:?}", r.warnings);
+            assert!(r.warnings.is_empty(), "{method:?}: {:?}", r.warnings);
+
+            // Unghosted in the game folder alone (libloadorder activating
+            // it): followed, nothing redeployed or reported.
+            fs::rename(data.join("a.esp.ghost"), data.join("a.esp")).unwrap();
+            let r = s.deploy_by(method);
+            assert_eq!((r.linked, r.removed, r.unchanged), (0, 0, 2), "{method:?}: {:?}", r.warnings);
+            assert!(r.warnings.is_empty(), "{method:?}: {:?}", r.warnings);
+            assert!(staged_name("Data/a.esp") && !staged_name("Data/a.esp.ghost"), "{method:?}");
+            assert_eq!(s.read("Data/a.esp").as_deref(), Some("plugin"), "{method:?}");
+
+            // Files that aren't ours aren't renamed this way.
+            fs::write(data.join("c.esp"), "the user's").unwrap();
+            assert!(!rename_deployed(&s.manifest, &data.join("c.esp"), &data.join("c.esp.ghost")).unwrap());
+            assert!(rename_deployed(&s.manifest, &data.join("a.esp"), &data.join("c.esp")).is_err(), "never onto a file");
+
+            // Ghosted again, then unghosted outside: a purge still takes it out.
+            assert!(rename_deployed(&s.manifest, &data.join("a.esp"), &data.join("a.esp.ghost")).unwrap());
+            fs::rename(data.join("a.esp.ghost"), data.join("a.esp")).unwrap();
+            let r = purge(&s.manifest).unwrap();
+            assert!(r.warnings.is_empty(), "{method:?}: {:?}", r.warnings);
+            assert_eq!((s.read("Data/a.esp"), s.read("Data/a.esp.ghost")), (None, None), "{method:?}");
+            assert_eq!(s.staged("m1", "Data/a.esp").as_deref(), Some("plugin"), "{method:?}");
+            assert_eq!(s.read("Data/c.esp").as_deref(), Some("the user's"));
+        }
+    }
+
+    #[test]
+    fn unghosting_is_followed_without_parsing_manifests_with_no_ghost() {
+        let s = setup(&[("m1", "Data/a.esp", "plugin")]);
+        assert!(s.deploy_by(DeployMethod::Hardlink).warnings.is_empty());
+        let data = s.game_dir.join("Data");
+        assert!(rename_deployed(&s.manifest, &data.join("a.esp"), &data.join("a.esp.ghost")).unwrap());
+        // libloadorder activates it: the manifest's ghost is followed.
+        fs::rename(data.join("a.esp.ghost"), data.join("a.esp")).unwrap();
+        assert_eq!(follow_unghosted_plugins_at(&s.manifest).unwrap(), 1);
+        assert_eq!(s.staged("m1", "Data/a.esp").as_deref(), Some("plugin"));
+        assert_eq!(follow_unghosted_plugins_at(&s.manifest).unwrap(), 0);
+
+        // No ".ghost" anywhere: the file isn't even parsed.
+        let junk = s.game_dir.join("junk.json");
+        fs::write(&junk, "not json").unwrap();
+        assert_eq!(follow_unghosted_plugins_at(&junk).unwrap(), 0);
+        assert!(follow_plugin_renames_at(&junk).is_err());
+        assert_eq!(follow_unghosted_plugins_at(&s.game_dir.join("missing.json")).unwrap(), 0);
+    }
+
+    #[test]
+    fn plugin_names_toggle_their_ghost() {
+        assert_eq!(toggled_ghost("A.esp").as_deref(), Some("A.esp.ghost"));
+        assert_eq!(toggled_ghost("A.ESM.GHOST").as_deref(), Some("A.ESM"));
+        assert_eq!(toggled_ghost("readme.txt"), None);
+        assert_eq!(toggled_ghost("readme.txt.ghost"), None);
     }
 
     #[test]

@@ -12,6 +12,8 @@
 
 pub mod csharp;
 pub mod fomod;
+pub mod nested_fomod;
+pub mod overrides;
 pub mod pipeline;
 pub mod replicate;
 
@@ -39,6 +41,10 @@ pub enum Instruction {
     /// An INI setting (upstream `type: "iniedit"`): written into a
     /// `From Installer [<ini>].ini` tweak of the mod, turned on.
     IniEdit { destination: String, section: String, key: String, value: String },
+    /// Install the archive at `path` (relative to the extraction folder)
+    /// into the same mod, with its own installer (upstream `type:
+    /// "submodule"`, from `installer_nested_fomod`). `key` names it.
+    Submodule { key: String, path: String },
 }
 
 /// FOMOD choices recorded in a collection (upstream `IChoiceType`).
@@ -107,6 +113,12 @@ pub trait FomodPrompt: Send + Sync {
         None
     }
 
+    /// [`FomodPrompt::question`] for a question with a text field
+    /// ([`Question::input`]): the button clicked and the text typed.
+    fn question_with_input(&self, mod_name: &str, question: Question) -> Option<(usize, String)> {
+        self.question(mod_name, question).map(|i| (i, String::new()))
+    }
+
     /// Called before the FOMOD dialog shows (upstream `awaitNextPhaseDeployment`):
     /// a collection install deploys what it installed so far, so the
     /// installer's conditions see those files.
@@ -142,6 +154,17 @@ pub struct Question {
     pub message: Option<String>,
     /// The buttons, left to right (upstream `actions`).
     pub buttons: Vec<String>,
+    /// A text field under the text (upstream `content.input`), answered
+    /// through [`FomodPrompt::question_with_input`].
+    pub input: Option<QuestionInput>,
+}
+
+/// A question's text field (upstream `IInput`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionInput {
+    pub label: String,
+    /// Typed characters show as dots (upstream `type: "password"`).
+    pub password: bool,
 }
 
 impl Question {
@@ -153,7 +176,23 @@ impl Question {
             markdown: false,
             message: None,
             buttons: buttons.iter().map(|b| b.to_string()).collect(),
+            input: None,
         }
+    }
+
+    /// A password field labelled `label`.
+    pub fn password_input(mut self, label: impl Into<String>) -> Self {
+        self.input = Some(QuestionInput { label: label.into(), password: true });
+        self
+    }
+
+    /// Ask a question with a text field: the label of the button clicked
+    /// and the text typed; `None` as for [`Question::ask`].
+    pub fn ask_input(self, prompt: &dyn FomodPrompt, mod_name: &str) -> Option<(String, String)> {
+        let buttons = self.buttons.clone();
+        prompt
+            .question_with_input(mod_name, self)
+            .and_then(|(i, text)| buttons.get(i).cloned().map(|b| (b, text)))
     }
 
     pub fn markdown(mut self) -> Self {

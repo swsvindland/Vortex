@@ -57,6 +57,8 @@ fn main() {
     // Someone is there to answer the external changes dialog and the
     // installers' questions (the CLI takes their defaults).
     engine.set_interactive(true);
+    // The checks of the setup run from now on (`test_runner.rs`).
+    engine.start_checks();
 
     let activate = Arc::new(AtomicBool::new(false));
     {

@@ -11,9 +11,13 @@
 //! - `gamebryo_plugin_management` (plugins.txt and load order): [`plugins`];
 //! - the game extensions themselves, one table per game: [`game::BethesdaGame`].
 
+pub mod archives;
+pub mod bsa_redirection;
 pub mod game;
 pub mod loot;
 pub mod plugins;
+pub mod savegame;
+pub mod test_settings;
 
 /// `VORTEX_RS_GAME_LOCAL`: a folder used in place of the game's folder under
 /// `%LOCALAPPDATA%` (where plugins.txt lives), for trying things on a fake
@@ -203,14 +207,21 @@ impl Installer for BasicInstaller {
         Ok(Supported::yes())
     }
     fn install(&self, files: &[String], _ctx: &InstallContext) -> Result<Vec<Instruction>> {
-        let prefix = find_path_prefix(files, &self.patterns);
+        // With `vortex_override_instructions.json` the archive installs as it
+        // is laid out (upstream: `uniPatterns` and no `pluginPath`).
+        let overridden = crate::install::overrides::has_override_file(files);
+        let prefix = match overridden {
+            true => find_path_prefix(files, &crate::install::overrides::universal_stop_patterns()),
+            false => find_path_prefix(files, &self.patterns),
+        };
+        let strip_data = self.strip_data && !overridden;
         Ok(files
             .iter()
             .filter(|f| !paths::is_dir(f) && paths::starts_with_ci(f, &prefix))
             .map(|f| {
                 let rel = &f[prefix.len()..];
                 // The mod path is the Data folder already (upstream `pluginPath`).
-                let rel = if self.strip_data && paths::starts_with_ci(rel, "data/") { &rel[5..] } else { rel };
+                let rel = if strip_data && paths::starts_with_ci(rel, "data/") { &rel[5..] } else { rel };
                 Instruction::Copy { source: f.clone(), destination: rel.to_string() }
             })
             .filter(|i| !matches!(i, Instruction::Copy { destination, .. } if destination.is_empty()))

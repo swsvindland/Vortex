@@ -10,6 +10,7 @@ use vortex_core::engine::Level;
 
 use crate::app::MainView;
 use crate::fmt::ago;
+use crate::i18n::t;
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
 use crate::widgets::{icon, panel, pill};
@@ -35,6 +36,8 @@ struct Row {
     saves_feature: bool,
     /// "LOOT Rules", for games with plugins.
     loot_rules: Option<bool>,
+    /// "Open Save Games", for games with a Saves page.
+    open_saves: bool,
 }
 
 impl MainView {
@@ -87,6 +90,7 @@ impl MainView {
             // Starfield has game settings but no save game setting.
             let saves_feature = settings.is_some_and(|s| s.saves_ini.is_some());
             let has_plugins = self.engine.game().is_some_and(|g| g.loot().is_some());
+            let open_saves = self.engine.has_saves();
             let rows: Vec<Row> = gs
                 .profiles_sorted()
                 .into_iter()
@@ -100,6 +104,7 @@ impl MainView {
                     features: has_features.then_some((pr.local_game_settings, pr.local_saves)),
                     saves_feature,
                     loot_rules: has_plugins.then_some(pr.local_loot_rules),
+                    open_saves,
                 })
                 .collect();
             let busy = s.deploying || s.installs.iter().any(|i| i.stage.is_running());
@@ -190,6 +195,23 @@ impl MainView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_profile_dialog(ProfileDialog::Rename(id.clone()), window, cx)
                     }))
+            })
+            // Upstream's profile action "Open Save Games": the profile's own
+            // saves, or the shared ones.
+            .when(row.open_saves, |d| {
+                let id = id.clone();
+                d.child(
+                    Button::new(SharedString::from(format!("profile-saves-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(icon("folder-open"))
+                        .label(t("Open Save Games"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(dir) = this.engine.profile_saves_dir(&id) {
+                                this.open_path(&dir, cx);
+                            }
+                        })),
+                )
             })
             .when(!row.active, |d| {
                 let id = id.clone();

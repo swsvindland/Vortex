@@ -322,6 +322,7 @@ impl MainView {
             // Upstream's "Open" menu of game folders (`pages/shell.rs`).
             .child(self.render_open_menu(cx))
             .children(self.render_mods_import_actions(cx))
+            .children(self.render_configure_fnis_button(cx))
             .child(
                 Button::new("check-updates")
                     .ghost()
@@ -331,6 +332,23 @@ impl MainView {
                     .loading(checking)
                     .tooltip("Check every mod for a newer version on Nexus Mods")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.check_for_updates(None))),
+            )
+            // Upstream's mod-icons "History" (pinned) and recovery's "Reset to manifest".
+            .child(
+                Button::new("mods-history")
+                    .ghost()
+                    .small()
+                    .icon(icon("list-clock"))
+                    .label(crate::i18n::t("History"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_history(vortex_core::history::MODS, cx))),
+            )
+            .child(
+                Button::new("reset-to-manifest")
+                    .ghost()
+                    .small()
+                    .icon(icon("undo"))
+                    .label(crate::i18n::t("Reset to manifest"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.reset_to_manifest())),
             )
             .child(
                 Button::new("purge")
@@ -1136,6 +1154,8 @@ fn mod_context_menu(menu: PopupMenu, view: &WeakEntity<MainView>, row: &str, _: 
                 let (engine, id) = (this.engine.clone(), ids[0].clone());
                 this.engine.spawn(async move { engine.reinstall_mod(&id).await.map(|_| ()) });
             })))
+            // Upstream `mod-report`'s "Create Report".
+            .item(PopupMenuItem::new("Create Report").icon(icon("file-text")).on_click(act(|this, ids, _| this.engine.create_mod_report(&ids[0]))))
             .item(PopupMenuItem::new("Open in File Manager").icon(icon("folder-open")).on_click(act(|this, ids, cx| {
                 if let Some(g) = this.engine.game() {
                     let path = this.engine.paths.staging(g.id()).join(&ids[0]);

@@ -911,6 +911,10 @@ impl MainView {
                     .text_size(px(12.))
                     .hover(|s| s.bg(p.tint_low))
                     .child(div().flex_1().min_w_0().truncate().when(changed, |d| d.text_color(p.primary)).child(r.file.path.clone()))
+                    // Upstream's "Preview" (`file_preview`): the mods' versions of the file.
+                    .child(Button::new(("oe-preview", ix)).ghost().xsmall().label("Preview").on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                        this.preview_override_file(ix);
+                    })))
                     .child(div().flex().flex_row().gap_1().flex_none().max_w(px(560.)).overflow_hidden().children(r.file.providers.iter().enumerate().map(
                         |(pi, (id, _))| {
                             let name = ed.names.get(id).cloned().unwrap_or_else(|| id.clone());
@@ -932,6 +936,24 @@ impl MainView {
             );
         }
         out
+    }
+
+    /// "Preview" in the override editor: each providing mod's version of the file.
+    fn preview_override_file(&mut self, ix: usize) {
+        let Some(ed) = self.conflicts_ui.overrides.as_ref() else { return };
+        let Some(r) = ed.rows.get(ix) else { return };
+        let Some(game) = self.engine.game() else { return };
+        let staging = self.engine.paths.staging(game.id());
+        let files = r
+            .file
+            .providers
+            .iter()
+            .map(|(id, rel)| vortex_core::file_preview::PreviewFile {
+                label: ed.names.get(id).cloned().unwrap_or_else(|| id.clone()),
+                path: staging.join(id).join(rel),
+            })
+            .collect();
+        self.engine.preview_files(files);
     }
 
     // ----- rule editor --------------------------------------------------------

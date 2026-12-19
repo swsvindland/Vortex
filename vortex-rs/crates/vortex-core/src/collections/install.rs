@@ -1244,6 +1244,10 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     // deploying what the collection installed so far.
     let ctx2 = ctx.clone();
     let prompt = engine.install_prompt_with(move || ctx2.deploy_before_dialog());
+    let archive_path = match &payload {
+        Payload::Archive(p) => Some(p.clone()),
+        Payload::BundledDir(_) => None,
+    };
     let outcome = tokio::task::spawn_blocking(move || -> Result<crate::install::pipeline::InstallOutcome> {
         let source = match &payload {
             Payload::Archive(p) | Payload::BundledDir(p) => p.clone(),
@@ -1273,6 +1277,13 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
         Ok(o) => o,
         Err(e) => {
             let _ = fs::remove_dir_all(&reserved);
+            // "Delete" in the "Archive damaged" dialog (upstream `queryContinue`).
+            if e.downcast_ref::<crate::install::pipeline::DeleteArchive>().is_some() {
+                let download = archive_path.and_then(|path| {
+                    engine.snapshot().downloads.files.values().find(|d| d.path == path).cloned()
+                });
+                return Err(engine.archive_install_failed(e, download.as_ref()));
+            }
             return Err(e);
         }
     };

@@ -34,10 +34,16 @@ checklist for the first (Windows) release. Supported today:
   the external changes dialog.
 - **Installers:** FOMOD with Vortex's dialog (images you can zoom, presets, "Invalid
   fomod" Cancel/Ignore). Installers ask before risky installs as Vortex does: C#
-  script and DLL-injector warnings, Cyberpunk's prompts.
+  script and DLL-injector warnings, Cyberpunk's prompts. Password-protected archives ask
+  for the password, partly readable ones show "Archive damaged" (Cancel, Delete,
+  Continue), and nested `.fomod` archives and `vortex_override_instructions.json` work.
 - **Bethesda plugins:** LOOT sorting (the same library Vortex uses, with its
   masterlist) with messages, dirty-plugin info, cycle fixes, custom rules and groups
-  (optionally per profile).
+  (optionally per profile). Vortex's checks warn about archives built for another
+  game, missing fonts, script extender plugin errors and game updates; FNIS runs on
+  deploy when asked; BSA redirection for Oblivion, Fallout 3 and New Vegas. The Saves page
+  shows screenshots, restores a save's plugins and moves saves between profiles;
+  plugins can be ghosted.
 - **Profiles:** per game, like Vortex's: each has its own enabled mods and load order,
   and for Bethesda games its own INIs and saves.
 - **Tools:** the game's tools (SKSE as the default launcher when found), pinned above
@@ -58,9 +64,12 @@ checklist for the first (Windows) release. Supported today:
 - **App shell:** Vortex's dashboard dashlets, a notification center, themes with an
   editor, a tray icon, start minimized or at start-up, Xbox (Microsoft Store) games,
   "Scan for missing games", tool icons.
+- **Help and history:** a Help menu (wiki, log viewer, support bundle, About), event
+  history of mods and plugins with revert, mod reports to save or share, Reset to
+  manifest and Multi-User Mode, as in Vortex.
 
-Not yet: the Saves page, plugin ghosting, translations beyond English, creating and
-uploading collections, Nexus Mods login by OAuth.
+Not yet: translations beyond English, creating and uploading collections, Nexus Mods
+login by OAuth.
 
 See [UPSTREAM.md](UPSTREAM.md) for how this maps to the TypeScript code and how it is
 kept in step with upstream.

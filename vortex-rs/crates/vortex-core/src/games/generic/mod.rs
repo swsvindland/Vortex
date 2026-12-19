@@ -504,7 +504,12 @@ impl Installer for StopPatternInstaller {
         Ok(Supported::yes())
     }
     fn install(&self, files: &[String], _ctx: &InstallContext) -> Result<Vec<Instruction>> {
-        let prefix = crate::games::gamebryo::find_path_prefix(files, &self.patterns);
+        // With `vortex_override_instructions.json` only a `fomod` folder
+        // stops the search (upstream `uniPatterns`).
+        let prefix = match crate::install::overrides::has_override_file(files) {
+            true => crate::games::gamebryo::find_path_prefix(files, &crate::install::overrides::universal_stop_patterns()),
+            false => crate::games::gamebryo::find_path_prefix(files, &self.patterns),
+        };
         Ok(files
             .iter()
             .filter(|f| !paths::is_dir(f) && starts_ci(f, &prefix) && f.len() > prefix.len())
