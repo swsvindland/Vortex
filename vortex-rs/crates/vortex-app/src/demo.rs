@@ -1,14 +1,53 @@
 //! Debug builds only: `--demo <kind>` shows a made-up collection install, so
 //! the collection dialogs can be looked at and screenshotted without Nexus
-//! Mods or a game. Kinds: `added`, `mismatch`, `optional`, `failed`, `done`.
+//! Mods or a game. Kinds: `added`, `mismatch`, `optional`, `failed`, `done`;
+//! and for an installed collection `lux-light`: `update`, `cleanup`, `overlay`.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use vortex_core::collections::manage::{CollectionCleanup, Overlay, RevisionUpdate};
 use vortex_core::engine::{CollectionInstall, Engine, InstallStage, MemberStatus, MemberView};
 
 pub fn show(engine: &Arc<Engine>, kind: &str) {
+    // Collection upkeep, for an installed collection with slug `lux-light`.
+    match kind {
+        "update" => {
+            let update = RevisionUpdate {
+                revision: 4,
+                changelog: Some("## What's new\n\n- Added **Lux Via**\n- Removed *SkyUI* (now in the base pack)\n- Fixed the load order of the interior lighting patches".into()),
+                changelog_at: Some("2026-11-30T12:00:00Z".into()),
+            };
+            engine.show_demo_collection_state(Some(("lux-light".into(), update)), None);
+            return;
+        }
+        "cleanup" => {
+            let cleanup = CollectionCleanup {
+                slug: "lux-light".into(),
+                name: "Lux Lighting Pack".into(),
+                revision: 4,
+                mods: vec![("skyui".into(), "SkyUI".into()), ("smim".into(), "Static Mesh Improvement Mod".into())],
+            };
+            engine.show_demo_collection_state(None, Some(cleanup));
+            return;
+        }
+        "overlay" => {
+            for (name, text) in [
+                ("Static Mesh Improvement Mod", "Pick **Full** in the installer.\n\nThen disable the *Lite* textures."),
+                ("Lux", "Load Lux after every other lighting mod.\n\n1. Open the plugins page\n2. Sort\n3. Check that `Lux.esp` is near the end"),
+            ] {
+                engine.show_overlay(Overlay {
+                    id: format!("install-instructions-{name}"),
+                    title: name.into(),
+                    text: text.into(),
+                    collection: Some("lux-light".into()),
+                });
+            }
+            return;
+        }
+        _ => {}
+    }
     let member = |name: &str, optional: bool, status: MemberStatus| MemberView {
         name: name.into(),
         version: "1.0.0".into(),
@@ -21,6 +60,7 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         progress: None,
         mod_id: None,
         reused: None,
+        instructions: None,
     };
     let finished = kind != "added" && kind != "mismatch";
     let mut members: Vec<MemberView> = (0..40)

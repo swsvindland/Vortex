@@ -2,14 +2,15 @@
 
 use anyhow::{Result, bail};
 
+use super::super::dialogs::on_deprecated_core_mod;
 use super::super::filetree::FileTree;
 use super::super::layouts::{
     CORE_RED4EXT_GENERATED_DIRS, DEPRECATED_RED4EXT_CORE_REQUIRED_FILES,
     RED4EXT_CORE_ONE_NINE_REQUIRED_FILES, RED4EXT_CORE_ONE_SEVEN_REQUIRED_FILES,
 };
 use super::super::shared::{
-    Env, InstallDecision, InstallerType, Maybe, all_files, copy_same, first_matching_layout,
-    install_or_cancel, mkdirs,
+    Env, InstallDecision, InstallerType, Maybe, all_files, copy_same, destination_of,
+    first_matching_layout, mkdirs,
 };
 use crate::install::Instruction;
 
@@ -52,10 +53,9 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     };
     if selected.kind == DEPRECATED {
         // Upstream re-checks the destinations, which always hold the deprecated files here.
-        // TODO(prompt): "This looks like an old version of Core RED4ext !" (promptUserToInstallOrCancelOnDeprecatedCoreMod)
-        if install_or_cancel(ME, "This looks like an old version of Core RED4ext !")
-            == InstallDecision::Cancel
-        {
+        let destinations: Vec<String> =
+            selected.instructions.iter().filter_map(destination_of).map(String::from).collect();
+        if on_deprecated_core_mod(env, ME, &destinations) == InstallDecision::Cancel {
             bail!("{ME}: user chose to cancel installing deprecated version");
         }
     }

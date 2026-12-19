@@ -226,7 +226,7 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     ]);
     match chosen {
         Maybe::NoMatch => bail!("{ME} installer failed to generate any instructions!"),
-        Maybe::Conflict => fallback_or_fail_on_unresolvable_layout(ME, tree),
+        Maybe::Conflict => fallback_or_fail_on_unresolvable_layout(env, ME),
         Maybe::Found(found) => Ok(with_review_warning(found)),
     }
 }

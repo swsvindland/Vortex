@@ -95,19 +95,20 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     let selected = first_matching_layout(&[&|| protected_layout(tree), &|| toplevel_layout(tree)]);
     // Also gets here if only `detect_json_in_protected_dirs` matched in test.
     let Maybe::Found(selected) = selected else {
-        return fallback_or_fail_on_unresolvable_layout(ME, tree);
+        return fallback_or_fail_on_unresolvable_layout(env, ME);
     };
-    match confirm_protected_instructions(ME, CONFIG_JSON_MOD_PROTECTED_FILES, selected) {
+    match confirm_protected_instructions(env, ME, CONFIG_JSON_MOD_PROTECTED_FILES, selected) {
         Some(confirmed) => Ok(confirmed.instructions),
         None => bail!("{ME}: user chose to cancel installing to protected paths"),
     }
 }
 
 /// `configJsonAllowedInMultiInstructions`: `None` when the user cancels.
-pub(super) fn allowed_in_multi_instructions(tree: &FileTree) -> Option<Instructions> {
+pub(super) fn allowed_in_multi_instructions(env: &Env) -> Option<Instructions> {
+    let tree = env.tree;
     match protected_layout(tree) {
         Maybe::Found(found) => {
-            confirm_protected_instructions(ME, CONFIG_JSON_MOD_PROTECTED_FILES, found)
+            confirm_protected_instructions(env, ME, CONFIG_JSON_MOD_PROTECTED_FILES, found)
         }
         Maybe::NoMatch | Maybe::Conflict => Some(Instructions {
             kind: "NoLayout.Optional",

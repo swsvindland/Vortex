@@ -14,7 +14,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use vortex_core::engine::{Engine, Level};
+use vortex_core::engine::{Engine, Level, NoteCommand};
 
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button};
@@ -38,6 +38,8 @@ gpui_kit::actions!(
         OpenSelected,
         CloseOverlay,
         ToggleMenu,
+        SelectAll,
+        RemoveSelected,
     ]
 );
 
@@ -59,6 +61,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrev, Some("VortexList")),
         KeyBinding::new("space", ToggleSelected, Some("VortexList")),
         KeyBinding::new("enter", OpenSelected, Some("VortexList")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("VortexList")),
+        KeyBinding::new("delete", RemoveSelected, Some("VortexList")),
     ]);
 }
 
@@ -69,20 +73,24 @@ pub enum Page {
     Settings,
     Mods,
     Plugins,
+    LoadOrder,
     Collections,
     Profiles,
     Tools,
     Downloads,
+    HealthCheck,
 }
 
 impl Page {
-    pub const ORDER: [Page; 9] = [
+    pub const ORDER: [Page; 11] = [
         Page::Dashboard,
         Page::Mods,
         Page::Plugins,
+        Page::LoadOrder,
         Page::Collections,
         Page::Profiles,
         Page::Tools,
+        Page::HealthCheck,
         Page::Downloads,
         Page::Games,
         Page::Settings,
@@ -97,7 +105,9 @@ impl Page {
     pub fn spine(self) -> Spine {
         match self {
             Page::Dashboard | Page::Games | Page::Settings => Spine::Home,
-            Page::Mods | Page::Plugins | Page::Collections | Page::Profiles | Page::Tools => Spine::Game,
+            Page::Mods | Page::Plugins | Page::LoadOrder | Page::Collections | Page::Profiles | Page::Tools | Page::HealthCheck => {
+                Spine::Game
+            }
             Page::Downloads => Spine::Downloads,
         }
     }
@@ -110,8 +120,9 @@ pub enum Spine {
     Downloads,
 }
 
-const TOAST_TIME: Duration = Duration::from_secs(6);
-const TOAST_TIME_ERROR: Duration = Duration::from_secs(12);
+/// Redraws continue this long after a notification (its pop-up timing is
+/// `vortex_core::notifications::popup_time`).
+pub(crate) const TOAST_TIME_ERROR: Duration = Duration::from_secs(12);
 
 pub struct MainView {
     pub engine: Arc<Engine>,
@@ -144,9 +155,13 @@ pub struct MainView {
     pub finished_seen: HashSet<(String, Instant)>,
     /// The FOMOD dialog's option under the pointer.
     pub fomod_hovered: Option<crate::pages::fomod_dialog::Hovered>,
+    /// The FOMOD dialog image shown enlarged (upstream `ZoomableImage`).
+    pub fomod_zoomed: Option<std::path::PathBuf>,
 
     // Tools
     pub tool_editor: Option<crate::pages::tools::ToolEditor>,
+    /// A built-in tool waiting for the "Remove {name}?" answer: (id, name).
+    pub removing_tool: Option<(String, String)>,
     /// A launch waiting for the "Pending deployment" answer.
     pub pending_launch: Option<crate::pages::tools::LaunchTarget>,
     /// The engine's last start that was acted on ("On Start").
@@ -162,15 +177,36 @@ pub struct MainView {
     /// A deleted profile's own save games: asks whether to remove them.
     pub deleted_profile_saves: Option<std::path::PathBuf>,
 
+    // Updates and support (`pages/updates.rs`, `pages/support.rs`)
+    /// What's New for this update is open.
+    pub whats_new: Option<Arc<vortex_core::updater::Offer>>,
+    /// Beta or "No automatic updates" waiting for its confirmation.
+    pub confirm_channel: Option<vortex_core::updater::UpdateChannel>,
+    /// Crash reports the last run left, shown once.
+    pub crash_reports: Vec<vortex_core::crash::CrashReport>,
+    pub support_bundle: crate::pages::support::SupportBundle,
+
     // Mods page
     pub mod_filter: crate::pages::mods::ModFilter,
     pub mod_rows: Vec<String>,
-    mod_rows_key: (u64, String, crate::pages::mods::ModFilter),
+    /// The Mods page's selection, table, details editors and dialogs.
+    pub mods_ui: crate::pages::mods::ModsUi,
     pub selected_mod: Option<String>,
     pub confirm_remove: Option<String>,
     pub mods_scroll: UniformListScrollHandle,
     pub plugins_scroll: UniformListScrollHandle,
     pub plugin_rows: Vec<vortex_core::games::gamebryo::plugins::PluginRow>,
+    pub plugins_ui: crate::pages::plugins::PluginsUi,
+
+    // Load order page
+    pub load_order_tab: Option<String>,
+    pub load_order_filter: Entity<InputState>,
+    /// The index box being edited: `(order, entry index)`.
+    pub load_order_index: Entity<InputState>,
+    pub load_order_editing: Option<(String, usize)>,
+    pub load_order_confirm: Option<crate::pages::load_order::ConfirmAction>,
+    /// The `(game, profile)` the page last read the orders for.
+    pub load_order_seen: Option<(String, String)>,
 
     // Collections page
     pub selected_collection: Option<String>,
@@ -178,17 +214,37 @@ pub struct MainView {
     pub members_scroll: UniformListScrollHandle,
     pub detail_members: Vec<vortex_core::engine::MemberView>,
     pub member_filter: crate::pages::collection_dialogs::MemberFilter,
+    /// Removing and updating collections, instructions overlays.
+    pub collection_ui: crate::pages::collection_manage::CollectionUi,
+
+    // Conflicts, rules, external changes
+    pub conflicts_ui: crate::pages::conflicts::ConflictsUi,
 
     // Downloads page
     pub downloads_scroll: UniformListScrollHandle,
     pub download_rows: Vec<String>,
-    download_rows_key: u64,
+    download_rows_key: (u64, bool),
+    /// Finished downloads that are installed are listed too.
+    pub downloads_show_all: bool,
+    /// The "Enter download URL" field is open.
+    pub download_url_open: bool,
+    pub download_url: Entity<InputState>,
+
+    // The engine's question dialog: its text field, and the question it holds.
+    pub question_input: Entity<InputState>,
+    pub question_input_for: Option<u64>,
+
+    // Settings page: tabs, folder inputs and its dialogs.
+    pub settings_ui: crate::pages::settings::SettingsUi,
 
     // Speed graph: bytes/s samples, one per second.
     pub speed_samples: VecDeque<f64>,
     pub speed_now: f64,
     speed_last: HashMap<String, u64>,
     speed_at: Instant,
+
+    // The shell: notification center, dashboard, scan dialog, theme editor (`pages/shell.rs`).
+    pub shell: crate::pages::shell::ShellUi,
 }
 
 impl MainView {
@@ -204,11 +260,15 @@ impl MainView {
         window.focus(&focus, cx);
 
         let collection_url = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://next.nexusmods.com/cyberpunk2077/collections/…  or  nxm://…")
+            InputState::new(window, cx).placeholder("https://www.nexusmods.com/games/…/collections/…  or  nxm://…")
         });
         let api_key = cx.new(|cx| InputState::new(window, cx).placeholder("Paste your personal API key").masked(true));
         let mod_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search mods"));
         let profile_name = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
+        let download_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…  or  nxm://…"));
+        let question_input = cx.new(|cx| InputState::new(window, cx));
+        let load_order_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let load_order_index = cx.new(|cx| InputState::new(window, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&collection_url, window, |this, _, ev: &InputEvent, window, cx| {
@@ -226,10 +286,34 @@ impl MainView {
                 this.submit_profile_dialog(cx);
             }
         }));
+        subs.push(cx.subscribe_in(&download_url, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.add_download_url(window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&question_input, window, |this, input, ev: &InputEvent, _, cx| {
+            if let (InputEvent::Change, Some(id)) = (ev, this.question_input_for) {
+                let value = input.read(cx).value().to_string();
+                this.engine.question_input(id, &value);
+            }
+        }));
         subs.push(cx.subscribe_in(&mod_search, window, |_, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
                 cx.notify();
             }
+        }));
+        subs.push(cx.subscribe_in(&load_order_filter, window, |_, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Change = ev {
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe_in(&load_order_index, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.apply_load_order_index(cx),
+            InputEvent::Blur => {
+                this.load_order_editing = None;
+                cx.notify();
+            }
+            _ => {}
         }));
 
         let ticker = cx.spawn_in(window, async move |this, cx| {
@@ -248,6 +332,9 @@ impl MainView {
             window.focus(&list_focus, cx);
         }
         let engine_started = engine.snapshot().started.as_ref().map_or(0, |s| s.seq);
+        let crash_reports = vortex_core::crash::take_pending(&engine.paths.log_dir());
+        let settings_ui = crate::pages::settings::SettingsUi::new(window, cx);
+        let mods_ui = crate::pages::mods::ModsUi::new(window, cx);
         Self {
             engine,
             page,
@@ -270,7 +357,9 @@ impl MainView {
             finished_dialog: None,
             finished_seen: HashSet::new(),
             fomod_hovered: None,
+            fomod_zoomed: None,
             tool_editor: None,
+            removing_tool: None,
             pending_launch: None,
             started_seen: engine_started,
             recover_after: None,
@@ -279,35 +368,62 @@ impl MainView {
             profile_copy_active: false,
             confirm_delete_profile: None,
             deleted_profile_saves: None,
+            whats_new: None,
+            confirm_channel: None,
+            crash_reports,
+            support_bundle: Default::default(),
             mod_filter: Default::default(),
             mod_rows: Vec::new(),
-            mod_rows_key: (u64::MAX, String::new(), Default::default()),
+            mods_ui,
             selected_mod: None,
             confirm_remove: None,
             mods_scroll: UniformListScrollHandle::new(),
             plugins_scroll: UniformListScrollHandle::new(),
             plugin_rows: Vec::new(),
+            load_order_tab: None,
+            load_order_filter,
+            load_order_index,
+            load_order_editing: None,
+            load_order_confirm: None,
+            load_order_seen: None,
+            plugins_ui: Default::default(),
             selected_collection: None,
             collection_tab: Default::default(),
             members_scroll: UniformListScrollHandle::new(),
             detail_members: Vec::new(),
             member_filter: Default::default(),
+            collection_ui: Default::default(),
+            conflicts_ui: Default::default(),
             downloads_scroll: UniformListScrollHandle::new(),
             download_rows: Vec::new(),
-            download_rows_key: u64::MAX,
+            download_rows_key: (u64::MAX, false),
+            downloads_show_all: true,
+            download_url_open: false,
+            download_url,
+            question_input,
+            question_input_for: None,
+            settings_ui,
             speed_samples: VecDeque::with_capacity(32),
             speed_now: 0.0,
             speed_last: HashMap::new(),
             speed_at: Instant::now(),
+            shell: Default::default(),
         }
     }
 
     /// Called every 100 ms on the UI thread. Cheap: atomics plus one read lock.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.activate.swap(false, Ordering::AcqRel) {
+            // Hidden in the tray: come back first.
+            crate::tray::show_main();
             window.activate_window();
         }
+        self.shell_tick(window);
         self.sample_speed();
+        self.sync_collection_ui();
+        // Mods page: notes saved after a pause; the health check after changes.
+        self.flush_mod_notes(false);
+        self.engine.health_check_on_change();
         let rev = self.engine.revision();
         let busy = {
             let s = self.engine.snapshot();
@@ -315,10 +431,16 @@ impl MainView {
                 || s.activity.is_some()
                 || s.installs.iter().any(|i| i.stage.is_running())
                 || s.notifications.iter().any(|n| n.at.elapsed() < TOAST_TIME_ERROR)
+                || s.notifications.iter().any(|n| n.extra.updated.is_some_and(|u| u.elapsed() < TOAST_TIME_ERROR))
+                || s.discovery.is_some()
+                || s.feeds.values().any(|f| f.loading)
+                || matches!(s.update.state, vortex_core::updater::UpdateState::Downloading { .. })
         };
         if rev != self.seen_revision {
             self.seen_revision = rev;
             self.check_collection_dialogs(window, cx);
+            self.engine.check_conflicts();
+            self.sync_external_changes();
             cx.notify();
         } else if busy && self.last_busy_draw.elapsed() >= Duration::from_millis(250) {
             // Progress lives in atomics (no revision bump): redraw at 4 Hz.
@@ -359,6 +481,11 @@ impl MainView {
         self.confirm_delete_profile = None;
         if page == Page::Mods {
             window.focus(&self.list_focus, cx);
+        }
+        if page == Page::LoadOrder {
+            // Upstream reads the orders from the game whenever the page opens.
+            self.load_order_editing = None;
+            self.engine.refresh_load_orders();
         }
         cx.notify();
     }
@@ -401,46 +528,49 @@ impl MainView {
         cx.open_with_system(path);
     }
 
-    /// Mods table rows: ids filtered and sorted, rebuilt only when something changed.
-    pub fn refresh_mod_rows(&mut self, cx: &mut Context<Self>) {
-        let query = self.mod_search.read(cx).value().to_string();
-        let key = (self.engine.revision(), query.clone(), self.mod_filter);
-        if key == self.mod_rows_key {
+    /// "Download" in the "Enter download URL" field (upstream's URL drop
+    /// zone hint): a link to download, or an nxm link.
+    pub fn add_download_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.download_url.read(cx).value().trim().to_string();
+        if url.is_empty() {
             return;
         }
-        let q = query.to_lowercase();
-        let s = self.engine.snapshot();
-        let mut rows: Vec<(&String, String)> = s
-            .game_state
-            .mods
-            .iter()
-            .filter(|(_, m)| self.mod_filter.matches(m))
-            .filter(|(_, m)| {
-                q.is_empty()
-                    || m.name.to_lowercase().contains(&q)
-                    || m.author.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))
-                    || m.mod_type.to_lowercase().contains(&q)
-            })
-            .map(|(id, m)| (id, m.name.to_lowercase()))
-            .collect();
-        rows.sort_by(|a, b| a.1.cmp(&b.1));
-        self.mod_rows = rows.into_iter().map(|(id, _)| id.clone()).collect();
-        drop(s);
-        self.mod_rows_key = key;
+        self.engine.add_url(&url);
+        self.download_url.update(cx, |s, cx| s.set_value("", window, cx));
+        self.download_url_open = false;
+        cx.notify();
+    }
+
+    /// A notification button that opens a page or a dialog; false for the
+    /// engine's.
+    pub(crate) fn run_app_note_command(&mut self, command: &NoteCommand, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match command {
+            NoteCommand::ShowPlugins(mod_name) => self.show_plugins_of(mod_name.clone(), window, cx),
+            NoteCommand::ShowCycle => self.open_cycle_dialog(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn refresh_download_rows(&mut self) {
-        let rev = self.engine.revision();
-        if rev == self.download_rows_key {
+        let key = (self.engine.revision(), self.downloads_show_all);
+        if key == self.download_rows_key {
             return;
         }
         let s = self.engine.snapshot();
-        let mut rows: Vec<(&String, chrono::DateTime<chrono::Utc>)> =
-            s.downloads.files.iter().filter(|(_, d)| d.name.as_deref().is_none_or(|n| !n.starts_with("collection:"))).map(|(id, d)| (id, d.finished_at)).collect();
+        let show_all = self.downloads_show_all;
+        let mut rows: Vec<(&String, chrono::DateTime<chrono::Utc>)> = s
+            .downloads
+            .files
+            .iter()
+            .filter(|(_, d)| d.name.as_deref().is_none_or(|n| !n.starts_with("collection:")))
+            .filter(|(_, d)| show_all || !s.game_state.mods.values().any(|m| d.installed_as(m)))
+            .map(|(id, d)| (id, d.finished_at))
+            .collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1));
         self.download_rows = rows.into_iter().map(|(id, _)| id.clone()).collect();
         drop(s);
-        self.download_rows_key = rev;
+        self.download_rows_key = key;
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -452,8 +582,10 @@ impl MainView {
             Some(i) => (i as isize + delta).clamp(0, self.mod_rows.len() as isize - 1) as usize,
             None => 0,
         };
-        self.selected_mod = Some(self.mod_rows[next].clone());
-        self.mods_scroll.scroll_to_item(next, ScrollStrategy::Center);
+        let id = self.mod_rows[next].clone();
+        let line = self.mods_ui.rows.line_of(&id).unwrap_or(next);
+        self.select_single_mod(id);
+        self.mods_scroll.scroll_to_item(line, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -466,22 +598,8 @@ impl MainView {
             let s = self.engine.snapshot();
             (s.game.as_ref().map(|g| g.name.clone()).unwrap_or_default(), s.game.is_some())
         };
-        let (note_color, has_notes) = {
-            let s = self.engine.snapshot();
-            let worst = s.notifications.iter().map(|n| n.level).max_by_key(|l| match l {
-                Level::Error => 3,
-                Level::Warning => 2,
-                _ => 1,
-            });
-            (
-                match worst {
-                    Some(Level::Error) => p.danger,
-                    Some(Level::Warning) => p.warning,
-                    _ => p.info,
-                },
-                !s.notifications.is_empty(),
-            )
-        };
+        // The bell's count badge, coloured by the worst level (`pages/shell.rs`).
+        let bell_badge = self.render_bell_badge();
         let downloading = !self.engine.snapshot().active_downloads.is_empty();
         let speed_mb = self.speed_now / 1_000_000.0;
 
@@ -596,24 +714,13 @@ impl MainView {
                             .child(
                                 spine_button("spine-bell", "bell", self.tray_open, true)
                                     .border_color(hsla(0., 0., 0., 0.))
+                                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t("Notifications")).build(window, cx))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.tray_open = !this.tray_open;
                                         cx.notify();
                                     })),
                             )
-                            .when(has_notes, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .size(px(12.))
-                                        .rounded_full()
-                                        .border_2()
-                                        .border_color(p.surface_base)
-                                        .bg(note_color),
-                                )
-                            }),
+                            .children(bell_badge),
                     )
                     .child(downloads_button),
             )
@@ -624,8 +731,8 @@ impl MainView {
         let (title, user, logging_in, profile) = {
             let s = self.engine.snapshot();
             let title = match self.page.spine() {
-                Spine::Home => "Home".to_string(),
-                Spine::Downloads => "Downloads".to_string(),
+                Spine::Home => crate::i18n::t("Home"),
+                Spine::Downloads => crate::i18n::t("Downloads"),
                 Spine::Game => s.game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Game".into()),
             };
             let profile = (self.page.spine() == Spine::Game && s.game.is_some())
@@ -687,7 +794,7 @@ impl MainView {
                     Button::new("login")
                         .primary()
                         .small()
-                        .label(if logging_in { "Logging in…" } else { "Log in" })
+                        .label(crate::i18n::t(if logging_in { "Logging in…" } else { "Log in" }))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.login_open = true;
                             cx.notify();
@@ -786,9 +893,15 @@ impl MainView {
                 if let Some(enabled) = plugins {
                     items.push((Page::Plugins, "layers", "Plugins", Some(enabled.to_string()).filter(|_| enabled > 0)));
                 }
+                // Games with a load order (upstream `registerLoadOrder`).
+                if self.engine.has_load_order() {
+                    items.push((Page::LoadOrder, "list-ordered", "Load Order", None));
+                }
                 items.push((Page::Collections, "library", "Collections", Some(format!("{running} installing")).filter(|_| running > 0)));
                 items.push((Page::Profiles, "users", "Profiles", Some(profiles.to_string()).filter(|_| profiles > 1)));
                 items.push((Page::Tools, "wrench", "Tools", None));
+                let issues = s.health.active().count();
+                items.push((Page::HealthCheck, "heart-pulse", "Health Check", (issues > 0).then(|| issues.to_string())));
                 items
             }
             Spine::Downloads => {
@@ -818,7 +931,7 @@ impl MainView {
                     .hover(|s| s.bg(p.surface_mid).text_color(p.text_moderate))
                     .child(icon(icon_name).with_size(px(16.)))
                     .when(!collapsed, |d| {
-                        d.child(div().flex_1().truncate().child(label)).when_some(badge, |d, b| {
+                        d.child(div().flex_1().truncate().child(crate::i18n::t(label))).when_some(badge, |d, b| {
                             d.child(div().text_size(px(10.)).px(px(6.)).rounded_full().bg(p.surface_high).text_color(p.text_moderate).child(b))
                         })
                     })
@@ -874,7 +987,7 @@ impl MainView {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(p.primary_hover))
                                     .child(icon("refresh-cw").with_size(px(18.)))
-                                    .when(!collapsed, |d| d.child(if deploying { "Applying…" } else { "Apply" }))
+                                    .when(!collapsed, |d| d.child(crate::i18n::t(if deploying { "Applying…" } else { "Apply" })))
                                     .tooltip(|window, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new("Apply your mod changes to the game").build(window, cx)
                                     })
@@ -899,7 +1012,7 @@ impl MainView {
                                 .when(play_disabled, |d| d.opacity(0.5))
                                 .when(!play_disabled, |d| d.cursor_pointer().hover(|s| s.bg(p.text_subdued)))
                                 .child(icon("play").with_size(px(22.)))
-                                .when(!collapsed, |d| d.child(if running { "Running..." } else { "Play" }))
+                                .when(!collapsed, |d| d.child(crate::i18n::t(if running { "Running..." } else { "Play" })))
                                 .tooltip(move |window, cx| {
                                     let mut lines = vec![if running { "Running...".to_string() } else { format!("Play {game_name}") }];
                                     if deploying {
@@ -927,142 +1040,23 @@ impl MainView {
             Page::Settings => self.render_settings(window, cx),
             Page::Mods => self.render_mods(window, cx),
             Page::Plugins => self.render_plugins(window, cx),
+            Page::LoadOrder => self.render_load_order(window, cx),
             Page::Collections => self.render_collections(window, cx),
             Page::Profiles => self.render_profiles(window, cx),
             Page::Tools => self.render_tools(window, cx),
             Page::Downloads => self.render_downloads(window, cx),
+            Page::HealthCheck => self.render_health_check(window, cx),
         }
     }
 
+    /// The pop-ups (`pages/shell.rs`, upstream's timing and grouping).
     fn render_toasts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let toasts: Vec<(u64, Level, String)> = self
-            .engine
-            .snapshot()
-            .notifications
-            .iter()
-            .filter(|n| n.at.elapsed() < if n.level == Level::Error { TOAST_TIME_ERROR } else { TOAST_TIME })
-            .rev()
-            .take(4)
-            .map(|n| (n.id, n.level, n.text.clone()))
-            .collect();
-        div()
-            .absolute()
-            .bottom(px(24.))
-            .left_0()
-            .right_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .children(toasts.into_iter().rev().map(|(id, level, text)| {
-                let (ic, color) = match level {
-                    Level::Error => ("circle-alert", p.danger),
-                    Level::Warning => ("triangle-alert", p.warning),
-                    Level::Success => ("circle-check", p.success),
-                    Level::Info => ("info", p.info_strong),
-                };
-                div()
-                    .id(("toast", id))
-                    .max_w(px(640.))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(p.surface_high)
-                    .text_size(px(12.))
-                    .text_color(p.text_strong)
-                    .shadow_lg()
-                    .cursor_pointer()
-                    .child(icon(ic).with_size(px(16.)).text_color(color))
-                    .child(div().flex_1().child(text))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.engine.dismiss_notification(id);
-                        cx.notify();
-                    }))
-            }))
+        self.render_note_popups(cx)
     }
 
+    /// The notification center under the bell (`pages/shell.rs`).
     fn render_tray(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let notes: Vec<(u64, Level, String, Instant)> =
-            self.engine.snapshot().notifications.iter().rev().map(|n| (n.id, n.level, n.text.clone(), n.at)).collect();
-        div()
-            .absolute()
-            .left(px(80.))
-            .bottom(px(64.))
-            .w(px(360.))
-            .max_h(px(480.))
-            .flex()
-            .flex_col()
-            .rounded(px(4.))
-            .bg(p.surface_mid)
-            .border_1()
-            .border_color(p.surface_high)
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.stroke_weak)
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("Notifications"))
-                    .child(
-                        Button::new("dismiss-all").ghost().xsmall().label("Dismiss all").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let ids: Vec<u64> = this.engine.snapshot().notifications.iter().map(|n| n.id).collect();
-                            for id in ids {
-                                this.engine.dismiss_notification(id);
-                            }
-                            this.tray_open = false;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("tray-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .when(notes.is_empty(), |d| d.child(div().p_3().text_size(px(12.)).text_color(p.text_subdued).child("Nothing new")))
-                    .children(notes.into_iter().map(|(id, level, text, at)| {
-                        let (ic, color) = match level {
-                            Level::Error => ("circle-alert", c_rgb(0xf87171)),
-                            Level::Warning => ("triangle-alert", c_rgb(0xfef08a)),
-                            Level::Success => ("circle-check", c_rgb(0x86efac)),
-                            Level::Info => ("info", c_rgb(0x93c5fd)),
-                        };
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_3()
-                            .p_2()
-                            .border_b_1()
-                            .border_color(p.stroke_weak)
-                            .child(icon(ic).with_size(px(16.)).text_color(color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_size(px(12.)).text_color(p.text_moderate).child(text))
-                                    .child(div().text_size(px(10.)).text_color(p.text_weak).child(format!("{} ago", crate::fmt::duration(at.elapsed())))),
-                            )
-                            .child(icon_button(("dismiss", id), "x", 20.).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.engine.dismiss_notification(id);
-                                cx.notify();
-                            })))
-                    })),
-            )
+        self.render_note_center(cx)
     }
 
     /// The menu under the account name in the header (Vortex's user menu).
@@ -1228,16 +1222,14 @@ impl MainView {
     }
 }
 
-pub fn c_rgb(hex: u32) -> Hsla {
-    rgb(hex).into()
-}
-
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         self.apply_on_start(window, cx);
         let content = self.render_content(window, cx);
         let has_installer_dialog = self.engine.snapshot().installer_dialog.is_some();
+        let question = self.engine.snapshot().question.clone();
+        let has_install_question = self.engine.snapshot().install_question.is_some();
         div()
             .id("vortex-root")
             .key_context("VortexMain")
@@ -1271,6 +1263,14 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_mods(cx)))
+            .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| {
+                let ids = this.mod_targets();
+                if this.page == Page::Mods && !ids.is_empty() {
+                    this.engine.confirm_remove_mods(ids);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSelected, _, cx| {
                 if let Some(id) = this.selected_mod.clone() {
                     let enabled = this.engine.snapshot().game_state.mods.get(&id).map(|m| m.enabled);
@@ -1281,6 +1281,10 @@ impl Render for MainView {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                // The import dialog closes (or stops) unless its question is on top.
+                if this.engine.snapshot().question.is_none() && this.engine.snapshot().import.is_some() {
+                    this.engine.import_cancel();
+                }
                 this.login_open = false;
                 this.tray_open = false;
                 this.account_menu_open = false;
@@ -1289,7 +1293,28 @@ impl Render for MainView {
                 this.deleted_profile_saves = None;
                 this.confirm_remove = None;
                 this.tool_editor = None;
+                this.removing_tool = None;
                 this.pending_launch = None;
+                this.whats_new = None;
+                this.confirm_channel = None;
+                this.crash_reports.clear();
+                this.download_url_open = false;
+                // Upstream dialogs answer Escape with their first button (Cancel).
+                if let Some(q) = this.engine.snapshot().question.as_ref().map(|q| q.id) {
+                    this.engine.dismiss_question(q);
+                }
+                this.conflicts_ui.close_all();
+                this.collection_ui.changelog = None;
+                if this.collection_ui.removal.take().is_some() {
+                    this.engine.cancel_collection_removal();
+                }
+                this.load_order_confirm = None;
+                this.load_order_editing = None;
+                this.shell.scan = None;
+                this.shell.add_dashlet_open = false;
+                this.shell.theme.clone = None;
+                this.shell.theme.confirm_remove = None;
+                this.mods_ui.close_overlays();
                 cx.notify();
             }))
             .child(self.render_spine(cx))
@@ -1329,6 +1354,8 @@ impl Render for MainView {
                     ),
             )
             .child(self.render_toasts(cx))
+            .children(self.render_update_notice(cx))
+            .children(self.render_overlays(cx))
             .when(self.tray_open, |d| d.child(self.render_tray(cx)))
             .when(self.account_menu_open, |d| d.child(self.render_account_menu(cx)))
             .when(self.profile_dialog.is_some(), |d| d.child(self.render_profile_dialog(cx)))
@@ -1338,8 +1365,25 @@ impl Render for MainView {
             .when(self.login_open, |d| d.child(self.render_login_dialog(cx)))
             .when(self.tool_editor.is_some(), |d| d.child(self.render_tool_editor(cx)))
             .when(self.pending_launch.is_some(), |d| d.child(self.render_pending_deployment(cx)))
+            .when(self.removing_tool.is_some(), |d| d.child(self.render_remove_tool(cx)))
+            .when(self.whats_new.is_some(), |d| d.child(self.render_whats_new(cx)))
+            .when(self.confirm_channel.is_some(), |d| d.child(self.render_confirm_channel(cx)))
+            .when(!self.crash_reports.is_empty(), |d| d.child(self.render_crash_reports(cx)))
+            .children(self.render_import_dialog(cx))
+            .when_some(question, |d, q| d.child(self.render_question(q, window, cx)))
+            .when_some(self.render_settings_dialogs(cx), |d, dialog| d.child(dialog))
+            .children(self.render_conflict_dialogs(cx))
+            .children(self.render_collection_manage(cx))
+            .children(self.render_external_changes(cx))
+            .children(self.render_categories_dialog(cx))
+            .when(self.load_order_confirm.is_some(), |d| d.child(self.render_load_order_confirm(cx)))
+            .child(self.render_plugin_dialogs(cx))
+            // "Select directories to scan", the theme dialogs (`pages/scan.rs`, `pages/theme_settings.rs`).
+            .children(self.render_scan_dialog(cx))
+            .children(self.render_theme_dialogs(cx))
             // Last: an install is waiting on it, whatever else is open.
             .when(has_installer_dialog, |d| d.child(self.render_installer_dialog(cx)))
+            .when(has_install_question, |d| d.child(self.render_install_question(cx)))
     }
 }
 

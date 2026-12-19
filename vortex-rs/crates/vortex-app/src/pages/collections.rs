@@ -251,6 +251,8 @@ impl MainView {
         let members: Vec<MemberView> = match &install {
             Some(i) if !i.members.is_empty() => i.members.clone(),
             _ => {
+                // Instructions the curator gave, from the collection's manifest.
+                let instructions = self.mod_instructions(slug);
                 let s = self.engine.snapshot();
                 let mut v: Vec<MemberView> = s
                     .game_state
@@ -269,6 +271,7 @@ impl MainView {
                         progress: None,
                         mod_id: Some(m.id.clone()),
                         reused: None,
+                        instructions: instructions.iter().find(|(n, _)| n.eq_ignore_ascii_case(&m.name)).map(|(_, t)| t.clone()),
                     })
                     .collect();
                 v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -309,11 +312,13 @@ impl MainView {
                 })
                 .unwrap_or_else(|| s.game_state.active_profile.clone())
         };
+        let manage = self.collection_manage_actions(slug, running, cx);
         let actions = div()
             .flex()
             .flex_row()
             .gap_1()
             .child(Button::new("collection-web").ghost().small().icon(IconName::ExternalLink).label("View on Nexus Mods").on_click(move |_, _, cx| cx.open_url(&page_url)))
+            .child(manage)
             .when(running, |d| {
                 d.child(Button::new("collection-cancel").ghost().small().icon(IconName::Close).label("Cancel").on_click(cx.listener({
                     let slug = slug_owned.clone();
@@ -359,6 +364,8 @@ impl MainView {
                 cx.notify();
             }));
 
+        let mod_instructions = if self.collection_tab == Tab::Instructions { self.mod_instructions(slug) } else { Vec::new() };
+        let mod_instructions = (!mod_instructions.is_empty()).then(|| self.render_mod_instructions(slug, mod_instructions, cx));
         let progress = install.as_ref().filter(|i| i.stage != InstallStage::Added).map(|i| self.render_progress_strip(i));
         let filter_bar = (filter != MemberFilter::All).then(|| {
             div()
@@ -423,7 +430,11 @@ impl MainView {
                 .p_6()
                 .text_size(px(13.))
                 .text_color(p.text_moderate)
+                .flex()
+                .flex_col()
+                .gap_4()
                 .child(instructions.unwrap_or_else(|| "This collection has no install instructions.".into()))
+                .children(mod_instructions)
                 .into_any_element(),
             Tab::Mods => div()
                 .flex_1()
@@ -453,7 +464,7 @@ impl MainView {
                         uniform_list(
                             "members",
                             self.detail_members.len(),
-                            cx.processor(|this, range: Range<usize>, _window, _cx| this.render_member_rows(range)),
+                            cx.processor(|this, range: Range<usize>, _window, cx| this.render_member_rows(range, cx)),
                         )
                         .track_scroll(&self.members_scroll)
                         .size_full(),
@@ -578,7 +589,8 @@ impl MainView {
             })
     }
 
-    fn render_member_rows(&mut self, range: Range<usize>) -> Vec<AnyElement> {
+    fn render_member_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let slug = self.selected_collection.clone().unwrap_or_default();
         let p = palette();
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
@@ -640,7 +652,24 @@ impl MainView {
                             .child(m.status.label()),
                     )
                     .child(div().w(px(70.)).flex_none().text_color(p.text_subdued).child(if m.optional { "Optional" } else { "Required" }))
-                    .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(div().min_w_0().truncate().child(m.name.clone()))
+                            .when_some(m.instructions.clone(), |d, text| {
+                                let (slug, name) = (slug.clone(), m.name.clone());
+                                d.child(
+                                    crate::widgets::icon_button(("member-instructions", ix), "book-open", 20.)
+                                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Instructions").build(window, cx))
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reopen_instructions(&slug, &name, &text, cx))),
+                                )
+                            }),
+                    )
                     .child(div().w(px(100.)).flex_none().truncate().text_color(p.text_moderate).child(m.version.clone()))
                     .child(div().w(px(90.)).flex_none().truncate().text_color(p.text_subdued).child(m.source))
                     .child(div().w(px(50.)).flex_none().text_color(p.text_subdued).child(m.phase.to_string()))

@@ -5,7 +5,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 /// Colour tokens, named after Vortex's own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)] // the full Vortex token set, not all used yet
 pub struct Palette {
     /// Window background behind the rail, header and menu.
@@ -56,7 +56,32 @@ fn white(a: f32) -> Hsla {
     hsla(0., 0., 1., a)
 }
 
+/// The chosen theme's look (see `themes.rs`); `None` is the default theme.
+static LOOK: std::sync::RwLock<Option<crate::themes::ThemeLook>> = std::sync::RwLock::new(None);
+
+/// The colours in use: the chosen theme's.
 pub fn palette() -> Palette {
+    LOOK.read().ok().and_then(|l| l.as_ref().map(|l| l.palette)).unwrap_or_else(default_palette)
+}
+
+/// The chosen theme's dashlet row height (upstream `$dashlet-height`).
+pub fn dashlet_height() -> f32 {
+    LOOK.read().ok().and_then(|l| l.as_ref().map(|l| l.dashlet_height as f32)).unwrap_or(crate::themes::DEFAULT_DASHLET_HEIGHT as f32)
+}
+
+/// Switch to `theme` (upstream `selectTheme`): its variables become the
+/// palette and fonts. Windows redraw on the next refresh.
+pub fn select(cx: &mut App, data_root: &std::path::Path, theme: &str) {
+    let look = crate::themes::look(&crate::themes::variables(data_root, theme));
+    if let Ok(mut l) = LOOK.write() {
+        *l = Some(look);
+    }
+    apply(cx);
+    cx.refresh_windows();
+}
+
+/// The default theme's colours.
+pub fn default_palette() -> Palette {
     Palette {
         surface_base: c(0x0f0f10),
         surface_low: c(0x1d1d21),
@@ -93,11 +118,19 @@ pub fn palette() -> Palette {
     }
 }
 
-/// Call once after `gpui_kit::init`.
+/// Call once after `gpui_kit::init`, and again when the theme changes.
 pub fn apply(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
+    let look = LOOK.read().ok().and_then(|l| l.clone());
+    let dark = look.as_ref().is_none_or(|l| l.dark);
+    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     let p = palette();
+    static DEFAULT_FONT: std::sync::OnceLock<(SharedString, Pixels)> = std::sync::OnceLock::new();
     Theme::update(cx, |t| {
+        let (family, size) = DEFAULT_FONT.get_or_init(|| (t.font_family.clone(), t.font_size)).clone();
+        // Upstream's base font size is 12px for the default size here.
+        let scale = look.as_ref().map_or(1., |l| l.font_size as f32 / crate::themes::DEFAULT_FONT_SIZE as f32);
+        t.font_size = size * scale;
+        t.font_family = look.as_ref().and_then(|l| l.font_family.clone()).map(SharedString::from).unwrap_or(family);
         t.background = p.surface_low;
         t.foreground = p.text_strong;
         t.muted = p.surface_mid;

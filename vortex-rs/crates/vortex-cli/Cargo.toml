@@ -15,3 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+# Windows version resource and icon for vortex-cli.exe (see build.rs).
+winresource = "0.1"

@@ -8,8 +8,10 @@
 //! - `script-extender-installer` (SKSE, F4SE…): [`ScriptExtenderInstaller`];
 //! - `modtype-dinput` and `modtype-enb` (files for the game's own folder):
 //!   [`DinputInstaller`] and [`mod_types`];
-//! - `gamebryo_plugin_management` (plugins.txt and load order): [`plugins`].
+//! - `gamebryo_plugin_management` (plugins.txt and load order): [`plugins`];
+//! - the game extensions themselves, one table per game: [`game::BethesdaGame`].
 
+pub mod game;
 pub mod loot;
 pub mod plugins;
 
@@ -30,6 +32,66 @@ pub struct LootGame {
     pub masterlist_repo: &'static str,
     /// The game's main master, loaded as headers only when sorting, as upstream does.
     pub main_master: &'static str,
+    /// Plugins the game loads no matter what that libloadorder doesn't
+    /// treat as such (upstream `nativePlugins`, e.g. `Fallout3.esm`): shown
+    /// without a toggle and kept enabled.
+    pub natives: &'static [&'static str],
+    /// LOOT sorts after deploys when "Sort automatically" is on (the games
+    /// of upstream's gamebryo plugin management). Off for games whose
+    /// plugins upstream keeps in a load order page instead (Morrowind,
+    /// Starfield): they sort on "Sort now" only.
+    pub autosort: bool,
+    /// What happens to plugins seen for the first time.
+    pub new_plugins: NewPlugins,
+    /// The mod type whose mods hold the plugins (upstream `dataModType`:
+    /// the default type, or Starfield's `starfield-data-folder`).
+    pub data_mod_type: &'static str,
+}
+
+impl LootGame {
+    /// A game of upstream's gamebryo plugin management, sorted automatically.
+    pub const fn new(
+        game_type: libloot::GameType,
+        load_order_id: loadorder::GameId,
+        masterlist_repo: &'static str,
+        main_master: &'static str,
+    ) -> Self {
+        LootGame {
+            game_type,
+            load_order_id,
+            masterlist_repo,
+            main_master,
+            natives: &[],
+            autosort: true,
+            new_plugins: NewPlugins::EnableSingle,
+            data_mod_type: "",
+        }
+    }
+}
+
+/// What a deploy does with plugins it sees for the first time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewPlugins {
+    /// A mod's only plugin is enabled; a mod with several gets a notice
+    /// (upstream gamebryo plugin management's `onModEnabled`).
+    EnableSingle,
+    /// Every new plugin is enabled (Starfield's load order adds them enabled).
+    EnableAll,
+    /// New plugins stay off until the user enables them (Morrowind).
+    Leave,
+}
+
+/// A Gamebryo game's installers in upstream's priority order: its script
+/// extender (when it has one), `dinput8.dll` mods, then the basic install
+/// with the game's stop folders.
+pub fn installers(script_extender: Option<&'static str>, stop_folders: &[&str]) -> Vec<std::sync::Arc<dyn Installer>> {
+    let mut out: Vec<std::sync::Arc<dyn Installer>> = Vec::new();
+    if let Some(loader) = script_extender {
+        out.push(std::sync::Arc::new(ScriptExtenderInstaller { loader }));
+    }
+    out.push(std::sync::Arc::new(DinputInstaller { exe_dir: "" }));
+    out.push(std::sync::Arc::new(BasicInstaller::new(stop_folders)));
+    out
 }
 
 use anyhow::{Context, Result};
@@ -107,11 +169,24 @@ pub fn find_path_prefix(files: &[String], patterns: &[Regex]) -> String {
 /// `Data` folder) are left out, as upstream does.
 pub struct BasicInstaller {
     patterns: Vec<Regex>,
+    /// Drop a leading `Data/` left after the prefix (the mod path is the
+    /// Data folder, upstream `pluginPath`).
+    strip_data: bool,
 }
 
 impl BasicInstaller {
     pub fn new(extra_stop_folders: &[&str]) -> Self {
-        Self { patterns: stop_patterns(extra_stop_folders) }
+        Self { patterns: stop_patterns(extra_stop_folders), strip_data: true }
+    }
+
+    /// A game with its own stop patterns whose mod path is the game folder
+    /// (Starfield's `details.stopPatterns`): a leading `Data/` stays.
+    pub fn with_patterns(patterns: &[&str]) -> Self {
+        let patterns = patterns
+            .iter()
+            .map(|p| RegexBuilder::new(p).case_insensitive(true).build().expect("valid stop pattern"))
+            .collect();
+        Self { patterns, strip_data: false }
     }
 }
 
@@ -135,7 +210,7 @@ impl Installer for BasicInstaller {
             .map(|f| {
                 let rel = &f[prefix.len()..];
                 // The mod path is the Data folder already (upstream `pluginPath`).
-                let rel = if paths::starts_with_ci(rel, "data/") { &rel[5..] } else { rel };
+                let rel = if self.strip_data && paths::starts_with_ci(rel, "data/") { &rel[5..] } else { rel };
                 Instruction::Copy { source: f.clone(), destination: rel.to_string() }
             })
             .filter(|i| !matches!(i, Instruction::Copy { destination, .. } if destination.is_empty()))
@@ -218,14 +293,40 @@ fn game_root(game_dir: &std::path::Path) -> std::path::PathBuf {
     game_dir.to_path_buf()
 }
 
+/// The `modtype-dinput` mod type ("Engine Injector").
+pub const ENGINE_INJECTOR: &str = "dinput";
+
+/// `modtype-dinput`'s question before a mod with `dinput8.dll` installs
+/// (`modtype-enb` has the same one for `d3d11.dll`, but never registers it).
+pub fn dll_question() -> crate::install::Question {
+    crate::install::Question::new(
+        crate::install::QuestionKind::Question,
+        "Confirm mod installation",
+        "The mod you're about to install contains dll files that will run with the \
+         game, have the same access to your system and can thus cause considerable \
+         damage or infect your system with a virus if it's malicious.\n\
+         Please install this mod only if you received it from a trustworthy source \
+         and if you have a virus scanner active right now.",
+        &["Cancel", "Continue"],
+    )
+}
+
+/// Ask [`dll_question`]: anything but Continue cancels the install (upstream `UserCanceled`).
+pub fn confirm_dll_mod(prompt: &dyn crate::install::FomodPrompt, mod_name: &str) -> Result<()> {
+    match dll_question().ask(prompt, mod_name).as_deref() {
+        Some("Continue") => Ok(()),
+        _ => Err(crate::install::Cancelled.into()),
+    }
+}
+
 /// `modtype-dinput` ("Engine Injector") and `modtype-enb`: both deploy into
-/// the game folder. Upstream asks before installing dlls that run with the
-/// game (TODO(dialog)); the dinput type is picked when a mod has `dinput8.dll`
-/// at its top, the ENB type only when an installer sets it.
+/// the game folder. The dinput type is picked when a mod has `dinput8.dll`
+/// at its top, and the install asks first ([`dll_question`], from
+/// `install::pipeline`); the ENB type only when an installer sets it.
 pub fn mod_types() -> Vec<ModType> {
     vec![
         ModType {
-            id: "dinput",
+            id: ENGINE_INJECTOR,
             priority: 100,
             target: game_root,
             test: Some(|instructions| {

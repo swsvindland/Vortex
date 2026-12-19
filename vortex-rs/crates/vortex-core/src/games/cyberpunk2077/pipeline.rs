@@ -121,6 +121,7 @@ pub(crate) fn plan(files: &[String], ctx: &InstallContext) -> Result<Plan> {
         tree: &tree,
         mod_info: &mod_info,
         source_dir,
+        prompt: ctx.prompt,
     };
 
     let mut selected = None;

@@ -531,8 +531,10 @@ fn flags_drive_conditional_installs_and_plugin_types() {
         ]
     );
 
-    // Choosing UNP switches the conditional folder; without Dawnguard the
-    // patch is unusable, so a recorded choice of it is skipped with a warning.
+    // Choosing UNP switches the conditional folder. Without Dawnguard the
+    // patch is unusable, but a recorded choice of it is installed anyway, as
+    // upstream's executor forces recorded options usable: during a collection
+    // install the curator's plugins aren't all there yet.
     let fixture = Fixture::new("fomod/ModuleConfig.xml", CONDITIONS_XML.as_bytes(), CONDITIONS_FILES)
         .with_game_file("Data/HearthFires.esm");
     let choices = preset(&[(
@@ -540,11 +542,29 @@ fn flags_drive_conditional_installs_and_plugin_types() {
         &[("Body", &[("UNP", 1)][..]), ("Patches", &[("Dawnguard Patch", 0), ("Hearthfire Patch", 1)][..])][..],
     )]);
     let installed = fixture.install(Some(&choices)).unwrap();
-    assert_eq!(installed.selected("Options", "Patches"), ["Hearthfire Patch"]);
+    assert_eq!(installed.selected("Options", "Patches"), ["Dawnguard Patch", "Hearthfire Patch"]);
     assert_eq!(installed.source_of("meshes/body.nif"), "unp/body.nif");
-    assert_eq!(installed.destinations(), ["hf-readme.txt", "hf.esp", "meshes/body.nif", "unset.txt"]);
-    assert_eq!(installed.warnings.len(), 1, "{:?}", installed.warnings);
-    assert!(installed.warnings[0].contains("Dawnguard Patch"));
+    assert_eq!(installed.destinations(), ["dg.esp", "hf-readme.txt", "hf.esp", "meshes/body.nif", "unset.txt"]);
+    assert!(installed.warnings.is_empty(), "{:?}", installed.warnings);
+}
+
+#[test]
+fn replay_keeps_every_recorded_choice_and_skips_recommended_defaults() {
+    // Upstream's headless executor: recorded choices aren't held to the
+    // group's limit, Recommended options aren't added while replaying, and
+    // an empty SelectExactlyOne group gets its first option.
+    let fixture = Fixture::new("fomod/ModuleConfig.xml", REPLAY_XML.as_bytes(), REPLAY_FILES);
+    let choices = preset(&[("Main", &[("Body Type", &[("CBBE", 0), ("UNP Special", 1)][..])][..])]);
+    let installed = fixture.install(Some(&choices)).unwrap();
+    assert_eq!(installed.selected("Main", "Body Type"), ["CBBE", "UNP Special"]);
+    assert!(installed.selected("Main", "Color").is_empty());
+    assert_eq!(installed.selected("Main", "Core Files"), ["Scripts"]);
+    // The second "Main" step wasn't recorded: its Recommended "Extra B" stays out.
+    assert!(!installed.copies.contains_key("extra/b.esp"));
+
+    let choices = preset(&[("Main", &[("Color", &[("Blue", 1)][..])][..])]);
+    let installed = fixture.install(Some(&choices)).unwrap();
+    assert_eq!(installed.selected("Main", "Body Type"), ["CBBE"], "first option of an empty SelectExactlyOne");
 }
 
 // ---------------------------------------------------------------- choice replay
@@ -653,8 +673,9 @@ fn falls_back_to_recorded_index_when_names_do_not_match() {
     assert!(installed.selected("Main", "Color").is_empty());
     assert_eq!(installed.warnings.len(), 1, "{:?}", installed.warnings);
     assert!(installed.warnings[0].contains("Green"));
-    // The second "Main" step has no recorded choices: defaults apply.
-    assert!(installed.copies.contains_key("extra/b.esp"));
+    // The second "Main" step has no recorded choices: while replaying,
+    // upstream applies no defaults there (Recommended "Extra B" stays out).
+    assert!(!installed.copies.contains_key("extra/b.esp"));
     assert!(!installed.copies.contains_key("extra/a.esp"));
 }
 
@@ -1060,4 +1081,77 @@ fn a_script_without_steps_installs_without_asking() {
     let prompt = Scripted::new(|_| panic!("the dialog showed"));
     let installed = fixture.install_asking(None, false, &prompt).unwrap();
     assert_eq!(installed.destinations(), ["a.esp"]);
+}
+/// Answers questions with one button, finishes dialogs as they come, and
+/// counts what happened.
+struct Answering {
+    button: Option<&'static str>,
+    questions: Mutex<Vec<crate::install::Question>>,
+    events: Mutex<Vec<&'static str>>,
+}
+
+impl Answering {
+    fn new(button: Option<&'static str>) -> Self {
+        Answering { button, questions: Mutex::new(Vec::new()), events: Mutex::new(Vec::new()) }
+    }
+}
+
+impl FomodPrompt for Answering {
+    fn ask(&self, _: &str, mut dialog: FomodDialog) -> Option<FomodChoices> {
+        self.events.lock().unwrap().push("dialog");
+        while dialog.advance() == Advance::Moved {}
+        Some(dialog.choices())
+    }
+    fn question(&self, _: &str, question: crate::install::Question) -> Option<usize> {
+        let index = self.button.and_then(|b| question.buttons.iter().position(|x| x == b));
+        self.questions.lock().unwrap().push(question);
+        index
+    }
+    fn before_dialog(&self) {
+        self.events.lock().unwrap().push("before");
+    }
+}
+
+#[test]
+fn invalid_fomods_ask_to_cancel_or_ignore() {
+    // No moduleName: the schema rejects it, the lenient parser doesn't.
+    let xml = r#"<config><requiredInstallFiles><file source="a.esp"/></requiredInstallFiles></config>"#;
+    let fixture = Fixture::new("fomod/ModuleConfig.xml", xml.as_bytes(), &["a.esp"]);
+
+    let cancel = Answering::new(Some("Cancel"));
+    let error = fixture.install_asking(None, false, &cancel).unwrap_err();
+    assert!(format!("{error:#}").contains("'moduleName'"), "{error:#}");
+    let asked = cancel.questions.lock().unwrap().pop().unwrap();
+    assert_eq!(asked.title, "Invalid fomod");
+    assert_eq!(asked.buttons, ["Cancel", "Ignore"]);
+    assert!(asked.text.starts_with("This fomod failed validation."));
+    assert!(asked.message.as_deref().is_some_and(|m| m.contains("'moduleName'")));
+
+    let ignore = Answering::new(Some("Ignore"));
+    assert_eq!(fixture.install_asking(None, false, &ignore).unwrap().destinations(), ["a.esp"]);
+    // Validation is asked about in collections too, as upstream.
+    assert_eq!(fixture.install_asking(None, true, &ignore).unwrap().destinations(), ["a.esp"]);
+    assert_eq!(ignore.questions.lock().unwrap().len(), 2);
+    // Nobody to ask: installed, as before.
+    assert_eq!(fixture.install(None).unwrap().destinations(), ["a.esp"]);
+
+    // A valid script asks nothing.
+    let fixture = dialog_fixture();
+    let prompt = Answering::new(None);
+    fixture.install_asking(None, false, &prompt).unwrap();
+    assert!(prompt.questions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_deploy_hook_runs_before_the_dialog_only() {
+    let fixture = dialog_fixture();
+    let prompt = Answering::new(None);
+    fixture.install_asking(None, true, &prompt).unwrap();
+    assert_eq!(*prompt.events.lock().unwrap(), ["before", "dialog"]);
+
+    // With recorded choices in a collection there is no dialog to wait for.
+    let choices = preset(&[("Main", &[("Core", &[("Lite", 1)][..])][..])]);
+    let prompt = Answering::new(None);
+    fixture.install_asking(Some(&choices), true, &prompt).unwrap();
+    assert!(prompt.events.lock().unwrap().is_empty());
 }

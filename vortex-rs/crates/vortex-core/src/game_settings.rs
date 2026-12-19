@@ -4,7 +4,8 @@
 //!   settings, and every deploy writes `<ini>.baked` and the live INI from it
 //!   with Vortex's settings applied. Changes the user or the game made to the
 //!   live INI since the last bake are carried into `.base` first; purging puts
-//!   `.base` back. INI tweaks shipped by mods are not ported.
+//!   `.base` back. INI tweaks from mods and collections are merged in before
+//!   Vortex's settings (`ini_tweaks`).
 //! - The settings applied (upstream `apply-settings`): the save folder
 //!   (`gamebryo-savegame-management`) and archive invalidation
 //!   (`gamebryo-archive-invalidation`), whose other half backdates the
@@ -28,23 +29,48 @@ pub struct SettingsFiles {
     pub my_games: &'static str,
     /// The INI files, `true` for those that may be missing (`SkyrimCustom.ini`).
     pub files: &'static [(&'static str, bool)],
-    /// The INI Vortex's settings go into (upstream `iniPath`).
-    pub ini: &'static str,
-    /// The game's own archives in its data folder, backdated so loose files
-    /// win: (file name prefix, extension).
-    pub archives: Option<(&'static str, &'static str)>,
+    /// The INI the save folder goes into (savegame management's `iniName`);
+    /// `None` for games whose saves Vortex leaves alone (Starfield).
+    pub saves_ini: Option<&'static str>,
+    /// Put before `Saves\` (upstream `profileSavePath`: Enderal's saves are
+    /// given as `..\Enderal\Saves\`).
+    pub saves_prefix: &'static str,
+    /// Archive invalidation, for the games upstream supports it for.
+    pub invalidation: Option<Invalidation>,
 }
 
-/// One `[section] key=value` applied by every bake.
-pub type Setting = (&'static str, &'static str, String);
+impl SettingsFiles {
+    /// The INI files' names.
+    pub fn file_names(&self) -> Vec<&'static str> {
+        self.files.iter().map(|(name, _)| *name).collect()
+    }
+}
+
+/// `gamebryo-archive-invalidation`'s entry for a game.
+#[derive(Debug, Clone, Copy)]
+pub struct Invalidation {
+    /// The INI `[Archive] bInvalidateOlderFiles` goes into (upstream `iniName`).
+    pub ini: &'static str,
+    /// The game's own archives in its data folder (upstream `fileFilter`),
+    /// backdated so loose files from mods win over them.
+    pub archives: fn(&str) -> bool,
+    /// The date they get, local time (upstream `targetAge`).
+    pub date: (i32, u32, u32),
+}
+
+/// One `[section] key=value` in one INI file, applied by every bake.
+pub type Setting = (&'static str, &'static str, &'static str, String);
 
 /// The settings Vortex applies (upstream `applySaveSettings` and
-/// archive invalidation's `applyIniSettings`).
+/// archive invalidation's `applyIniSettings`), by file.
 pub fn applied_settings(settings: &SettingsFiles, profile_id: &str, local_saves: bool) -> Vec<Setting> {
-    let mut out = vec![("General", "SLocalSavePath", save_path(profile_id, local_saves))];
-    if settings.archives.is_some() {
-        out.push(("Archive", "bInvalidateOlderFiles", "1".into()));
-        out.push(("Archive", "sResourceDataDirsFinal", String::new()));
+    let mut out = Vec::new();
+    if let Some(ini) = settings.saves_ini {
+        out.push((ini, "General", "SLocalSavePath", format!("{}{}", settings.saves_prefix, save_path(profile_id, local_saves))));
+    }
+    if let Some(inv) = &settings.invalidation {
+        out.push((inv.ini, "Archive", "bInvalidateOlderFiles", "1".into()));
+        out.push((inv.ini, "Archive", "sResourceDataDirsFinal", String::new()));
     }
     out
 }
@@ -130,11 +156,23 @@ pub fn discover_changes(settings: &SettingsFiles, my_games: &Path) -> Result<()>
     Ok(())
 }
 
-/// Write the live INIs from `.base` with `applied` set in the main one
+/// Write the live INIs from `.base` with `applied` set in theirs
 /// (upstream `bakeSettings` and `apply-settings`). A game that has not
 /// written its INIs yet is left alone: the game makes them from its
 /// defaults on the first run.
 pub fn bake(settings: &SettingsFiles, my_games: &Path, applied: &[Setting]) -> Result<()> {
+    bake_with_tweaks(settings, my_games, &BTreeMap::new(), applied)
+}
+
+/// [`bake`], merging INI tweaks into the `.base` text first (upstream
+/// `bakeSettings`: the tweaks, then `apply-settings`). `tweaks` are tweak
+/// files by the INI they edit, lowercased (`ini_tweaks::collect`).
+pub fn bake_with_tweaks(
+    settings: &SettingsFiles,
+    my_games: &Path,
+    tweaks: &BTreeMap<String, Vec<PathBuf>>,
+    applied: &[Setting],
+) -> Result<()> {
     if !missing_files(settings, my_games).is_empty() {
         return Ok(());
     }
@@ -150,10 +188,11 @@ pub fn bake(settings: &SettingsFiles, my_games: &Path, applied: &[Setting]) -> R
                 text
             }
         };
-        if name.eq_ignore_ascii_case(settings.ini) {
-            for (section, key, value) in applied {
-                text = set_ini_value(&text, section, key, value);
-            }
+        if let Some(files) = tweaks.get(&name.to_lowercase()) {
+            text = crate::ini_tweaks::apply(&text, files);
+        }
+        for (_, section, key, value) in applied.iter().filter(|(file, ..)| name.eq_ignore_ascii_case(file)) {
+            text = set_ini_value(&text, section, key, value);
         }
         write_if_changed(&suffixed(&live, ".baked"), &text)?;
         write_if_changed(&live, &text)?;
@@ -246,13 +285,15 @@ pub fn save_path(profile_id: &str, local_saves: bool) -> String {
     if local_saves { format!("Saves\\{profile_id}\\") } else { "Saves\\".to_string() }
 }
 
-/// The game's own archives in `data_dir` newer than 1 November 2008 get
-/// that date, so loose files from mods win over them (upstream
-/// `testArchivesAge`, on game activation). Returns how many changed.
-pub fn backdate_archives(data_dir: &Path, prefix: &str, extension: &str) -> Result<usize> {
+/// The game's own archives in `data_dir` newer than the game's target date
+/// (1 November 2008 for Skyrim) get that date, so loose files from mods win
+/// over them (upstream `testArchivesAge`, on game activation). Returns how
+/// many changed.
+pub fn backdate_archives(data_dir: &Path, invalidation: &Invalidation) -> Result<usize> {
     use chrono::TimeZone as _;
+    let (y, m, d) = invalidation.date;
     let target: std::time::SystemTime =
-        chrono::Local.with_ymd_and_hms(2008, 11, 1, 0, 0, 0).earliest().map(Into::into).unwrap_or(std::time::UNIX_EPOCH);
+        chrono::Local.with_ymd_and_hms(y, m, d, 0, 0, 0).earliest().map(Into::into).unwrap_or(std::time::UNIX_EPOCH);
     let mut changed = 0;
     let entries = match fs::read_dir(data_dir) {
         Ok(entries) => entries,
@@ -261,8 +302,7 @@ pub fn backdate_archives(data_dir: &Path, prefix: &str, extension: &str) -> Resu
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let matches = name.starts_with(prefix)
-            && Path::new(&name).extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(extension));
+        let matches = entry.file_type().is_ok_and(|t| t.is_file()) && (invalidation.archives)(&name);
         if !matches || entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t <= target) {
             continue;
         }
@@ -275,6 +315,15 @@ pub fn backdate_archives(data_dir: &Path, prefix: &str, extension: &str) -> Resu
         changed += 1;
     }
     Ok(changed)
+}
+
+/// Node's `path.extname`: the extension with its dot (`.bsa`), `""` when
+/// there is none, for porting upstream's archive filters as written.
+pub fn extname(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[i..],
+        _ => "",
+    }
 }
 
 /// `[section] key` (both lowercase) → (section, key, value) as written.
@@ -379,11 +428,18 @@ pub fn remove_ini_value(text: &str, section: &str, key: &str) -> String {
 mod tests {
     use super::*;
 
+    const SKYRIM_ARCHIVES: Invalidation = Invalidation {
+        ini: "Skyrim.ini",
+        archives: |name| name.starts_with("Skyrim - ") && extname(name).eq_ignore_ascii_case(".bsa"),
+        date: (2008, 11, 1),
+    };
+
     const SKYRIM: SettingsFiles = SettingsFiles {
         my_games: "Skyrim Special Edition",
         files: &[("Skyrim.ini", false), ("SkyrimPrefs.ini", false), ("SkyrimCustom.ini", true)],
-        ini: "Skyrim.ini",
-        archives: Some(("Skyrim - ", "bsa")),
+        saves_ini: Some("Skyrim.ini"),
+        saves_prefix: "",
+        invalidation: Some(SKYRIM_ARCHIVES),
     };
 
     fn read(path: &Path) -> String {
@@ -446,6 +502,35 @@ mod tests {
         assert_eq!(read(&ini), "[General]\n\n[Display]\nfShadowDistance=5000\n");
     }
 
+    /// INI tweaks go into the baked INIs, before Vortex's own settings, and
+    /// never into `.base`: turned off or purged, they are gone.
+    #[test]
+    fn tweaks_are_baked_in_but_stay_out_of_the_users_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let my_games = fake_my_games(tmp.path());
+        let coll = tmp.path().join("collection");
+        fs::create_dir_all(coll.join("INI Tweaks")).unwrap();
+        fs::write(coll.join("INI Tweaks/GTS Changes [Skyrim].ini"), "[Display]\r\nfShadowDistance=8000\r\n[General]\r\nSLocalSavePath=Elsewhere\\\r\n").unwrap();
+        fs::write(coll.join("INI Tweaks/GTS Changes [SkyrimPrefs].ini"), "[Grass]\r\nb=1\r\n").unwrap();
+        let sources = [crate::ini_tweaks::TweakSource { dir: coll, enabled: crate::ini_tweaks::Enabled::All }];
+        let tweaks = crate::ini_tweaks::collect(&sources, &SKYRIM.file_names());
+        let applied = applied_settings(&SKYRIM, "p1", true);
+        bake_with_tweaks(&SKYRIM, &my_games, &tweaks, &applied).unwrap();
+        let ini = read(&my_games.join("Skyrim.ini"));
+        assert!(ini.contains("fShadowDistance=8000"), "{ini}");
+        assert!(ini.contains("SLocalSavePath=Saves\\p1\\"), "Vortex's save folder wins: {ini}");
+        assert!(read(&my_games.join("SkyrimPrefs.ini")).contains("[Grass]\nb=1"));
+        assert!(read(&suffixed(&my_games.join("Skyrim.ini"), ".base")).contains("fShadowDistance=3000"));
+
+        // A deploy without them (the collection's mods disabled): gone again.
+        bake_with_tweaks(&SKYRIM, &my_games, &BTreeMap::new(), &applied).unwrap();
+        assert!(read(&my_games.join("Skyrim.ini")).contains("fShadowDistance=3000"));
+        assert!(!read(&my_games.join("SkyrimPrefs.ini")).contains("Grass"));
+        bake_with_tweaks(&SKYRIM, &my_games, &tweaks, &applied).unwrap();
+        purge(&SKYRIM, &my_games).unwrap();
+        assert!(read(&my_games.join("Skyrim.ini")).contains("fShadowDistance=3000"));
+    }
+
     #[test]
     fn profiles_with_their_own_settings_swap_them() {
         let tmp = tempfile::tempdir().unwrap();
@@ -505,7 +590,7 @@ mod tests {
         for name in ["Skyrim - Textures0.bsa", "Skyrim - Misc.BSA", "MyMod.bsa", "Skyrim - Notes.txt"] {
             fs::write(tmp.path().join(name), b"x").unwrap();
         }
-        assert_eq!(backdate_archives(tmp.path(), "Skyrim - ", "bsa").unwrap(), 2);
+        assert_eq!(backdate_archives(tmp.path(), &SKYRIM_ARCHIVES).unwrap(), 2);
         let year = |name: &str| {
             let t: chrono::DateTime<chrono::Local> = fs::metadata(tmp.path().join(name)).unwrap().modified().unwrap().into();
             chrono::Datelike::year(&t)
@@ -513,7 +598,41 @@ mod tests {
         assert_eq!(year("Skyrim - Textures0.bsa"), 2008);
         assert_eq!(year("Skyrim - Misc.BSA"), 2008);
         assert!(year("MyMod.bsa") > 2008, "mods' archives are left alone");
-        assert_eq!(backdate_archives(tmp.path(), "Skyrim - ", "bsa").unwrap(), 0, "once is enough");
-        assert_eq!(backdate_archives(&tmp.path().join("missing"), "Skyrim - ", "bsa").unwrap(), 0);
+        assert_eq!(backdate_archives(tmp.path(), &SKYRIM_ARCHIVES).unwrap(), 0, "once is enough");
+        assert_eq!(backdate_archives(&tmp.path().join("missing"), &SKYRIM_ARCHIVES).unwrap(), 0);
+    }
+
+    /// Fallout 4: saves go into Fallout4Custom.ini (made if missing), archive
+    /// invalidation into Fallout4.ini; Enderal's save folder is relative to
+    /// the parent folder (upstream `profileSavePath`).
+    #[test]
+    fn settings_go_into_their_own_files() {
+        const FALLOUT4: SettingsFiles = SettingsFiles {
+            my_games: "Fallout4",
+            files: &[("Fallout4.ini", false), ("Fallout4Prefs.ini", false), ("Fallout4Custom.ini", true)],
+            saves_ini: Some("Fallout4Custom.ini"),
+            saves_prefix: "",
+            invalidation: Some(Invalidation { ini: "Fallout4.ini", archives: |_| false, date: (2008, 11, 1) }),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let my_games = tmp.path().join("Fallout4");
+        fs::create_dir_all(&my_games).unwrap();
+        fs::write(my_games.join("Fallout4.ini"), "[General]\nsLanguage=en\n").unwrap();
+        fs::write(my_games.join("Fallout4Prefs.ini"), "[Display]\n").unwrap();
+        bake(&FALLOUT4, &my_games, &applied_settings(&FALLOUT4, "p1", true)).unwrap();
+        assert_eq!(
+            read(&my_games.join("Fallout4.ini")),
+            "[General]\nsLanguage=en\n\n[Archive]\nbInvalidateOlderFiles=1\nsResourceDataDirsFinal=\n"
+        );
+        assert_eq!(read(&my_games.join("Fallout4Custom.ini")), "[General]\r\nSLocalSavePath=Saves\\p1\\\r\n");
+
+        let enderal = SettingsFiles { saves_prefix: "..\\Enderal\\", invalidation: None, ..FALLOUT4 };
+        let applied = applied_settings(&enderal, "p1", false);
+        assert_eq!(applied, [("Fallout4Custom.ini", "General", "SLocalSavePath", "..\\Enderal\\Saves\\".to_string())]);
+        // No saves management: nothing for them.
+        let starfield = SettingsFiles { saves_ini: None, ..FALLOUT4 };
+        assert!(applied_settings(&starfield, "p1", true).iter().all(|(_, _, key, _)| *key != "SLocalSavePath"));
+        assert_eq!(extname("Fallout - Misc.bsa"), ".bsa");
+        assert_eq!(extname("README"), "");
     }
 }

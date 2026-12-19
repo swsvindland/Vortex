@@ -18,6 +18,8 @@
 //! * Recorded choices are matched by step → group → plugin name, with the
 //!   plugin's recorded index as fallback. The choices actually used are
 //!   returned as the `installerChoices` attribute, as upstream does.
+//! * [`validate`] finds what upstream's schema validation rejects, for its
+//!   "Invalid fomod" dialog (Cancel, or Ignore and install anyway).
 //! * [`dialog`] is the installer dialog's model. Like upstream, the dialog
 //!   shows unless the install is unattended *and* has recorded choices (a
 //!   collection mod without choices asks too); recorded choices preselect.
@@ -28,6 +30,7 @@ mod engine;
 mod script;
 #[cfg(test)]
 mod tests;
+mod validate;
 
 use std::fs;
 use std::path::PathBuf;
@@ -35,7 +38,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use super::{Cancelled, FomodChoices, InstallContext, Installer, Instruction, Supported, paths};
+use super::{Cancelled, FomodChoices, InstallContext, Installer, Instruction, Question, QuestionKind, Supported, paths};
 pub use dialog::{Advance, FomodDialog, FomodView, GroupView, OptionView, Pick};
 use engine::{ArchiveIndex, FileProbe};
 use script::ModuleConfig;
@@ -76,6 +79,16 @@ impl Installer for FomodInstaller {
         let location = Location::find(files).context("the archive has no fomod/ModuleConfig.xml")?;
         let config_path = ctx.extracted.join(location.config.split('/').collect::<PathBuf>());
         let bytes = fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?;
+        if let Some(problem) = validate::problem(&bytes) {
+            tracing::warn!(mod_name = ctx.mod_name, "{} failed validation: {problem}", location.config);
+            // Upstream rejects with the validation error unless the user
+            // ignores it. With no one to ask, the lenient parser installs it.
+            if let Some(prompt) = ctx.prompt
+                && invalid_fomod(&problem).ask(prompt, ctx.mod_name).as_deref() != Some("Ignore")
+            {
+                anyhow::bail!("{problem}");
+            }
+        }
         let config = ModuleConfig::parse(&bytes).with_context(|| format!("invalid {}", location.config))?;
         tracing::debug!(module = %config.module_name, root = location.root, "installing FOMOD");
 
@@ -85,6 +98,9 @@ impl Installer for FomodInstaller {
         let config = Arc::new(config);
         let answered = match ask {
             Some(prompt) => {
+                // Upstream `awaitNextPhaseDeployment`: a collection deploys
+                // what it installed so far before asking.
+                prompt.before_dialog();
                 let root = location.root.split('/').fold(ctx.extracted.to_path_buf(), |p, part| p.join(part));
                 match FomodDialog::new(config.clone(), root, ctx.game_dir.to_path_buf(), preset.cloned()) {
                     Some(dialog) => Some(prompt.ask(ctx.mod_name, dialog).ok_or(Cancelled)?),
@@ -110,6 +126,22 @@ impl Installer for FomodInstaller {
         });
         Ok(instructions)
     }
+}
+
+/// Upstream's "Invalid fomod" dialog (`installer_fomod_native/installer.ts`):
+/// Ignore installs anyway, Cancel fails the install with the validation error.
+fn invalid_fomod(problem: &str) -> Question {
+    Question::new(
+        QuestionKind::Error,
+        "Invalid fomod",
+        "This fomod failed validation. Vortex tends to be stricter validating installers \
+         than other tools to ensure mods actually work as expected.\n\
+         You can try installing it anyway but we strongly suggest you test if it \
+         actually works correctly afterwards - and you should still inform the mod author \
+         about this issue.",
+        &["Cancel", "Ignore"],
+    )
+    .with_message(problem)
 }
 
 /// Where the FOMOD lives in the archive.

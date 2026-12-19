@@ -133,7 +133,7 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     ]);
     match chosen {
         Maybe::NoMatch => bail!("Red4Ext installer failed to generate any instructions!"),
-        Maybe::Conflict => fallback_or_fail_on_unresolvable_layout(InstallerType::Red4Ext, tree),
+        Maybe::Conflict => fallback_or_fail_on_unresolvable_layout(env, InstallerType::Red4Ext),
         Maybe::Found(found) => Ok(found.instructions),
     }
 }

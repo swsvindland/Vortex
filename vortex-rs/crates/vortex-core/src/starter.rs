@@ -115,6 +115,7 @@ impl Engine {
                 this.snapshot().settings.save(&this.paths)?;
             }
             this.refresh_tools();
+            this.refresh_tool_icons();
             Ok(())
         });
     }
@@ -201,6 +202,10 @@ impl Engine {
     pub fn save_tool(&self, id: Option<&str>, edit: ToolEdit) -> String {
         let id = id.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
         let supported = self.game().is_some_and(|g| g.tools().iter().any(|d| d.id == id));
+        // A new program gets its own icon (upstream extracts it on picking the exe).
+        if self.snapshot().tools.iter().any(|t| t.id == id && t.path != edit.path) {
+            self.forget_tool_icon(&id);
+        }
         self.change_tool_settings(|s, game| {
             let entry = s.tools.entry(game.to_string()).or_default().entry(id.clone()).or_default();
             *entry = ToolEntry {
@@ -244,7 +249,7 @@ impl Engine {
                 let g = s.game.as_ref().ok_or_else(|| anyhow!("no game"))?;
                 (g.dir.clone().ok_or_else(|| anyhow!("{} installation not found", game.name()))?, g.store.clone())
             };
-            let game_exe = dir.join(game.executable());
+            let game_exe = game.executable_in(&dir);
             let on_start = match &tool {
                 None => {
                     this.start_game(game.as_ref(), &dir, store)?;
@@ -278,11 +283,25 @@ impl Engine {
     /// for Skyrim), else its exe with the game's arguments and environment,
     /// as upstream does for Steam and GOG copies too.
     fn start_game(&self, game: &dyn GameSupport, dir: &std::path::Path, store: Option<Store>) -> Result<()> {
-        let epic = game.store_ids().epic_app_name.filter(|_| store.as_ref().is_some_and(|s| game.requires_launcher(s)));
-        if let Some(app) = epic {
+        let ids = game.store_ids();
+        let launcher = store.filter(|s| game.requires_launcher(s));
+        let epic = ids.epic_app_name.filter(|_| launcher == Some(Store::Epic));
+        // Steam's launcher (upstream `{ launcher: "steam" }`: Dark Souls, Kenshi, RimWorld…).
+        let steam = ids.steam_app_id.filter(|_| launcher == Some(Store::Steam));
+        // Xbox copies start through the Xbox app (upstream `launcher: "xbox"`).
+        let xbox = game.xbox().filter(|_| launcher == Some(Store::Xbox));
+        if let Some(id) = xbox {
+            crate::gamestore::xbox::launch(id)?;
+        } else if let Some(app) = epic {
             crate::ipc::open_url(&format!("com.epicgames.launcher://apps/{app}?action=launch&silent=true"))?;
+        } else if let Some(app) = steam {
+            let url = match game.parameters() {
+                [] => format!("steam://run/{app}"),
+                args => format!("steam://run/{app}//{}/", args.join(" ")),
+            };
+            crate::ipc::open_url(&url)?;
         } else {
-            let exe = dir.join(game.executable());
+            let exe = game.executable_in(dir);
             std::process::Command::new(&exe)
                 .args(game.parameters())
                 .envs(game.environment().iter().copied())

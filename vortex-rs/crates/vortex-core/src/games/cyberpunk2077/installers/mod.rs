@@ -126,6 +126,7 @@ pub(crate) mod test_support {
             tree,
             mod_info: info,
             source_dir: PathBuf::from(dir),
+            prompt: None,
         }
     }
 

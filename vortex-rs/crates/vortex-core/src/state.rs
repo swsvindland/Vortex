@@ -41,7 +41,13 @@ impl AppPaths {
     pub fn game_root(&self, game: &str) -> PathBuf {
         self.root.join(game)
     }
+    /// The game's mod staging folder: the one set in Settings → Mods
+    /// (`storage::apply_settings`), else `<data>/<game>/mods`.
     pub fn staging(&self, game: &str) -> PathBuf {
+        crate::storage::custom_staging(&self.root, game).unwrap_or_else(|| self.default_staging(game))
+    }
+    /// `{USERDATA}\{GAME}\mods`, upstream's default staging folder.
+    pub fn default_staging(&self, game: &str) -> PathBuf {
         self.game_root(game).join("mods")
     }
     pub fn game_state(&self, game: &str) -> PathBuf {
@@ -55,13 +61,26 @@ impl AppPaths {
         self.game_root(game).join("profiles").join(profile)
     }
     pub fn downloads(&self, game: &str) -> PathBuf {
-        self.root.join("downloads").join(game)
+        self.downloads_base().join(game)
+    }
+    /// The download folder (one subfolder per game): the one set in
+    /// Settings → Downloads, else `<data>/downloads`.
+    pub fn downloads_base(&self) -> PathBuf {
+        crate::storage::custom_downloads(&self.root).unwrap_or_else(|| self.root.join("downloads"))
     }
     pub fn downloads_index(&self, game: &str) -> PathBuf {
         self.downloads(game).join("downloads.json")
     }
     pub fn log_dir(&self) -> PathBuf {
         self.root.join("logs")
+    }
+    /// Downloaded Vortex RS installers (the updater).
+    pub fn updates(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+    /// Support bundles ("Create support bundle").
+    pub fn support(&self) -> PathBuf {
+        self.root.join("support")
     }
 }
 
@@ -84,6 +103,9 @@ pub struct Settings {
     /// `settings.plugins.autoSort`, on by default). A collection install
     /// sorts once at its end either way.
     pub plugins_auto_sort: bool,
+    /// Bethesda games: plugins added to the game outside Vortex RS are enabled
+    /// (upstream `settings.plugins.autoEnable`, off by default).
+    pub plugins_auto_enable: bool,
     /// Each game's tools as found or set up by the user (upstream
     /// `settings.gameMode.discovered[game].tools`).
     pub tools: BTreeMap<String, crate::tools::GameTools>,
@@ -93,6 +115,48 @@ pub struct Settings {
     pub primary_tool: BTreeMap<String, Option<String>>,
     /// Tools pinned to the menu, in order (upstream `settings.interface.tools.pinned`).
     pub pinned_tools: BTreeMap<String, Vec<String>>,
+    /// Which releases the updater offers (upstream `settings.update.channel`).
+    pub update_channel: crate::updater::UpdateChannel,
+    /// The version that ran last, for "Vortex RS was updated to …".
+    pub last_version: Option<String>,
+    /// Mod staging folder by game, as typed: may hold `{GAME}` and
+    /// `{USERDATA}` (upstream `settings.mods.installPath`). No entry is
+    /// `{USERDATA}\{GAME}\mods`.
+    pub staging_folders: BTreeMap<String, String>,
+    /// The download folder, as typed (upstream `settings.downloads.path`).
+    /// `None` is `{USERDATA}\downloads`.
+    pub download_folder: Option<String>,
+    /// Deployment method id by game (upstream `settings.mods.activator`):
+    /// `hardlink_activator`, `symlink_activator` or `move_activator`. No
+    /// entry: the first one that works is picked on the first deploy.
+    pub deploy_methods: BTreeMap<String, String>,
+    /// "Automatically use suggested path for staging folder" (upstream
+    /// `installPathMode: "suggested"`): a game managed for the first time
+    /// gets its staging folder on the game's drive.
+    pub suggest_staging_path: bool,
+    /// "Enable Mods when installed (in current profile)" (upstream
+    /// `settings.automation.enable`, on by default).
+    pub auto_enable: bool,
+    /// "Deploy Mods when Enabled" (upstream `settings.automation.deploy`):
+    /// here it covers installs; the mod list keeps its Apply button.
+    pub auto_deploy: bool,
+    /// Notices the user chose not to see again (upstream
+    /// `settings.notifications.suppress`).
+    pub suppressed: BTreeSet<String>,
+    /// Settings installers keep between installs, by upstream's key (e.g.
+    /// Cyberpunk's `v2077_feature_redmod_fallback_install_anyways`: "Don't prompt
+    /// when reaching the fallback installer").
+    pub installer_flags: BTreeMap<String, bool>,
+    /// Theme, language, dashboard, start-up and game search settings
+    /// (upstream `settings.interface`, `settings.automation`, `settings.gameMode.searchPaths`).
+    pub interface: crate::interface::InterfaceSettings,
+    /// The Mods table's columns, sorting, grouping and filter (upstream
+    /// `settings.tables.mods`).
+    pub mods_table: crate::mod_meta::TableSettings,
+    /// "Hide Top-Level Category" (upstream `settings.interface.hideTopLevelCategory`).
+    pub hide_top_level_category: bool,
+    /// The Health Check's settings and hidden entries.
+    pub health_check: crate::health_check::HealthSettings,
 }
 
 impl Default for Settings {
@@ -107,23 +171,43 @@ impl Default for Settings {
             vortex_downloads_path: None,
             sidebar_collapsed: false,
             plugins_auto_sort: true,
+            plugins_auto_enable: false,
             tools: BTreeMap::new(),
             primary_tool: BTreeMap::new(),
             pinned_tools: BTreeMap::new(),
+            update_channel: Default::default(),
+            last_version: None,
+            staging_folders: BTreeMap::new(),
+            download_folder: None,
+            deploy_methods: BTreeMap::new(),
+            suggest_staging_path: false,
+            auto_enable: true,
+            auto_deploy: true,
+            suppressed: BTreeSet::new(),
+            installer_flags: BTreeMap::new(),
+            interface: Default::default(),
+            mods_table: Default::default(),
+            hide_top_level_category: false,
+            health_check: Default::default(),
         }
     }
 }
 
 impl Settings {
     pub fn load(paths: &AppPaths) -> Self {
+        Self::try_load(paths).unwrap_or_default()
+    }
+
+    /// The settings, or why they could not be read. On an error a copy of the
+    /// file is kept as `settings.json.corrupt` (defaults may be saved over it).
+    pub fn try_load(paths: &AppPaths) -> Result<Self> {
         match read_json(&paths.settings()) {
-            Ok(s) => s.unwrap_or_default(),
+            Ok(s) => Ok(s.unwrap_or_default()),
             Err(e) => {
-                // Defaults get saved over it later: keep the user's file.
-                tracing::error!(error = %e, "settings unreadable; using defaults (copy kept as settings.json.corrupt)");
+                tracing::error!(error = %format!("{e:#}"), "settings unreadable; using defaults (copy kept as settings.json.corrupt)");
                 let p = paths.settings();
                 let _ = std::fs::copy(&p, p.with_extension("json.corrupt"));
-                Self::default()
+                Err(e)
             }
         }
     }
@@ -214,7 +298,8 @@ pub struct ModEntry {
     /// Hash of the collection file list used for a replicate install.
     #[serde(default)]
     pub file_list_hash: Option<String>,
-    /// Files (relative to the deployment target) this mod always wins.
+    /// Files (relative to the mod's staging folder) this mod doesn't deploy,
+    /// leaving them to the other mods that have them (upstream `fileOverrides`).
     #[serde(default)]
     pub file_overrides: Vec<String>,
     #[serde(default)]
@@ -283,6 +368,10 @@ pub struct Profile {
     /// "Save Games": the profile has its own save games (`local_saves`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_saves: bool,
+    /// "LOOT Rules": the profile has its own plugin rules and groups
+    /// (`local_loot_rules`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_loot_rules: bool,
 }
 
 #[cfg(test)]
@@ -329,19 +418,32 @@ pub struct GameState {
 pub const DEFAULT_PROFILE_ID: &str = "default";
 
 impl GameState {
+    /// The game's state, empty when it can't be read. The engine uses
+    /// [`GameState::try_load`], so that a broken file blocks deployment
+    /// instead of looking like "no mods".
     pub fn load(paths: &AppPaths, game: &str) -> Self {
-        let mut state = match read_json(&paths.game_state(game)) {
+        Self::try_load(paths, game).unwrap_or_else(|_| {
+            let mut s = Self::default();
+            s.ensure_profiles();
+            s
+        })
+    }
+
+    /// The game's state, or why it could not be read. A missing file is an
+    /// empty state. On an error a copy is kept as `state.json.corrupt`.
+    pub fn try_load(paths: &AppPaths, game: &str) -> Result<Self> {
+        let mut state: Self = match read_json(&paths.game_state(game)) {
             Ok(Some(s)) => s,
             Ok(None) => Self::default(),
             Err(e) => {
-                tracing::error!(error = %e, "game state unreadable; starting empty (file kept)");
+                tracing::error!(error = %format!("{e:#}"), game, "game state unreadable (copy kept as state.json.corrupt)");
                 let p = paths.game_state(game);
                 let _ = std::fs::copy(&p, p.with_extension("json.corrupt"));
-                Self::default()
+                return Err(e);
             }
         };
         state.ensure_profiles();
-        state
+        Ok(state)
     }
     pub fn save(&self, paths: &AppPaths, game: &str) -> Result<()> {
         write_json_atomic(&paths.game_state(game), self)
@@ -364,6 +466,7 @@ impl GameState {
                     pending_plugin_setup: Vec::new(),
                     local_game_settings: false,
                     local_saves: false,
+                    local_loot_rules: false,
                 },
             );
         }
@@ -480,6 +583,7 @@ impl GameState {
                 pending_plugin_setup: Vec::new(),
                 local_game_settings: false,
                 local_saves: false,
+                local_loot_rules: false,
             },
         );
         id
@@ -558,6 +662,100 @@ pub struct DownloadEntry {
 #[serde(default)]
 pub struct DownloadIndex {
     pub files: BTreeMap<String, DownloadEntry>,
+    /// Downloads not finished yet: running, waiting, paused or failed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub queue: BTreeMap<String, QueuedDownload>,
+    /// Where finished downloads came from, by id, for "Redownload" (Nexus
+    /// files also carry it in `DownloadEntry::nexus`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, DownloadSource>,
+    /// Finished downloads found damaged when installing, with the reason
+    /// (upstream marks them `failed`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub broken: BTreeMap<String, String>,
+}
+
+impl DownloadSource {
+    pub fn nexus(&self) -> Option<NexusRef> {
+        match self {
+            DownloadSource::Nexus { domain, mod_id, file_id } => {
+                Some(NexusRef { domain: domain.clone(), mod_id: *mod_id, file_id: *file_id })
+            }
+            DownloadSource::Direct { .. } => None,
+        }
+    }
+}
+
+/// Where a download comes from, so its links can be asked for again when it
+/// resumes or is downloaded again (upstream keeps the nxm or direct url in
+/// `IDownload.urls`; Nexus links expire, so they are never stored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DownloadSource {
+    Nexus { domain: String, mod_id: u64, file_id: u64 },
+    Direct { urls: Vec<String> },
+}
+
+/// Upstream's download states, without `finished` (those are in `files`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueState {
+    /// Waiting for a download slot or its links (`init`).
+    Pending,
+    /// `started`.
+    Downloading,
+    Paused,
+    Failed,
+}
+
+/// What happens to a download once it finished.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum AfterDownload {
+    /// Nothing (collections install their downloads themselves).
+    #[default]
+    Keep,
+    /// Install it as a mod ("install after download").
+    Install,
+    /// Install it as the newer version of this mod.
+    Update { mod_id: String },
+}
+
+/// A download that is not finished (upstream `IDownload` in the states
+/// `init`, `started`, `paused` and `failed`). Its bytes are in `part` and
+/// `checkpoint` says which, so it continues where it stopped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedDownload {
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    pub source: DownloadSource,
+    pub state: QueueState,
+    pub started_at: DateTime<Utc>,
+    /// The partial file, in the download folder.
+    pub part: PathBuf,
+    #[serde(default)]
+    pub checkpoint: Option<crate::download::Checkpoint>,
+    #[serde(default)]
+    pub received: u64,
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Why it failed (upstream `failCause`).
+    #[serde(default)]
+    pub fail_cause: Option<String>,
+    /// File name to use when the server gives none.
+    #[serde(default)]
+    pub file_name_hint: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The collection this download is for.
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub then: AfterDownload,
+    /// What it is waiting for, while it waits (not saved).
+    #[serde(skip)]
+    pub note: Option<String>,
 }
 
 impl DownloadIndex {
@@ -575,11 +773,38 @@ impl DownloadIndex {
             .values()
             .find(|d| d.nexus.as_ref().is_some_and(|n| n.mod_id == mod_id && n.file_id == file_id) && d.path.is_file())
     }
+
+    /// The archive a mod was installed from (upstream `mod.archiveId`): same
+    /// MD5, else same file name, else the same Nexus file.
+    pub fn archive_of(&self, m: &ModEntry) -> Option<&DownloadEntry> {
+        let here = |d: &&DownloadEntry| d.path.is_file();
+        m.archive_md5
+            .as_deref()
+            .and_then(|md5| self.by_md5(md5))
+            .or_else(|| {
+                let name = m.archive_name.as_deref()?;
+                self.files.values().filter(here).find(|d| d.file_name.eq_ignore_ascii_case(name))
+            })
+            .or_else(|| m.nexus.as_ref().and_then(|n| self.by_nexus(n.mod_id, n.file_id)))
+    }
+}
+
+impl DownloadEntry {
+    /// Whether `m` was installed from this archive (upstream `IDownload.installed`).
+    pub fn installed_as(&self, m: &ModEntry) -> bool {
+        if m.mod_type == "collection" {
+            return false;
+        }
+        match (&self.md5, &m.archive_md5) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => m.archive_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&self.file_name)),
+        }
+    }
 }
 
 /// Make a unique, filesystem-safe staging folder name.
 pub fn unique_folder(existing: &BTreeMap<String, ModEntry>, staging: &Path, wanted: &str) -> String {
-    let base = crate::fsops::sanitize_file_name(wanted);
+    let base = crate::fsops::sanitize_file_name(&crate::fsops::shorten_name(wanted, 2 * crate::fsops::MAX_FOLDER_NAME));
     let mut name = base.clone();
     let mut n = 1;
     while existing.contains_key(&name) || staging.join(&name).exists() {

@@ -1,101 +1,69 @@
 //! Skyrim Special Edition (port of `extensions/games/game-skyrimse`, plus the
-//! Gamebryo pieces upstream applies to it, see [`super::gamebryo`]).
-//!
-//! Not ported yet: the Xbox store, the registry lookup, per-profile INIs,
-//! archive invalidation and save game management.
+//! Gamebryo pieces upstream applies to it, see [`super::gamebryo`]). The
+//! other Bethesda games are tables of the same kind, in [`super::bethesda`]
+//! and [`super::starfield`].
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
-
-use super::gamebryo::{self, BasicInstaller, DinputInstaller, LootGame, ScriptExtenderInstaller};
-use crate::games::{DeployContext, GameSupport, ModType, PostDeploy, ToolDef};
-use crate::gamestore::StoreIds;
+use super::gamebryo::game::{BethesdaGame, SettingsDef, Source};
+use super::gamebryo::{self, LootGame};
+use crate::game_settings::{Invalidation, extname};
+use crate::games::ToolDef;
 use crate::install::Installer;
 
 pub const GAME_ID: &str = "skyrimse";
 
-pub struct SkyrimSE;
+#[allow(non_upper_case_globals)]
+pub const SkyrimSE: BethesdaGame = BethesdaGame {
+    id: GAME_ID,
+    name: "Skyrim Special Edition",
+    nexus_domain: "skyrimspecialedition",
+    // STEAM_ID, GOG_ID, EPIC_ID, then the registry (upstream `queryArgs`).
+    sources: &[
+        Source::Steam("489830"),
+        Source::Xbox("BethesdaSoftworks.SkyrimSE-PC"),
+        Source::Gog("1711230643"),
+        Source::Epic("ac82db5035584c7f8a2c548d98c86b2c"),
+        Source::bethesda("Software\\Wow6432Node\\Bethesda Softworks\\Skyrim Special Edition"),
+    ],
+    epic_language_folders: &[],
+    required_files: &["SkyrimSE.exe"],
+    executable: "SkyrimSE.exe",
+    mod_path: "Data",
+    installers,
+    mod_types: gamebryo::mod_types,
+    tools: TOOLS,
+    environment: &[
+        ("SteamAPPId", "489830"),
+        ("GogAPPId", "1711230643"),
+        ("XboxAPPId", "BethesdaSoftworks.SkyrimSE-PC"),
+        ("EpicAPPId", "ac82db5035584c7f8a2c548d98c86b2c"),
+    ],
+    // Upstream's `requiresLauncher`: Epic and Xbox copies.
+    epic_launcher: true,
+    loot: Some(LOOT),
+    settings: Some(SETTINGS),
+    version_suffix: "",
+};
 
-impl GameSupport for SkyrimSE {
-    fn id(&self) -> &'static str {
-        GAME_ID
-    }
-    fn name(&self) -> &'static str {
-        "Skyrim Special Edition"
-    }
-    fn nexus_domain(&self) -> &'static str {
-        "skyrimspecialedition"
-    }
-    fn store_ids(&self) -> StoreIds {
-        // STEAM_ID, GOG_ID, EPIC_ID
-        StoreIds {
-            steam_app_id: Some("489830"),
-            gog_id: Some("1711230643"),
-            epic_app_name: Some("ac82db5035584c7f8a2c548d98c86b2c"),
-        }
-    }
-    fn required_files(&self) -> &'static [&'static str] {
-        &["SkyrimSE.exe"]
-    }
-    fn executable(&self) -> &'static str {
-        "SkyrimSE.exe"
-    }
-    fn mod_path(&self) -> &'static str {
-        "Data"
-    }
-    fn installers(&self) -> Vec<Arc<dyn Installer>> {
-        vec![
-            Arc::new(ScriptExtenderInstaller { loader: "skse64_loader.exe" }),
-            Arc::new(DinputInstaller { exe_dir: "" }),
-            Arc::new(BasicInstaller::new(&["skse"])),
-        ]
-    }
-    fn mod_types(&self) -> Vec<ModType> {
-        gamebryo::mod_types()
-    }
-    fn after_deploy(&self, ctx: &DeployContext) -> Result<PostDeploy> {
-        gamebryo::plugins::after_deploy(&LOOT, ctx)
-    }
-    fn loot(&self) -> Option<LootGame> {
-        Some(LOOT)
-    }
-    fn tools(&self) -> &'static [ToolDef] {
-        TOOLS
-    }
-    fn environment(&self) -> &'static [(&'static str, &'static str)] {
-        &[
-            ("SteamAPPId", "489830"),
-            ("GogAPPId", "1711230643"),
-            ("XboxAPPId", "BethesdaSoftworks.SkyrimSE-PC"),
-            ("EpicAPPId", "ac82db5035584c7f8a2c548d98c86b2c"),
-        ]
-    }
-    fn game_settings(&self, store: Option<&crate::gamestore::Store>) -> Option<crate::game_settings::SettingsFiles> {
-        use crate::gamestore::Store;
-        Some(crate::game_settings::SettingsFiles {
-            my_games: match store {
-                Some(Store::Gog) => "Skyrim Special Edition GOG",
-                Some(Store::Epic) => "Skyrim Special Edition EPIC",
-                _ => "Skyrim Special Edition",
-            },
-            files: &[("Skyrim.ini", false), ("SkyrimPrefs.ini", false), ("SkyrimCustom.ini", true)],
-            ini: "Skyrim.ini",
-            archives: Some(("Skyrim - ", "bsa")),
-        })
-    }
-    /// Upstream's `requiresLauncher`: Epic (and Xbox, not ported) copies.
-    fn requires_launcher(&self, store: &crate::gamestore::Store) -> bool {
-        *store == crate::gamestore::Store::Epic
-    }
-    /// plugins.txt (upstream registers it as a profile file).
-    fn profile_files(&self, game_dir: &Path) -> Vec<(String, PathBuf)> {
-        gamebryo::plugins::plugin_list_file(LOOT.load_order_id, game_dir)
-            .map(|f| vec![("plugins.txt".to_string(), f)])
-            .unwrap_or_default()
-    }
+fn installers() -> Vec<Arc<dyn Installer>> {
+    gamebryo::installers(Some("skse64_loader.exe"), &["skse"])
 }
+
+/// The game's own archives (upstream `fileFilter`).
+pub(crate) fn skyrim_archives(name: &str) -> bool {
+    name.starts_with("Skyrim - ") && extname(name).eq_ignore_ascii_case(".bsa")
+}
+
+const SETTINGS: SettingsDef = SettingsDef {
+    my_games: "Skyrim Special Edition",
+    my_games_gog: "Skyrim Special Edition GOG",
+    my_games_epic: "Skyrim Special Edition EPIC",
+    files: &[("Skyrim.ini", false), ("SkyrimPrefs.ini", false), ("SkyrimCustom.ini", true)],
+    saves_ini: Some("Skyrim.ini"),
+    saves_prefix: "",
+    invalidation: Some(Invalidation { ini: "Skyrim.ini", archives: skyrim_archives, date: (2008, 11, 1) }),
+};
 
 const BODYSLIDE: &str = "Data/CalienteTools/BodySlide/BodySlide.exe";
 
@@ -120,17 +88,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef { relative: true, ..ToolDef::new("creation-kit-64", "Creation Kit", &["CreationKit.exe"]) },
 ];
 
-const LOOT: LootGame = LootGame {
-    game_type: libloot::GameType::SkyrimSE,
-    load_order_id: loadorder::GameId::SkyrimSE,
-    masterlist_repo: "skyrimse",
-    main_master: "Skyrim.esm",
-};
+const LOOT: LootGame = LootGame::new(libloot::GameType::SkyrimSE, loadorder::GameId::SkyrimSE, "skyrimse", "Skyrim.esm");
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::games;
+    use crate::games::{self, GameSupport};
 
     #[test]
     fn game_definition() {
@@ -144,6 +107,18 @@ mod tests {
         // Cyberpunk keeps deploying into the game folder itself.
         let cp = games::cyberpunk2077::Cyberpunk2077;
         assert_eq!(games::mod_type_target(&cp, "", dir), dir);
+        // As before the table: the store ids, the launcher, the installers in order.
+        let ids = g.store_ids();
+        assert_eq!((ids.steam_app_id, ids.gog_id), (Some("489830"), Some("1711230643")));
+        assert_eq!(ids.epic_app_name, Some("ac82db5035584c7f8a2c548d98c86b2c"));
+        assert!(g.requires_launcher(&crate::gamestore::Store::Epic));
+        assert!(!g.requires_launcher(&crate::gamestore::Store::Steam));
+        let installers: Vec<String> = g.installers().iter().map(|i| i.id().to_string()).collect();
+        assert_eq!(installers, ["script-extender-installer", "dinput", "gamebryo-basic"]);
+        let s = g.game_settings(Some(&crate::gamestore::Store::Gog)).unwrap();
+        assert_eq!(s.my_games, "Skyrim Special Edition GOG");
+        assert_eq!(g.game_settings(None).unwrap().my_games, "Skyrim Special Edition");
+        assert!(skyrim_archives("Skyrim - Misc.BSA") && !skyrim_archives("skyrim - misc.bsa"));
     }
 
     /// A whole mod through the real install pipeline: wrapper folders and
@@ -171,6 +146,7 @@ mod tests {
             file_list: None,
             unattended: true,
             prompt: None,
+            nexus_mod_id: None,
         };
         let out = crate::install::pipeline::install(&req).unwrap();
         assert_eq!(out.installer, "gamebryo-basic");

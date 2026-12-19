@@ -2,13 +2,13 @@
 
 use anyhow::{Result, bail};
 
+use super::super::dialogs::on_deprecated_core_mod;
 use super::super::filetree::FileTree;
 use super::super::layouts::{
     DEPRECATED_REDSCRIPT_CORE_REQUIRED_FILES, REDSCRIPT_CORE_REQUIRED_FILES,
 };
 use super::super::shared::{
     Env, InstallDecision, InstallerType, Maybe, all_files, copy_same, first_matching_layout,
-    install_or_cancel,
 };
 use crate::install::Instruction;
 
@@ -47,13 +47,11 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     let Maybe::Found(selected) = selected else {
         bail!("Didn't Find Expected Core Redscript Installation!");
     };
-    if selected.kind == DEPRECATED {
-        // TODO(prompt): "This looks like an old version of Core Redscript !" (promptUserToInstallOrCancelOnDeprecatedCoreMod)
-        if install_or_cancel(ME, "This looks like an old version of Core Redscript !")
-            == InstallDecision::Cancel
-        {
-            bail!("{ME}: user chose to cancel installing deprecated version");
-        }
+    if selected.kind == DEPRECATED
+        && on_deprecated_core_mod(env, ME, &all_files(env.tree)) == InstallDecision::Cancel
+    {
+        tracing::warn!("{ME}: user chose to cancel installing deprecated version");
+        bail!("{ME}: user chose to cancel installing deprecated version");
     }
     Ok(selected.instructions)
 }

@@ -5,7 +5,9 @@
 //! this port identifies itself as its own application instead, so OAuth can be
 //! added once it has its own registered client.
 
+pub mod community;
 pub mod nxm;
+pub mod updates;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +55,8 @@ pub struct FileInfo {
     pub mod_version: Option<String>,
     pub is_primary: Option<bool>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub changelog_html: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -140,6 +144,9 @@ struct Inner {
     user: Mutex<Option<UserInfo>>,
     quota: Mutex<Quota>,
     limits: Mutex<RateLimits>,
+    /// Tests: a local server answering in place of the API.
+    #[cfg(test)]
+    test_base: Mutex<Option<String>>,
 }
 
 fn user_agent() -> String {
@@ -164,8 +171,24 @@ impl NexusClient {
                 user: Mutex::new(None),
                 quota: Mutex::new(Quota { tokens: Quota::MAX, last: Instant::now() }),
                 limits: Mutex::new(RateLimits::default()),
+                #[cfg(test)]
+                test_base: Mutex::new(None),
             }),
         })
+    }
+
+    fn api_base(&self) -> String {
+        #[cfg(test)]
+        if let Some(base) = self.inner.test_base.lock().clone() {
+            return base;
+        }
+        API_BASE.to_string()
+    }
+
+    /// Tests: send v1 API requests to `base` (a local server) instead.
+    #[cfg(test)]
+    pub(crate) fn use_test_api(&self, base: &str) {
+        *self.inner.test_base.lock() = Some(base.to_string());
     }
 
     pub fn set_api_key(&self, key: Option<String>) {
@@ -245,7 +268,7 @@ impl NexusClient {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let url = format!("{API_BASE}{path}");
+        let url = format!("{}{path}", self.api_base());
         self.send_json(|| self.request(reqwest::Method::GET, &url)).await
     }
 
@@ -306,7 +329,7 @@ impl NexusClient {
 
     /// POST /v2/graphql
     pub async fn graphql<T: DeserializeOwned>(&self, query: &str, variables: Value, root: &str) -> Result<T> {
-        let url = format!("{API_BASE}/v2/graphql");
+        let url = format!("{}/v2/graphql", self.api_base());
         let body = json!({ "query": query, "variables": variables });
         let resp: Value = self
             .send_json(|| Ok(self.request(reqwest::Method::POST, &url)?.json(&body)))
@@ -357,6 +380,17 @@ impl NexusClient {
             bail!("Nexus Mods returned no download location for the collection");
         }
         Ok(links)
+    }
+
+    /// Mods of a game changed within `period` (`1d`, `1w` or `1m`), upstream
+    /// `getRecentlyUpdatedMods`.
+    pub async fn updated_mods(&self, game: &str, period: &str) -> Result<Vec<updates::UpdatedMod>> {
+        self.get(&format!("/v1/games/{game}/mods/updated.json?period={period}")).await
+    }
+
+    /// The files tab of a mod page.
+    pub fn mod_files_page_url(game: &str, mod_id: u64) -> String {
+        format!("{WEBSITE}/{game}/mods/{mod_id}?tab=files")
     }
 
     /// Website page where a free user clicks "slow download" for one file.

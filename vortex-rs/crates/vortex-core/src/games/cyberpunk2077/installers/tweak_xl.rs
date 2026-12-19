@@ -33,7 +33,7 @@ pub(super) fn test(env: &Env) -> Result<bool> {
 pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     let instructions = canon_instructions(env.tree);
     if instructions.is_empty() {
-        return fallback_or_fail_on_unresolvable_layout(InstallerType::TweakXl, env.tree);
+        return fallback_or_fail_on_unresolvable_layout(env, InstallerType::TweakXl);
     }
     Ok(instructions)
 }

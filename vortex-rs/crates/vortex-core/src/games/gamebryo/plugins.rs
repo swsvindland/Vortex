@@ -8,23 +8,32 @@
 //! After every deploy, in upstream's order:
 //! 1. Plugins seen for the first time: a mod's only plugin is activated, a
 //!    mod with several gets a notice instead (upstream `onModEnabled`).
+//!    Starfield enables every new plugin, Morrowind none (their load order
+//!    pages); the game's own masters stay enabled (`nativePlugins`).
 //! 2. Collections installed since the last deploy: every plugin of their mods
 //!    is activated unless the curator listed it as disabled, and their LOOT
 //!    rules go into the userlist (`collections/util/gameSupport/gamebryo.tsx`).
 //! 3. LOOT sorts the plugins (upstream autosort, on by default; a
-//!    collection's last deploy always sorts).
+//!    collection's last deploy always sorts). Not for Morrowind and
+//!    Starfield, which sort on "Sort now" only.
 //!
-//! Not ported yet: the plugins page, ghosting, per-profile LOOT rules.
+//! Morrowind keeps its plugin list in `Morrowind.ini` (`[Game Files]`), and
+//! Oblivion and the Fallout 3 engine games order plugins by file date: both
+//! through libloadorder too. Their plugins.txt lists only active plugins, so
+//! the plugins seen so far are kept in `<data>/<game>/plugins-seen.txt`
+//! (upstream keeps every plugin in its own load order state).
+//!
+//! Not ported yet: ghosting.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use loadorder::GameSettings;
+use loadorder::{GameSettings, LoadOrderMethod, WritableLoadOrder};
 
-use super::LootGame;
 use super::loot::{self, LootFiles};
+use super::{LootGame, NewPlugins};
 use crate::engine::Level;
 use crate::games::{DeployContext, PostDeploy};
 
@@ -39,7 +48,8 @@ fn plugins_in(staging: &Path) -> Vec<String> {
     let mut out: Vec<String> = rd
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.file_name().to_string_lossy().to_string())
+        // Move deployment leaves `<plugin>.vortex_lnk` while the plugin is in Data.
+        .map(|e| crate::deploy::staged_name(&e.file_name().to_string_lossy()).to_string())
         .filter(|n| is_plugin(n))
         .collect();
     out.sort();
@@ -47,11 +57,11 @@ fn plugins_in(staging: &Path) -> Vec<String> {
 }
 
 /// The plugins of each enabled mod that deploys into the Data folder (the
-/// default mod type), by mod name, in deployment order.
-pub fn mod_plugins(ctx: &DeployContext) -> Vec<(String, Vec<String>)> {
+/// game's data mod type), by mod name, in deployment order.
+pub fn mod_plugins(ctx: &DeployContext, data_mod_type: &str) -> Vec<(String, Vec<String>)> {
     ctx.mods
         .iter()
-        .filter(|m| m.mod_type.is_empty())
+        .filter(|m| m.mod_type == data_mod_type)
         .map(|m| (m.name.to_string(), plugins_in(m.staging)))
         .filter(|(_, p)| !p.is_empty())
         .collect()
@@ -64,17 +74,109 @@ fn listed_before(settings: &GameSettings) -> BTreeSet<String> {
     files.extend(settings.load_order_file().cloned());
     let mut out = BTreeSet::new();
     for f in files {
-        // Windows-1252 at worst; names are ASCII in practice, and a stray
-        // byte only means a plugin is treated as new.
-        let Ok(bytes) = fs::read(&f) else { continue };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        out.extend(read_names(&f));
+    }
+    out
+}
+
+/// The plugin names in a plugin list file, lowercased.
+fn read_names(file: &Path) -> BTreeSet<String> {
+    // Windows-1252 at worst; names are ASCII in practice, and a stray byte
+    // only means a plugin is treated as new.
+    let Ok(bytes) = fs::read(file) else { return BTreeSet::new() };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.trim_start_matches('*').to_lowercase())
+        .collect()
+}
+
+/// Where the plugins seen so far are kept, for games whose plugin list
+/// holds only the active ones.
+fn seen_file(settings: &GameSettings, game_data: &Path) -> Option<PathBuf> {
+    (settings.load_order_method() == LoadOrderMethod::Timestamp).then(|| game_data.join("plugins-seen.txt"))
+}
+
+fn save_load_order(lo: &mut dyn WritableLoadOrder, game: loadorder::GameId, plugins_file: &Path) -> Result<()> {
+    if let Some(dir) = plugins_file.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    keeping_ini_tail(game, plugins_file, || lo.save().with_context(|| format!("writing {}", plugins_file.display())))
+}
+
+/// Run `write`, which may save the plugin list. Morrowind.ini holds much
+/// more than the plugin list, and libloadorder rewrites it only up to its
+/// `[Game Files]` section: everything after that section is put back if
+/// `write` dropped it, and a file without the section gets one first.
+fn keeping_ini_tail<T>(game: loadorder::GameId, ini: &Path, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    if game != loadorder::GameId::Morrowind {
+        return write();
+    }
+    let tail = morrowind_ini_tail(ini)?;
+    let out = write()?;
+    if let Some(tail) = tail.filter(|t| !t.is_empty()) {
+        let mut text = fs::read(ini).with_context(|| format!("reading {}", ini.display()))?;
+        if ini_tail_of(&text).is_none() {
+            let newline: &[u8] = if tail.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
+            if !text.ends_with(b"\n") {
+                text.extend_from_slice(newline);
             }
-            out.insert(line.trim_start_matches('*').to_lowercase());
+            text.extend_from_slice(newline);
+            text.extend_from_slice(&tail);
+            fs::write(ini, text).with_context(|| format!("writing {}", ini.display()))?;
         }
     }
+    Ok(out)
+}
+
+/// LOOT's sort of the game's plugins (`loot::sort`, "Sort now"), keeping the
+/// rest of Morrowind.ini.
+pub fn sort(lg: &LootGame, game_dir: &Path, local: Option<&Path>, files: &LootFiles) -> Result<loot::Sorted> {
+    let plugins_file = settings(lg.load_order_id, game_dir, local)?.active_plugins_file().clone();
+    let mut game = loot::open(lg.game_type, game_dir, local)?;
+    keeping_ini_tail(lg.load_order_id, &plugins_file, || loot::sort(&mut game, files, lg.main_master))
+}
+
+/// The sections after `[Game Files]` in Morrowind.ini's text, if any.
+fn ini_tail_of(bytes: &[u8]) -> Option<Vec<u8>> {
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
+    let start = lines.iter().position(|l| l.starts_with(b"[Game Files]"))?;
+    lines[start + 1..].iter().position(|l| l.trim_ascii().starts_with(b"[")).map(|i| lines[start + 1 + i..].concat())
+}
+
+/// The sections after `[Game Files]` in Morrowind.ini (libloadorder would
+/// drop them), adding a `[Game Files]` header at the end when it has none.
+fn morrowind_ini_tail(ini: &Path) -> Result<Option<Vec<u8>>> {
+    let bytes = match fs::read(ini) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", ini.display())),
+    };
+    if !bytes.split_inclusive(|b| *b == b'\n').any(|l| l.starts_with(b"[Game Files]")) {
+        let mut text = bytes.clone();
+        let newline: &[u8] = if bytes.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
+        if !text.is_empty() && !text.ends_with(b"\n") {
+            text.extend_from_slice(newline);
+        }
+        text.extend_from_slice(b"[Game Files]");
+        text.extend_from_slice(newline);
+        fs::write(ini, text).with_context(|| format!("writing {}", ini.display()))?;
+        return Ok(None);
+    }
+    Ok(ini_tail_of(&bytes))
+}
+
+/// The profile files of a game's plugin list: plugins.txt, and loadorder.txt
+/// where the game has one (upstream registers both). Not Morrowind.ini,
+/// which holds the game's settings too.
+pub fn profile_files(lg: &LootGame, game_dir: &Path) -> Vec<(String, PathBuf)> {
+    if lg.load_order_id == loadorder::GameId::Morrowind {
+        return Vec::new();
+    }
+    let Ok(settings) = settings(lg.load_order_id, game_dir, None) else { return Vec::new() };
+    let mut out = vec![("plugins.txt".to_string(), settings.active_plugins_file().clone())];
+    out.extend(settings.load_order_file().map(|f| ("loadorder.txt".to_string(), f.clone())));
     out
 }
 
@@ -117,7 +219,12 @@ pub struct PluginRow {
 pub fn list(lg: &LootGame, game_dir: &Path, local: Option<&Path>, providers: &BTreeMap<String, String>) -> Result<Vec<PluginRow>> {
     let settings = settings(lg.load_order_id, game_dir, local)?;
     let data = settings.plugins_directory();
-    let natives: HashSet<String> = settings.implicitly_active_plugins().iter().map(|n| n.to_lowercase()).collect();
+    let natives: HashSet<String> = settings
+        .implicitly_active_plugins()
+        .iter()
+        .map(|n| n.to_lowercase())
+        .chain(lg.natives.iter().map(|n| n.to_lowercase()))
+        .collect();
     let mut lo = settings.into_load_order();
     lo.load().context("reading the plugin list")?;
     let esp_id = lg.load_order_id.to_esplugin_id();
@@ -161,10 +268,56 @@ pub fn set_enabled(lg: &LootGame, game_dir: &Path, local: Option<&Path>, names: 
     for name in names {
         if enabled { lo.activate(name) } else { lo.deactivate(name) }.with_context(|| name.clone())?;
     }
-    if let Some(dir) = plugins_file.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)
+}
+
+/// Enable plugins added to the game outside Vortex RS: in the Data folder,
+/// not listed before, and from no mod (upstream's "Enable externally added
+/// plugins automatically", `autoEnable`). Mods' plugins are left to the
+/// next deploy. Returns the plugins enabled.
+pub fn enable_external(
+    lg: &LootGame,
+    game_dir: &Path,
+    local: Option<&Path>,
+    game_data: &Path,
+    providers: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let settings = settings(lg.load_order_id, game_dir, local)?;
+    let seen = seen_file(&settings, game_data);
+    let mut known = listed_before(&settings);
+    if let Some(f) = &seen {
+        known.extend(read_names(f));
     }
-    lo.save().with_context(|| format!("writing {}", plugins_file.display()))
+    // Nothing was listed yet: the game's first run, not plugins just added.
+    if known.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plugins_file = settings.active_plugins_file().clone();
+    let mut lo = settings.into_load_order();
+    lo.load().context("reading the plugin list")?;
+    let new: Vec<String> = lo
+        .plugin_names()
+        .iter()
+        .filter(|n| !known.contains(&n.to_lowercase()) && !providers.contains_key(&n.to_lowercase()) && !lo.is_active(n))
+        .map(|n| n.to_string())
+        .collect();
+    let mut enabled = Vec::new();
+    for name in new {
+        match lo.activate(&name) {
+            Ok(()) => enabled.push(name),
+            Err(e) => tracing::warn!("{name}: not activated: {e}"),
+        }
+    }
+    if enabled.is_empty() {
+        return Ok(enabled);
+    }
+    save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)?;
+    if let Some(f) = &seen {
+        known.extend(enabled.iter().map(|n| n.to_lowercase()));
+        let text: String = known.iter().map(|n| format!("{n}\n")).collect();
+        fs::write(f, text).with_context(|| format!("writing {}", f.display()))?;
+    }
+    Ok(enabled)
 }
 
 /// Which mod each plugin comes from (lowercased plugin name → mod name).
@@ -181,10 +334,24 @@ pub fn providers<'a>(mods: impl IntoIterator<Item = (&'a str, &'a Path)>) -> BTr
 pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
     let mut out = PostDeploy::default();
     let settings = settings(lg.load_order_id, ctx.game_dir, ctx.plugin_list_dir)?;
-    let known = listed_before(&settings);
+    let seen = seen_file(&settings, ctx.game_data);
+    let mut known = listed_before(&settings);
+    if let Some(f) = &seen {
+        known.extend(read_names(f));
+    }
     let plugins_file = settings.active_plugins_file().clone();
     let mut lo = settings.into_load_order();
     lo.load().context("reading the plugin list")?;
+
+    // The game's own masters stay on (upstream lists them as always enabled).
+    for native in lg.natives {
+        if lo.index_of(native).is_some()
+            && !lo.is_active(native)
+            && let Err(e) = lo.activate(native)
+        {
+            out.warnings.push(format!("{native}: not activated: {e}"));
+        }
+    }
 
     // Plugins a collection's setup decides about.
     let set_up: Vec<(Vec<String>, &crate::games::PendingPluginSetup)> =
@@ -192,16 +359,16 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
     let covered: HashSet<String> = set_up.iter().flat_map(|(p, _)| p.iter().map(|n| n.to_lowercase())).collect();
 
     // 1. New plugins.
-    for (mod_name, plugins) in mod_plugins(ctx) {
+    for (mod_name, plugins) in mod_plugins(ctx, lg.data_mod_type) {
         let new: Vec<&String> = plugins
             .iter()
             .filter(|p| !known.contains(&p.to_lowercase()) && !covered.contains(&p.to_lowercase()))
             .filter(|p| lo.index_of(p).is_some())
             .collect();
-        if new.is_empty() {
+        if new.is_empty() || lg.new_plugins == NewPlugins::Leave {
             continue;
         }
-        if plugins.len() == 1 {
+        if plugins.len() == 1 || lg.new_plugins == NewPlugins::EnableAll {
             for p in new {
                 if !lo.is_active(p)
                     && let Err(e) = lo.activate(p)
@@ -213,14 +380,7 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
             // Deploys between collection phases stay quiet: the collection
             // decides about its plugins at the end (upstream enables all of
             // them during a collection install and drops these notices).
-            out.notices.push((
-                Level::Info,
-                format!(
-                    "The mod \"{mod_name}\" contains multiple plugins ({}). None were enabled: \
-                     choose the ones you want in the game's plugin list.",
-                    plugins.join(", ")
-                ),
-            ));
+            out.multiple_plugins.push((mod_name.clone(), new.into_iter().cloned().collect()));
         }
     }
 
@@ -249,10 +409,18 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
         }
     }
 
-    if let Some(dir) = plugins_file.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    save_load_order(lo.as_mut(), lg.load_order_id, &plugins_file)?;
+    if let Some(f) = &seen {
+        known.extend(lo.plugin_names().iter().map(|n| n.to_lowercase()));
+        let mut text: String = known.iter().map(|n| format!("{n}\n")).collect();
+        if text.is_empty() {
+            text.push('\n');
+        }
+        if let Some(dir) = f.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        fs::write(f, text).with_context(|| format!("writing {}", f.display()))?;
     }
-    lo.save().with_context(|| format!("writing {}", plugins_file.display()))?;
     drop(lo);
 
     // 3. LOOT: the collections' rules, then the sort.
@@ -261,7 +429,7 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
         .filter(|(_, s)| !s.skip_rules)
         .filter_map(|(_, s)| s.setup.rules.as_ref().map(|r| (s.slug.as_str(), r)))
         .collect();
-    let sort = ctx.run_tools && (ctx.sort_plugins || !ctx.plugin_setups.is_empty());
+    let sort = lg.autosort && ctx.run_tools && (ctx.sort_plugins || !ctx.plugin_setups.is_empty());
     if rules.is_empty() && !sort {
         return Ok(out);
     }
@@ -273,12 +441,20 @@ pub fn after_deploy(lg: &LootGame, ctx: &DeployContext) -> Result<PostDeploy> {
         }
     }
     if sort {
-        match loot::sort(&mut game, &files, lg.main_master) {
-            Ok(sorted) if sorted.changed => out.notices.push((Level::Success, "LOOT sorting successful".into())),
-            Ok(_) => {}
+        match keeping_ini_tail(lg.load_order_id, &plugins_file, || loot::sort(&mut game, &files, lg.main_master)) {
+            Ok(sorted) => {
+                if sorted.changed {
+                    out.notices.push((Level::Success, "LOOT sorting successful".into()));
+                }
+                out.loot_info = Some(sorted.info);
+            }
             Err(e) => {
                 let text = format!("Plugins not sorted: {e:#}");
-                out.notices.push((Level::Warning, text.clone()));
+                match e.downcast_ref::<loot::Cycle>() {
+                    // The engine tells the user, with the dialog to fix it.
+                    Some(cycle) => out.loot_cycle = Some(cycle.clone()),
+                    None => out.notices.push((Level::Warning, text.clone())),
+                }
                 out.warnings.push(text);
             }
         }
@@ -292,12 +468,8 @@ pub(crate) mod tests {
     use crate::collections::types::{CollectionPlugin, LootRef, PluginRule, PluginRules, PluginSetup};
     use crate::games::{DeployedMod, PendingPluginSetup};
 
-    pub(crate) const SKYRIM: LootGame = LootGame {
-        game_type: libloot::GameType::SkyrimSE,
-        load_order_id: loadorder::GameId::SkyrimSE,
-        masterlist_repo: "skyrimse",
-        main_master: "Skyrim.esm",
-    };
+    pub(crate) const SKYRIM: LootGame =
+        LootGame::new(libloot::GameType::SkyrimSE, loadorder::GameId::SkyrimSE, "skyrimse", "Skyrim.esm");
 
     /// A plugin file with a valid TES4 header (enough for libloadorder and LOOT).
     pub(crate) fn plugin(path: &Path, master: bool) {
@@ -313,6 +485,71 @@ pub(crate) mod tests {
         data.extend_from_slice(&1.7f32.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&0x800u32.to_le_bytes());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    /// What follows `[Game Files]` in Morrowind.ini survives a rewrite of
+    /// the plugin list, once, and is left alone when nothing was written.
+    #[test]
+    fn morrowind_ini_keeps_its_other_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ini = tmp.path().join("Morrowind.ini");
+        let original = "[General]\r\nA=1\r\n[Game Files]\r\nGameFile0=Morrowind.esm\r\n\r\n[Archives]\r\nArchive 0=Tribunal.bsa\r\n";
+        fs::write(&ini, original).unwrap();
+        let morrowind = loadorder::GameId::Morrowind;
+        keeping_ini_tail(morrowind, &ini, || Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(&ini).unwrap(), original);
+        // As libloadorder writes it: the prelude, then the plugins.
+        keeping_ini_tail(morrowind, &ini, || Ok(fs::write(&ini, "[General]\r\nA=1\r\n[Game Files]\r\nGameFile0=B.esp\n")?)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            "[General]\r\nA=1\r\n[Game Files]\r\nGameFile0=B.esp\n\r\n[Archives]\r\nArchive 0=Tribunal.bsa\r\n"
+        );
+        // Other games' files are theirs alone.
+        let txt = tmp.path().join("plugins.txt");
+        keeping_ini_tail(loadorder::GameId::Oblivion, &txt, || Ok(fs::write(&txt, "[Game Files]\n")?)).unwrap();
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "[Game Files]\n");
+    }
+
+    /// A plugin with a valid header for `game`: Morrowind's TES3 record and
+    /// Oblivion's shorter record header differ from the later games'.
+    pub(crate) fn plugin_for(game: loadorder::GameId, path: &Path, master: bool) {
+        use loadorder::GameId;
+        let data = match game {
+            GameId::Morrowind => {
+                // TES3: type, size, unknown, flags; HEDR (u32 size): version,
+                // file type (1 = master), author[32], description[256], records.
+                let mut hedr = Vec::new();
+                hedr.extend_from_slice(&1.3f32.to_le_bytes());
+                hedr.extend_from_slice(&(if master { 1u32 } else { 0 }).to_le_bytes());
+                hedr.extend_from_slice(&[0u8; 32 + 256]);
+                hedr.extend_from_slice(&0u32.to_le_bytes());
+                let mut data = Vec::new();
+                data.extend_from_slice(b"TES3");
+                data.extend_from_slice(&((8 + hedr.len()) as u32).to_le_bytes());
+                data.extend_from_slice(&[0u8; 8]);
+                data.extend_from_slice(b"HEDR");
+                data.extend_from_slice(&(hedr.len() as u32).to_le_bytes());
+                data.extend_from_slice(&hedr);
+                data
+            }
+            GameId::Oblivion => {
+                // A 20-byte record header: no version fields.
+                let mut data = Vec::new();
+                data.extend_from_slice(b"TES4");
+                data.extend_from_slice(&18u32.to_le_bytes());
+                data.extend_from_slice(&(if master { 1u32 } else { 0 }).to_le_bytes());
+                data.extend_from_slice(&[0u8; 8]);
+                data.extend_from_slice(b"HEDR");
+                data.extend_from_slice(&12u16.to_le_bytes());
+                data.extend_from_slice(&1.0f32.to_le_bytes());
+                data.extend_from_slice(&0u32.to_le_bytes());
+                data.extend_from_slice(&0x800u32.to_le_bytes());
+                data
+            }
+            _ => return plugin(path, master),
+        };
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, data).unwrap();
     }
@@ -370,6 +607,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn plugins_added_outside_are_enabled_when_asked() {
+        let f = Fixture::new();
+        f.add("a", &["A.esp"]);
+        f.run(&["a"], &[], false);
+        // One from the Creation Kit, one from a mod not deployed yet.
+        plugin(&f.game().join("Data/Mine.esp"), false);
+        plugin(&f.game().join("Data/FromMod.esp"), false);
+        let providers = BTreeMap::from([("frommod.esp".to_string(), "m".to_string())]);
+        let local = f.local();
+        let enabled = enable_external(&SKYRIM, &f.game(), Some(&local), &f.data(), &providers).unwrap();
+        assert_eq!(enabled, ["Mine.esp"]);
+        let text = f.plugins_txt();
+        assert!(text.lines().any(|l| l == "*Mine.esp") && !text.lines().any(|l| l == "*FromMod.esp"), "{text}");
+        // Listed now: turned off by the user, it stays off.
+        set_enabled(&SKYRIM, &f.game(), Some(&local), &["Mine.esp".to_string()], false).unwrap();
+        assert!(enable_external(&SKYRIM, &f.game(), Some(&local), &f.data(), &providers).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_mods_only_plugin_is_activated_and_kept_in_order() {
         let f = Fixture::new();
         f.add("a", &["A.esp"]);
@@ -397,12 +653,11 @@ pub(crate) mod tests {
         let f = Fixture::new();
         f.add("multi", &["One.esp", "Two.esp"]);
         let out = f.run(&["multi"], &[], false);
-        assert_eq!(out.notices.len(), 1, "{:?}", out.notices);
-        assert!(out.notices[0].1.contains("One.esp, Two.esp"));
+        assert_eq!(out.multiple_plugins, vec![("multi".to_string(), vec!["One.esp".to_string(), "Two.esp".to_string()])]);
         let text = f.plugins_txt();
         assert!(text.lines().any(|l| l == "One.esp") && text.lines().any(|l| l == "Two.esp"), "{text}");
         // Seen once: no second notice.
-        assert!(f.run(&["multi"], &[], false).notices.is_empty());
+        assert!(f.run(&["multi"], &[], false).multiple_plugins.is_empty());
     }
 
     fn setup(f: &Fixture, mods: &[&str], plugins: Option<Vec<CollectionPlugin>>, rules: Option<PluginRules>) -> PendingPluginSetup {
@@ -437,7 +692,7 @@ pub(crate) mod tests {
         let out = f.run(&["multi", "c"], &[s], false);
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
         // The collection's plugins: no "several plugins" notice for them.
-        assert!(out.notices.iter().all(|(_, n)| !n.contains("multiple")), "{:?}", out.notices);
+        assert!(out.multiple_plugins.is_empty(), "{:?}", out.multiple_plugins);
 
         let lines: Vec<String> = f.plugins_txt().lines().map(String::from).collect();
         assert!(lines.contains(&"*One.esp".into()) && lines.contains(&"*Two.esp".into()), "{lines:?}");

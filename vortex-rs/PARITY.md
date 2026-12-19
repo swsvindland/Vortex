@@ -1,77 +1,84 @@
 # Windows release parity
 
 What Vortex RS needs before it can replace Vortex on Windows. Mac and SteamOS come
-after this. Statuses were checked against the code (2026-12-13), not taken from the
-README. **Must** = needed for a first release; **Should** = soon after; **Later** =
-not blocking. Size: S (days), M (a week or two), L (more).
+after this. Statuses were checked against the code (last on 2026-12-18), not taken
+from the README. **Must** = needed for a first release; **Should** = soon after;
+**Later** = not blocking. Size: S (days), M (a week or two), L (more).
 
 ## Fix first: safety
 
-These can lose or damage user files today, so they come before new features.
+These could lose or damage user files, so they came before new features.
 
 | Risk | Where | Status |
 |---|---|---|
 | ~~Deploy backups can lose a file.~~ The next deploy at a target deleted the current file when a backup already existed, and backup records were dropped while their files stayed. | `deploy.rs` | **fixed** 2026-12-13: nothing that isn't ours is deleted or overwritten. Foreign files only move to free backup names (`MoveFileExW` without replace). Unrestorable backups stay tracked. Tests in `deploy.rs` |
-| ~~"Ours" is decided by file size alone.~~ | `deploy.rs` | **fixed**: hard-link identity, or the size and modification time recorded at deploy. Changed files are kept and reported. A mod reinstalled since its deploy is now redeployed (the old check missed it). Older manifests are upgraded on the next deploy. The external changes *dialog* is still missing (feature list) |
-| ~~Installer destinations aren't confined to the mod folder.~~ | `install/pipeline.rs`, `collections/install.rs`, `deploy.rs` | **fixed**: `fsops::confined_rel` guards instruction sources and destinations, patch paths and file overrides. A bad path stops the install, or is skipped with a warning |
-| Hardlink falls back to copying without telling anyone, and the staging folder is fixed under `%APPDATA%`, so a game on another drive is copied in full on every deploy. | `deploy.rs` 301-316 | from the audit |
-| The CLI and the app can run at once and both write `state.json`; the last writer wins and the other's mods look stale on the next deploy. | `vortex-cli/src/main.rs` | from the audit |
-| A corrupt `state.json` means starting empty, and the next deploy then removes every deployed file. No state backups. | `state.rs` 267-276 | from the audit |
-| Purge leaves REDmod's output (`r6/cache/modded`) and `modlist.txt` in place. Upstream's behaviour not checked yet. | `engine.rs` 617-629 | from the audit |
+| ~~"Ours" is decided by file size alone.~~ | `deploy.rs` | **fixed**: hard-link identity, or the size and modification time recorded at deploy. Changed files are kept and reported, and the external changes dialog asks what to do with them |
+| ~~Installer destinations aren't confined to the mod folder.~~ | `install/pipeline.rs`, `collections/install.rs`, `deploy.rs` | **fixed**: `fsops::confined_rel` guards instruction sources and destinations, patch paths and file overrides |
+| ~~Hardlink falls back to copying without telling anyone; the staging folder is fixed under `%APPDATA%`.~~ | `storage.rs`, `deploy.rs` | **fixed** 2026-12-18: staging and download folders per game (`{GAME}`, `{USERDATA}`), "use the suggested path" puts staging on the game's drive, and the deployment method (hard link, symlink, move) is chosen per game with upstream's checks and messages |
+| ~~The CLI and the app can run at once and both write `state.json`.~~ | `state.rs` | **fixed**: a lock on the data folder (`vortex-rs.lock`); the second one refuses to start (the CLI exits with code 2) |
+| ~~A corrupt `state.json` means starting empty, and the next deploy then removes every deployed file.~~ | `backups.rs`, `state.rs` | **fixed**: state backups (startup, daily, before restore), "Restore a backup", "Rebuild from staging folder"; deploy and purge are refused while the mod list can't be read |
+| ~~A collection mod with a very long name hung the install.~~ The staging folder name went past Windows' 255-character limit and the name reservation retried forever. | `collections/install.rs`, `fsops.rs` | **fixed** 2026-12-18 (found by the Gate To Sovngarde dress rehearsal): names are cut to 100 characters before the `-<mod id>-<version>` suffix, and any error other than "already exists" fails that mod |
+| Purge leaves REDmod's output (`r6/cache/modded`) and `modlist.txt` in place. Upstream's behaviour not checked yet. | `engine.rs` | from the audit |
 
 ## Feature checklist
 
 | Area | Feature | Status | Priority | Size |
 |---|---|---|---|---|
-| Games | Cyberpunk 2077 | done | | |
-| | Skyrim Special Edition (first: most used, and available for testing) | partial: detection, installs (basic, FOMOD, SKSE, dinput), deploy to `Data`, plugins, LOOT, collection plugin rules, tools with SKSE as the launcher, INIs and saves per profile, archive invalidation. Missing: INI tweaks from mods, the Saves page, Xbox | Must | L |
-| | Every other game upstream supports (86; Fallout 4, BG3, Stardew, Witcher 3 lead) | missing | Must | L |
+| Games | Cyberpunk 2077 | done, with the installer prompts and the V2077 Settings tab | | |
+| | Skyrim Special Edition | done: detection, installers (basic, FOMOD, SKSE, dinput with its confirmation), deploy to `Data`, plugins and LOOT, collection plugin rules, tools with SKSE as the launcher, INIs and saves per profile, INI tweaks from mods, collections and installers, archive invalidation. Missing: the Saves page, plugin ghosting | Must | M |
+| | The other Bethesda games: Skyrim, Skyrim VR, Enderal, Enderal SE, Fallout 3, New Vegas, Fallout 4, Fallout 4 VR, Oblivion, Nehrim, Morrowind, Starfield | done (one table, `games/bethesda.rs`), with the same plugin, LOOT and profile features as Skyrim SE | Must | |
+| | Games with their own load order: Baldur's Gate 3, Witcher 3, XCOM 2 and War of the Chosen, Code Vein, Bloodstained, Spyro, Conan Exiles, Blade & Sorcery, Flight Simulator, 7 Days to Die | done | Must | |
+| | Stardew Valley (SMAPI), Palworld, Subnautica and Below Zero, Darkest Dungeon, Halo MCC, and 60 more bundled games (`games/generic/table.rs`) | done: detect, install, deploy, setup, tools, store launchers. Basic support only for Dark Souls (DSfix), the Unity Mod Manager games, Goose (BepInEx), DMC5/RE2/RE3 (QuickBMS), Dragon's Dogma (ARCtool), Wolcen (no XML merge); no load order page for Kingdom Come, Pillars II, Bannerlord. Not ported: SMAPI download, config-mod sync, SMAPI.io compatibility, Palworld UE4SS download | Must | M |
 | | Store detection: Steam, GOG, Epic | done | | |
-| | Store detection: Xbox | missing | Should | M |
-| | Per-game staging and download folders, set by the user | missing (fixed, read-only) | Must | M |
-| | Launch: Play button | done: the default launcher or the game (its exe with the game's arguments and store ids, Epic copies of Skyrim through the Epic launcher), "Pending deployment" question, disabled while the game runs. Missing: editing the game's own command line, the Xbox launcher | Must | S |
-| | Tools (script extenders, REDprelauncher…) | done: supported tools found in the game folder after each deploy and purge, default launcher (SKSE), pins, edit dialog, add, delete and restore, running state, deploys refused while the game runs, On Start. Missing: tool icons, the drive scan that finds tools outside the game folder (SSEEdit, Wrye Bash: add them by hand), "Run detached", reordering unpinned tools | Must | S |
+| | Store detection: Xbox (Microsoft Store) | done: the Xbox app's packages (package repository, `MutableLocation`, `.GamingRoot` folders), started through `shell:appsFolder`; ids for the Bethesda games and Flight Simulator. Not yet tried on a real Store install | | |
+| | Per-game staging and download folders, set by the user | done | | |
+| | Launch: Play button | done (Steam `requiresLauncher` with parameters too, the Xbox launcher). Missing: editing the game's own command line | Must | S |
+| | Tools (script extenders, REDprelauncher…) | done: found in the game folder, default launcher, pins, edit, add, remove (a built-in tool is hidden after "Remove {name}?", as upstream LAZ-1764), running state, On Start, collection tools, icons from each tool's exe, "Scan for missing games" for games and tools outside the game folder | | |
 | Mods | Enable, disable, remove, purge | done | | |
-| | Install from file | done | | |
-| | Reinstall, drag-drop, install from the Downloads page | missing | Must | S |
-| | Update checks and installing a newer version | missing | Must | M |
-| | Conflict and rule editor, file overrides UI | missing (rules applied, no UI) | Must | L |
-| | Columns, sort, group; categories; notes | partial | Should | M |
-| | Health check (missing requirements) | missing | Should | M |
+| | Install from file, drag and drop, from the Downloads page; reinstall; variants and "mod exists" replace | done | | |
+| | Update checks and installing a newer version | done | | |
+| | Conflict and rule editor, file overrides | done (upstream's skip-list semantics for overrides) | | |
+| | Mods table: 18 columns to show, resize, sort and group by (kept between runs), filters, multi-select with bulk actions | done (2,000 mods: rows built in about 2 ms, under 1 ms a frame). Missing: per-column filters, the Game, INI edits and load order columns | | |
+| | Categories (from Nexus Mods, Categories dialog), notes, highlights, editable mod details, content types, mod size | done. Missing: the meta-editor, the mod picture, a confirmation before deleting a category | | |
+| | Health Check (missing Nexus Mods requirements) | done: requirements check, hide, 1-click install for Premium. Missing: the file requirements check, DLC requirements | Should | S |
 | Downloads | Parallel, chunked, nxm links | done | | |
-| | Pause and resume across restarts | missing | Must | M |
-| | Delete, install, redownload from the page | missing | Must | S |
-| | Bundled 7-Zip for the formats not handled natively | missing | Should | S |
-| Installers | FOMOD engine and choice replay | done | | |
-| | FOMOD dialog | done: steps, radio and checkbox groups with their rules, Required / Not usable options, images and descriptions, Previous / Next / Finish, Cancel, preset marks; shown for manual installs and for collection mods without recorded choices. Missing: zooming the image, the "Invalid fomod" retry without validation, waiting for the previous collection phase to deploy before asking | Must | S |
-| | Cyberpunk installer prompts | missing (defaults) | Must | S |
-| | C# scripted installers | missing | Should | L |
-| Deployment | Hardlink, purge | done (see safety) | | |
-| | External changes dialog | missing | Must | M |
-| | Symlink / move methods and choosing one | missing | Should | M |
+| | Pause and resume across restarts, the queue | done | | |
+| | Delete, install, redownload from the page | done | | |
+| | 7-Zip for formats not handled natively | partial: zip, 7z and rar are native; other formats use an installed 7-Zip, none is bundled | Should | S |
+| Installers | FOMOD engine and choice replay | done; replay follows upstream's headless executor (recorded options forced usable, Required always, no Recommended defaults) | | |
+| | FOMOD dialog | done, with image zoom, "Invalid fomod" Cancel/Ignore (an XSD subset), and the deploy before a dialog during a collection install | | |
+| | Cyberpunk installer prompts | done (protected paths, unresolvable layout, deprecated core mods, fallback with "Don't ask again"). Its after-install info dialogs show as warnings | | |
+| | C# scripted installers | partial: "Unsafe Mod Detected" with upstream's allow list; scripts that only run the basic install work, others are refused (C# isn't run) | Should | L |
+| | Nested `.fomod` archives, `vortex_override_instructions.json`, password-protected and damaged archives (`queryPassword`, `queryContinue`) | missing | Should | S |
+| Deployment | Hard link, symlink, move; purge | done. A deploy with nothing to change checks 172k files in about 12 s (Windows 11 24H2+ reads file identity by name, without opening files) | | |
+| | External changes dialog | done | | |
 | Profiles | Create, copy, rename, delete, switch | done | | |
-| | Per-profile saves and INIs (Bethesda) | done for Skyrim SE: "Game Settings" and "Save Games" per profile, and the question about a deleted profile's saves. Missing: the other Bethesda games | Must for Bethesda | M |
-| Collections | Install: phases, bundled, replay, patches, overrides, rules, load order | done | | |
+| | Per-profile saves and INIs (Bethesda) | done for every Bethesda game | | |
+| Collections | Install: phases, bundled, replay, patches, overrides, rules, load order, INI tweaks, tools | done. Gate To Sovngarde (1,970 mods) installs in full into a test copy of Skyrim | | |
 | | Install dialogs: added, version mismatch, switch profile, finished | done | | |
 | | Install optional mods afterwards, view failed or optional mods | done | | |
-| | New revision: changelog, and removing mods the new revision dropped | partial (installs; no changelog, no cleanup) | Must | M |
-| | Uninstall a collection | missing | Must | S |
-| | Per-mod instruction overlays | missing | Should | S |
+| | New revision: changelog and removing mods the new revision dropped | done | | |
+| | Uninstall a collection; per-mod instruction overlays | done | | |
 | | Create and upload | missing | Later | L |
-| Load order | Generic load order API and page | missing (Cyberpunk files written, no UI) | Must | M |
-| | Gamebryo plugins and LOOT | partial: plugins page (toggles, flags, index), per-profile plugins.txt, LOOT autosort and Sort now with the masterlist, collection plugin states and rules. Missing: cycle-fix dialog, groups and userlist editors, LOOT messages, ghosting, per-profile LOOT rules, "Enable all" on the multiple-plugins notice | Must for Bethesda | M |
+| Load order | Generic load order API and page | done | | |
+| | Gamebryo plugins and LOOT | done: plugins page, LOOT sort with the masterlist, messages and dirty info, the cycle-fix dialog, rules and groups editors, per-profile LOOT rules, "Enable all" on the multiple-plugins notice, the "changed outside" prompt, auto-enable. Missing: plugin ghosting | Must for Bethesda | S |
 | Nexus | Account and Premium | done | | |
 | | Login: OAuth or a registered app (needs Nexus) | partial (pasted API key) | Must | M |
-| | Endorse, mod hover info, tracking, in-app browsing | missing | Should / Later | S-L |
+| | Endorse, tracking | done | | |
+| | Mod hover info, in-app browsing | missing | Later | M |
 | App | Single instance | done | | |
-| | Settings pages (interface, downloads, mods, workarounds) | partial | Must | M |
-| | Notifications with actions | partial | Should | S |
-| | Signed installer, version resource, icon | missing | Must | M |
-| | Auto-updater | missing | Must | M |
-| | State backups and restore | missing | Must | M |
-| | Crash reports and a support bundle | partial (logs only) | Should | M |
-| | Import an existing Vortex setup (mods, profiles, rules, load orders) | partial (reuses downloads) | Must | L |
-| | Themes, tray, i18n, extension manager | missing | Later | S-L |
+| | Settings pages (Interface, Downloads, Mods, Workarounds, game tabs) | done | | |
+| | Notifications | done: pop-ups with upstream's display times, the notification center (history, grouping, actions, Dismiss All, count badge), "Never show again" with a reset in Settings | | |
+| | Installer, version resource, icon | done (NSIS installer, release workflow). Missing: a code-signing certificate | Must | S |
+| | Auto-updater | done | | |
+| | State backups and restore | done | | |
+| | Crash reports and a support bundle | done | | |
+| | Import from Vortex | done: each game's mods (rules, file overrides, attributes), collections, profiles with their plugin lists, load orders, downloads (used where they are), game folder, tools and deployment method; Vortex's deployment is taken over. Vortex's database is read from a copy and nothing of Vortex's changes. Missing: taking over a move deployment, extension state such as Vortex's LOOT userlist | | |
+| | Import from Mod Organizer 2 and Nexus Mod Manager | done (mods come in disabled, as upstream). Missing: NMM categories | | |
+| | Dashboard | done: upstream's dashlets (set-up ToDo, Get Started, What's New, Latest News, New Files, Tools, Recently Managed, Go Premium), customize, on/off in Settings. Missing: dragging dashlets | | |
+| | Themes, tray, start-up, open-folder actions | done: classic, compact and contrast themes, custom themes with an editor, tray icon, start minimized, run at start-up, the Mods "Open" menu and "Open Archive". Missing: theme margins and CSS | | |
+| | Translations | partial: upstream's lookup, plurals and a language setting; about 150 strings go through it, English only | Later | M |
+| | Extension manager | missing (games are built in) | Later | L |
 
 ## Scope of v1
 
@@ -82,21 +89,13 @@ load order, Gamebryo plugins and LOOT are release blockers.
 
 ## Suggested order
 
-1. ~~The deploy and install safety fixes~~ (done). Next, the remaining safety rows:
-   staging folder made configurable, with a same-drive check; state backups; one
-   writer for `state.json`.
-2. Multi-game framework: the game extension surface (setup hook, tools, mod types,
-   store launch, required files), with the game picker listing every supported
-   game.
-3. Skyrim SE: ~~game support, Gamebryo plugins, LOOT sorting, the plugins page~~
-   ~~the FOMOD dialog~~, ~~SKSE as the launcher and the tools~~, ~~INIs and saves
-   per profile~~ and ~~archive invalidation~~ (done, see the rows above for what is left).
-4. Skyrim collections end to end: ~~plugin states and rules from the collection~~
-   (done). Next: run a real Skyrim collection and fix what it turns up.
-5. Mod lifecycle: update checks, reinstall, conflict and rule editors, external
-   changes dialog.
-6. Collection follow-ups: revision update with changelog and cleanup, uninstall.
-7. Downloads: persistent queue, pause and resume, page actions, bundled 7-Zip.
-8. The rest of the Bethesda set (Fallout 4, Fallout NV, Oblivion, Starfield), then
-   the other games by usage.
-9. Release plumbing: installer, signing, auto-updater, crash reports. Import from Vortex.
+1. ~~Safety fixes~~ (done).
+2. ~~Multi-game framework and every bundled game~~ (done, see the basic-support list).
+3. ~~Skyrim SE and the Bethesda set~~ (done; left: Saves page, ghosting).
+4. Skyrim collections end to end: the dress rehearsal installs Gate To Sovngarde in
+   full. Next: install it on a real game and play it.
+5. ~~Mod lifecycle, collection follow-ups, downloads~~ (done).
+6. ~~The Mods page, import from Vortex / MO2 / NMM, the app shell~~ (done).
+   Left: the Saves page, plugin ghosting, translations of the remaining pages.
+7. Release: a code-signing certificate, Nexus login (OAuth needs Nexus), then the
+   remaining installer gaps (nested `.fomod`, override instructions, passwords).

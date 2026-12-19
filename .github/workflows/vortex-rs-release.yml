@@ -1,0 +1,135 @@
+name: Vortex RS release
+
+# Builds the Vortex RS installer and publishes it as a GitHub release when a
+# vortex-rs-v<version> tag is pushed. The tag must match the workspace version
+# in vortex-rs/Cargo.toml; a pre-release version (0.3.0-beta.1) makes a
+# pre-release, which only the Beta update channel offers.
+#
+# The release carries vortex-rs-setup-<version>.exe, its .sha256 (the updater
+# refuses an installer that doesn't match it) and the PDBs for crash reports.
+# The release notes are the tag's message (git tag -a), and the What's New
+# dialog shows them.
+#
+# Signing happens only when the VORTEX_RS_SIGN_PFX_BASE64 secret (and
+# VORTEX_RS_SIGN_PASSWORD) is set; otherwise the installer is unsigned.
+#
+# The release is created with GITHUB_TOKEN, so it does not trigger the
+# workflows that run on `release: published` (Discord, winget, Linear...),
+# which are for Vortex itself.
+#
+# Run it by hand (workflow_dispatch) to build the installer as an artifact
+# without releasing anything.
+
+on:
+  push:
+    tags: ["vortex-rs-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vortex-rs-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: vortex-rs
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Read the version
+        id: version
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object { $_.name -eq 'vortex-app' }).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "vortex-rs-v$version") {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match the version in Cargo.toml ($version)"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$([string]($version -match '-').ToLower())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            vortex-rs/target
+          key: vortex-rs-release-${{ runner.os }}-${{ hashFiles('vortex-rs/Cargo.lock') }}
+          restore-keys: vortex-rs-release-${{ runner.os }}-
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build the installer
+        env:
+          VORTEX_RS_SIGN_PFX_BASE64: ${{ secrets.VORTEX_RS_SIGN_PFX_BASE64 }}
+          VORTEX_RS_SIGN_PASSWORD: ${{ secrets.VORTEX_RS_SIGN_PASSWORD }}
+        run: |
+          if ($env:VORTEX_RS_SIGN_PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'vortex-rs-sign.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:VORTEX_RS_SIGN_PFX_BASE64))
+            $env:VORTEX_RS_SIGN_PFX = $pfx
+          }
+          try {
+            ./scripts/build-installer.ps1 -FetchNsis
+          } finally {
+            if ($env:VORTEX_RS_SIGN_PFX) { Remove-Item -LiteralPath $env:VORTEX_RS_SIGN_PFX -Force -ErrorAction SilentlyContinue }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vortex-rs-${{ steps.version.outputs.version }}
+          path: |
+            vortex-rs/target/dist/vortex-rs-setup-*.exe
+            vortex-rs/target/dist/vortex-rs-setup-*.exe.sha256
+            vortex-rs/target/dist/vortex-rs-*-symbols.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: vortex-rs-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # The annotated tag itself (its message is the release notes).
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          (cd dist && sha256sum --check vortex-rs-setup-*.exe.sha256)
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" dist/* \
+            --verify-tag \
+            --title "Vortex RS $VERSION" \
+            --notes-from-tag \
+            "${flags[@]}"

@@ -2,10 +2,10 @@
 //! REDmod order (the parts of `load_order.ts` / `load_order.types.ts` that
 //! turn a load order into redMod's modlist).
 //!
-//! Upstream keeps both orders in Vortex's state and writes the files when
-//! they change. The port has no load order state, so it reads the order back
-//! from the files it wrote before (or from a collection) and writes them
-//! again after every deployment.
+//! Both orders are on the load order API (`load_orders.rs`), which keeps them
+//! per profile like upstream. Deployments between a collection's install
+//! phases don't sync them: those write the files from the collection's
+//! order or the files written before, as here.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -29,7 +29,7 @@ pub(crate) const ARCHIVE_LOAD_ORDER_ID: &str = "cyberpunk2077-archive";
 
 /// The game reads this from `archive/pc/mod`: listed archives load first, in
 /// order, then the rest.
-const ARCHIVE_MODLIST_FILENAME: &str = "modlist.txt";
+pub(crate) const ARCHIVE_MODLIST_FILENAME: &str = "modlist.txt";
 
 /// redMod and the game only read modlists with Windows line endings.
 pub(crate) const WINDOWS_LINE_ENDING: &str = "\r\n";
@@ -54,7 +54,7 @@ pub(crate) fn write_file_atomically(path: &Path, id: u128, contents: &str) -> Re
 }
 
 /// Non-empty lines of a modlist; `Ok(None)` when there is no file.
-fn read_lines(path: &Path, trim: bool) -> std::io::Result<Option<Vec<String>>> {
+pub(crate) fn read_lines(path: &Path, trim: bool) -> std::io::Result<Option<Vec<String>>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(
             contents
@@ -221,7 +221,7 @@ pub(crate) fn mod_list_for(order: &[String]) -> Option<&[String]> {
 }
 
 /// `archiveFileNamesIn`.
-fn archive_file_names_in(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn archive_file_names_in(dir: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -300,10 +300,9 @@ pub(crate) fn deployed_redmods(mods: &[DeployedMod]) -> Vec<DeployedRedmod> {
 fn has_info_json(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|entries| {
         entries.filter_map(Result::ok).any(|entry| {
+            // Move deployment leaves `info.json.vortex_lnk` while the file is in the game.
             entry.path().is_file()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
+                && crate::deploy::staged_name(&entry.file_name().to_string_lossy())
                     .eq_ignore_ascii_case(REDMOD_INFO_FILENAME)
         })
     })

@@ -232,6 +232,18 @@ pub fn analyze(c: &CollectionJson) -> CollectionReport {
         );
     }
 
+    // The curator's tools, added to the game's tools after the install.
+    if !c.tools.is_empty() {
+        add(
+            Severity::Info,
+            format!(
+                "{} the curator set up (added to the game's tools): {}",
+                plural(c.tools.len(), "tool", "tools"),
+                c.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
+
     // Everything else in the manifest is read by nothing.
     for (key, value) in &c.extra {
         let empty = match value {
@@ -244,15 +256,6 @@ pub fn analyze(c: &CollectionJson) -> CollectionReport {
             continue;
         }
         let text = match (key.as_str(), value) {
-            ("tools", Value::Array(tools)) => format!(
-                "Tools the curator set up ({}) are ignored: {}",
-                tools.len(),
-                tools
-                    .iter()
-                    .map(|t| t.get("name").and_then(Value::as_str).unwrap_or("?").to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
             (k, Value::Array(a)) => format!("\"{k}\" ({} entries) is ignored", a.len()),
             (k, _) => format!("\"{k}\" is ignored"),
         };
@@ -363,14 +366,17 @@ impl Engine {
     /// Fetch a collection's manifest (no mods) and describe it. An install of
     /// the same revision afterwards reuses the download.
     pub async fn inspect_collection(self: &Arc<Self>, input: &str) -> Result<CollectionReport> {
-        let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
         if !self.nexus.has_api_key() {
             bail!("Log in to Nexus Mods first (Settings → Nexus Mods), collection downloads need it");
         }
         let (domain, slug, revision) = parse_collection_reference(input)?;
-        if domain != game.nexus_domain() {
-            bail!("This collection is for \"{domain}\", but {} is the managed game", game.name());
-        }
+        // Inspecting needs no game folder, so any supported game will do,
+        // managed or not.
+        let game = match self.game() {
+            Some(g) if g.nexus_domain() == domain => g,
+            _ => crate::games::by_nexus_domain(&domain)
+                .ok_or_else(|| anyhow!("This collection is for \"{domain}\", a game Vortex RS doesn't support yet"))?,
+        };
         let (meta, folder, _) = self.fetch_collection(game.id(), &slug, revision).await?;
         let manifest = folder.join("collection.json");
         let collection: CollectionJson = serde_json::from_slice(
@@ -427,8 +433,8 @@ mod tests {
         assert!(has(Severity::Attention, "install instructions"), "{r}");
         assert!(has(Severity::Unsupported, "provides (1)"), "{r}");
         assert!(has(Severity::Info, "Load order: main (1 entry, 1 archive)"), "{r}");
-        assert!(has(Severity::Unsupported, "Tools the curator set up (1) are ignored: REDprelauncher"), "{r}");
+        assert!(has(Severity::Info, "1 tool the curator set up (added to the game's tools): REDprelauncher"), "{r}");
         assert!(has(Severity::Info, "recommends installing into a new profile"), "{r}");
-        assert_eq!(r.unsupported().count(), 2, "{r}");
+        assert_eq!(r.unsupported().count(), 1, "{r}");
     }
 }

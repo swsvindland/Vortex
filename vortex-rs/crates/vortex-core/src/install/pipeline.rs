@@ -25,6 +25,9 @@ pub struct InstallRequest<'a> {
     pub unattended: bool,
     /// The FOMOD installer dialog, for installs a user can answer.
     pub prompt: Option<&'a dyn FomodPrompt>,
+    /// The mod's id on Nexus Mods, when known (upstream `modReference.repo.modId`:
+    /// the C# script allow list goes by it).
+    pub nexus_mod_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -39,7 +42,11 @@ pub struct InstallOutcome {
 
 /// All installers for a game, sorted by priority (lowest first).
 pub fn installers_for(game: &dyn GameSupport) -> Vec<Arc<dyn Installer>> {
-    let mut all: Vec<Arc<dyn Installer>> = vec![super::fomod::FomodInstaller::new(), Arc::new(FallbackInstaller)];
+    let mut all: Vec<Arc<dyn Installer>> = vec![
+        super::fomod::FomodInstaller::new(),
+        Arc::new(super::csharp::CSharpScriptInstaller),
+        Arc::new(FallbackInstaller),
+    ];
     all.extend(game.installers());
     all.sort_by_key(|i| i.priority());
     all
@@ -60,6 +67,11 @@ pub fn list_files(root: &Path) -> Vec<String> {
     out
 }
 
+/// The archive could not be unpacked (upstream `ArchiveBrokenError`).
+#[derive(Debug, thiserror::Error)]
+#[error("the archive is damaged")]
+pub struct ArchiveBroken;
+
 pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
     fs::create_dir_all(req.staging_root)?;
     let extract_dir = req.staging_root.join(format!("{}.extract", req.folder));
@@ -72,7 +84,7 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
             // Already-unpacked content (collection "bundled" folders): link it in.
             link_tree(req.archive, &extract_dir)?;
         } else {
-            crate::archive::extract(req.archive, &extract_dir)?;
+            crate::archive::extract(req.archive, &extract_dir).context(ArchiveBroken)?;
             unwrap_nested_archive(&extract_dir)?;
         }
         let files = list_files(&extract_dir);
@@ -81,6 +93,12 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
         }
 
         let archive_name = req.archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // Upstream names the mod in its warning by the archive, without extension.
+        let shown_name = match req.archive.is_dir() {
+            true => archive_name.clone(),
+            false => req.archive.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        };
+        super::csharp::confirm(&files, req.game.id(), req.nexus_mod_id, &shown_name, req.prompt)?;
         let ctx = InstallContext {
             game_id: req.game.id(),
             game_dir: req.game_dir,
@@ -112,6 +130,9 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
                 (installer.id().to_string(), instr)
             }
         };
+        if let Some(prompt) = req.prompt {
+            confirm_mod_type(req.game, &instructions, prompt, req.mod_name)?;
+        }
 
         let mut outcome = apply(&extract_dir, &building, &instructions)?;
         outcome.installer = installer_id;
@@ -137,6 +158,32 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
     fs::rename(&building, &final_dir).with_context(|| format!("finalizing {}", final_dir.display()))?;
     outcome.folder = req.folder.to_string();
     Ok(outcome)
+}
+
+/// Upstream's `determineModType` runs the game's mod type tests on the
+/// instructions, and the "Engine Injector" test (`modtype-dinput`) asks
+/// before a mod puts `dinput8.dll` next to the game: "Confirm mod
+/// installation". Cancel stops the install. (Upstream means to: since its
+/// tests became `async`, `determineModType` swallows the rejection and
+/// installs the mod with the default type.)
+fn confirm_mod_type(
+    game: &dyn GameSupport,
+    instructions: &[Instruction],
+    prompt: &dyn FomodPrompt,
+    mod_name: &str,
+) -> Result<()> {
+    // A failing install is not asked about. Upstream runs the tests even
+    // when the installer sets a type (which wins afterwards).
+    if instructions.iter().any(|i| matches!(i, Instruction::Error { fatal: true, .. })) {
+        return Ok(());
+    }
+    let mut types = game.mod_types();
+    types.sort_by_key(|t| t.priority);
+    let tested = types.into_iter().find(|t| t.test.is_some_and(|test| test(instructions)));
+    if tested.is_some_and(|t| t.id == games::gamebryo::ENGINE_INJECTOR) {
+        games::gamebryo::confirm_dll_mod(prompt, mod_name)?;
+    }
+    Ok(())
 }
 
 /// Mirror `src` into `dst` with hardlinks (copies when linking fails).
@@ -218,6 +265,7 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
         }
     }
     let mut outcome = InstallOutcome::default();
+    let mut ini_edits = Vec::new();
     for i in instructions {
         match i {
             Instruction::Copy { source, destination } => {
@@ -260,7 +308,17 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
                 }
                 outcome.warnings.push(message.clone());
             }
+            Instruction::IniEdit { destination, section, key, value } => ini_edits.push(crate::ini_tweaks::IniEdit {
+                destination: destination.clone(),
+                section: section.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            }),
         }
+    }
+    // Upstream `processIniEdits`: the edits become tweaks of the mod, on.
+    for tweak in crate::ini_tweaks::write_installer_tweaks(dest, &ini_edits)? {
+        crate::ini_tweaks::set_enabled(&mut outcome.attributes, &tweak, true);
     }
     Ok(outcome)
 }
@@ -309,5 +367,79 @@ mod tests {
         let out = apply(&extract, &dest, &good).unwrap();
         assert_eq!(out.file_count, 1);
         assert_eq!(fs::read_to_string(dest.join("archive/pc/a.txt")).unwrap(), "a");
+    }
+
+    /// Clicks one button on every question and remembers the titles.
+    struct Click(&'static str, std::sync::Mutex<Vec<String>>);
+
+    impl FomodPrompt for Click {
+        fn ask(&self, _: &str, _: super::super::fomod::FomodDialog) -> Option<super::super::FomodChoices> {
+            None
+        }
+        fn question(&self, _: &str, question: super::super::Question) -> Option<usize> {
+            self.1.lock().unwrap().push(question.title.clone());
+            question.buttons.iter().position(|b| b == self.0)
+        }
+    }
+
+    /// Install a folder holding `files` for `game_id`, answering with `prompt`.
+    fn install_files(game_id: &str, files: &[&str], prompt: Option<&dyn FomodPrompt>) -> Result<InstallOutcome> {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("My Mod-123-1-0");
+        for f in files {
+            let p = src.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, f).unwrap();
+        }
+        let game = crate::games::by_id(game_id).unwrap();
+        let game_dir = tmp.path().join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        let req = InstallRequest {
+            archive: &src,
+            game: game.as_ref(),
+            game_dir: &game_dir,
+            staging_root: &tmp.path().join("staging"),
+            folder: "m",
+            mod_name: "My Mod",
+            choices: None,
+            file_list: None,
+            unattended: false,
+            prompt,
+            nexus_mod_id: None,
+        };
+        install(&req)
+    }
+
+    #[test]
+    fn dll_mods_ask_first() {
+        let files = ["dinput8.dll", "Data/a.esp"];
+        let cancel = Click("Cancel", Default::default());
+        let err = install_files("skyrimse", &files, Some(&cancel)).unwrap_err();
+        assert!(super::super::Cancelled::caused(&err), "{err:#}");
+        assert_eq!(*cancel.1.lock().unwrap(), ["Confirm mod installation"]);
+
+        let ok = Click("Continue", Default::default());
+        assert_eq!(install_files("skyrimse", &files, Some(&ok)).unwrap().mod_type, "dinput");
+        assert_eq!(install_files("skyrimse", &files, None).unwrap().mod_type, "dinput");
+        // Ordinary mods ask nothing.
+        install_files("skyrimse", &["a.esp"], Some(&ok)).unwrap();
+        assert_eq!(ok.1.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn csharp_scripts_ask_first() {
+        let files = ["fomod/script.cs", "a.esp"];
+        let cancel = Click(super::super::csharp::CANCEL, Default::default());
+        let err = install_files("skyrimse", &files, Some(&cancel)).unwrap_err();
+        assert!(super::super::Cancelled::caused(&err), "{err:#}");
+        assert_eq!(*cancel.1.lock().unwrap(), ["Unsafe Mod Detected"]);
+
+        // Other games install it like any archive.
+        let anyway = Click(super::super::csharp::INSTALL_ANYWAY, Default::default());
+        let out = install_files("skyrimse", &files, Some(&anyway)).unwrap();
+        assert_eq!(out.installer, "gamebryo-basic");
+        // New Vegas would run the script, which Vortex RS can't.
+        let err = install_files("falloutnv", &files, Some(&anyway)).unwrap_err();
+        assert!(format!("{err:#}").contains("C# script"), "{err:#}");
     }
 }

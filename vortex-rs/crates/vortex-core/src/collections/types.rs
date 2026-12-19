@@ -32,8 +32,39 @@ pub struct CollectionJson {
     /// Bethesda games: the curator's LOOT userlist rules for those plugins.
     #[serde(default)]
     pub plugin_rules: Option<PluginRules>,
+    /// Tools the curator set up to run from the dashboard (upstream
+    /// `collections/tools.ts`). One that doesn't parse is left out.
+    #[serde(default, deserialize_with = "lenient_tools")]
+    pub tools: Vec<CollectionTool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// `ICollectionTool`: a tool as a collection carries it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CollectionTool {
+    pub name: String,
+    /// The executable, relative to the game folder when inside it.
+    pub exe: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    pub detach: Option<bool>,
+    pub shell: Option<bool>,
+    /// `hide`, `hide_recover`, `close`, or nothing.
+    pub on_start: Option<String>,
+}
+
+fn lenient_tools<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CollectionTool>, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<CollectionTool>(item).ok())
+            .filter(|t| !t.name.trim().is_empty() && !t.exe.trim().is_empty())
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// `ICollectionGamebryo.plugins[]` (`collections/util/gameSupport/gamebryo.tsx`).

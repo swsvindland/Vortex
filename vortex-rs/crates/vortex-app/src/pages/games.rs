@@ -14,7 +14,10 @@ use crate::widgets::{label_value, panel, pill};
 impl MainView {
     pub fn render_games(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette();
+        // "Scan for missing games" (`pages/scan.rs`).
+        let scan = self.render_scan_button(cx);
         let current = self.engine.snapshot().game.clone();
+        let import = self.render_import_action(cx);
         let games: Vec<(String, String)> = vortex_core::games::all().iter().map(|g| (g.id().to_string(), g.name().to_string())).collect();
 
         let cards = games.into_iter().map(|(id, name)| {
@@ -47,6 +50,7 @@ impl MainView {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap_2()
                         .pt_2()
                         .when(managed.is_none(), |d| {
@@ -70,8 +74,19 @@ impl MainView {
                                 Button::new(SharedString::from(format!("open-{id}")))
                                     .small()
                                     .ghost()
-                                    .label("Open")
+                                    .label(crate::i18n::t("Open Game Folder"))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&dir, cx))),
+                            )
+                        })
+                        // Upstream's "Open Mod Folder": the game's staging folder.
+                        .when(managed.is_some(), |d| {
+                            let staging = self.engine.paths.staging(&id);
+                            d.child(
+                                Button::new(SharedString::from(format!("open-mods-{id}")))
+                                    .small()
+                                    .ghost()
+                                    .label(crate::i18n::t("Open Mod Folder"))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&staging, cx))),
                             )
                         }),
                 )
@@ -81,7 +96,7 @@ impl MainView {
             .size_full()
             .flex()
             .flex_col()
-            .child(page_header("gamepad-2", "Games", "Games Vortex RS can manage. More are ported from Vortex over time.", div()))
+            .child(page_header("gamepad-2", "Games", "Games Vortex RS can manage. More are ported from Vortex over time.", div().flex().flex_row().gap_2().child(import).child(scan)))
             .child(page_body("games-body").child(div().flex().flex_row().flex_wrap().gap_3().children(cards)))
             .into_any_element()
     }

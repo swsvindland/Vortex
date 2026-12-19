@@ -194,6 +194,9 @@ pub(crate) struct Env<'a> {
     /// Folder the tree's paths are relative to. Upstream reads from the
     /// extraction folder even for unwrapped mods; this includes the wrapper.
     pub source_dir: PathBuf,
+    /// Who answers the installers' questions (`ui.dialogs.ts`); `None`
+    /// when no one can, and upstream's default answer is taken.
+    pub prompt: Option<&'a dyn crate::install::FomodPrompt>,
 }
 
 impl Env<'_> {
@@ -348,47 +351,43 @@ pub(crate) fn with_source_prefix(instruction: Instruction, prefix: &str) -> Inst
 // Decisions (`ui.dialogs.ts`)
 //
 
-/// `InstallDecision`, reduced to what callers branch on.
+/// `InstallDecision`, reduced to what callers branch on. Upstream's
+/// "UserAlwaysProceeds" is [`InstallDecision::Proceed`] here. The questions
+/// are in [`super::dialogs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallDecision {
     Proceed,
-    /// Only a user can choose this, and no dialog exists yet.
-    #[allow(dead_code)]
+    ProceedAndRemember,
     Cancel,
-}
-
-/// `promptUserToInstallOrCancel` and the dialogs built on it. No dialog
-/// exists in the port, so every install takes upstream's default answer
-/// ("Yes, Install To Staging Anyway"), attended or not.
-pub(crate) fn install_or_cancel(installer: InstallerType, dialog_title: &str) -> InstallDecision {
-    tracing::info!("{installer}: \"{dialog_title}\" - proceeding with the default answer");
-    InstallDecision::Proceed
 }
 
 /// `promptToFallbackOrFailOnUnresolvableLayout` + `useFallbackOrFail`.
 pub(crate) fn fallback_or_fail_on_unresolvable_layout(
+    env: &Env,
     installer: InstallerType,
-    tree: &FileTree,
 ) -> Result<Vec<Instruction>> {
-    tracing::error!("{installer}: unresolvable layout, can't install automatically");
-    // TODO(prompt): "Can't Figure Out How To Install This Mod!" (promptUserOnUnresolvableLayout)
-    let decision = install_or_cancel(installer, "Can't Figure Out How To Install This Mod!");
-    use_fallback_or_fail(installer, tree, decision)
+    let decision = super::dialogs::on_unresolvable_layout(env, installer, &all_files(env.tree));
+    use_fallback_or_fail(env, installer, decision)
 }
 
-/// `useFallbackOrFail`: cancel rejects, anything else installs every file as-is.
+/// `useFallbackOrFail`: cancel rejects, anything else installs every file
+/// as-is. "Don't Ask Again" turns the fallback question off, whichever
+/// question it answered (as upstream).
 pub(crate) fn use_fallback_or_fail(
+    env: &Env,
     installer: InstallerType,
-    tree: &FileTree,
     decision: InstallDecision,
 ) -> Result<Vec<Instruction>> {
-    match decision {
-        InstallDecision::Cancel => anyhow::bail!("{installer}: user chose to cancel installation"),
-        InstallDecision::Proceed => {
-            tracing::info!("{installer}: using fallback layout to install everything");
-            Ok(fallback_layout(tree))
-        }
+    if decision == InstallDecision::Cancel {
+        anyhow::bail!("{installer}: user chose to cancel installation");
     }
+    if decision == InstallDecision::ProceedAndRemember
+        && let Some(prompt) = env.prompt
+    {
+        prompt.set_flag(super::dialogs::FALLBACK_INSTALL_ANYWAYS, true);
+    }
+    tracing::info!("{installer}: using fallback layout to install everything");
+    Ok(fallback_layout(env.tree))
 }
 
 /// `fallbackLayout`: every file, where it is.
@@ -398,21 +397,22 @@ pub(crate) fn fallback_layout(tree: &FileTree) -> Vec<Instruction> {
 
 /// `promptBeforeContinuingWithProtectedInstructions`: `None` when canceled.
 pub(crate) fn confirm_protected_instructions(
+    env: &Env,
     installer: InstallerType,
     protected_paths: &[&str],
     instructions: Instructions,
 ) -> Option<Instructions> {
-    let affected: Vec<&str> = instructions
+    let affected: Vec<String> = instructions
         .instructions
         .iter()
         .filter_map(destination_of)
         .filter(|d| protected_paths.contains(d))
+        .map(String::from)
         .collect();
     tracing::info!("{installer}: mod writes to protected paths: {affected:?}");
-    // TODO(prompt): "Mod Contains Protected Paths" (promptUserOnProtectedPaths)
-    match install_or_cancel(installer, "Mod Contains Protected Paths") {
+    match super::dialogs::on_protected_paths(env, &affected) {
         InstallDecision::Cancel => None,
-        InstallDecision::Proceed => Some(instructions),
+        InstallDecision::Proceed | InstallDecision::ProceedAndRemember => Some(instructions),
     }
 }
 

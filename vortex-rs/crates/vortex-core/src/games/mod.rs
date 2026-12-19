@@ -1,9 +1,25 @@
 //! Game support (port of upstream game extensions, `registerGame` + friends).
 
+pub mod bethesda;
+pub mod baldursgate3;
+pub mod bladeandsorcery;
+pub mod bloodstained;
+pub mod codevein;
+pub mod conanexiles;
 pub mod cyberpunk2077;
 pub mod gamebryo;
+pub mod generic;
+pub mod microsoftflightsimulator;
+pub mod modtypes;
+pub mod pak_prefix;
+pub mod sevendaystodie;
 pub mod skyrimse;
+pub mod stardewvalley;
+pub mod starfield;
+pub mod spyro;
 pub mod tools;
+pub mod witcher3;
+pub mod xcom2;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +72,10 @@ pub struct DeployContext<'a> {
     /// Where the game's plugin list lives, instead of the folder under
     /// `%LOCALAPPDATA%` (tests).
     pub plugin_list_dir: Option<&'a Path>,
+    /// The profile's load orders by id, read back from the game and written
+    /// by this deploy (`GameSupport::load_orders`); `None` when this deploy
+    /// didn't sync them (between collection install phases).
+    pub load_orders: Option<&'a crate::load_order::StoredOrders>,
 }
 
 impl<'a> DeployContext<'a> {
@@ -71,6 +91,7 @@ impl<'a> DeployContext<'a> {
             plugin_setups: &[],
             sort_plugins: false,
             plugin_list_dir: None,
+            load_orders: None,
         }
     }
 }
@@ -92,6 +113,13 @@ pub struct PostDeploy {
     pub warnings: Vec<String>,
     /// Things to tell the user (upstream notifications).
     pub notices: Vec<(crate::engine::Level, String)>,
+    /// Mods with several new plugins, none of them enabled: the mod's name
+    /// and those plugins (upstream's "contains multiple plugins" notice).
+    pub multiple_plugins: Vec<(String, Vec<String>)>,
+    /// What LOOT said about the plugins, when it sorted them.
+    pub loot_info: Option<std::collections::BTreeMap<String, gamebryo::loot::PluginInfo>>,
+    /// The cycle that stopped LOOT's sort.
+    pub loot_cycle: Option<gamebryo::loot::Cycle>,
 }
 
 pub trait GameSupport: Send + Sync {
@@ -101,6 +129,17 @@ pub trait GameSupport: Send + Sync {
     /// Nexus Mods domain, e.g. `cyberpunk2077`.
     fn nexus_domain(&self) -> &'static str;
     fn store_ids(&self) -> StoreIds;
+    /// Where the stores say the game is installed (upstream `queryArgs` /
+    /// `queryPath`). Games with several ids per store or a registry entry
+    /// (the Bethesda games) look in their own order.
+    fn discover(&self) -> Option<crate::gamestore::GameInstall> {
+        crate::gamestore::discover(&self.store_ids()).or_else(|| crate::gamestore::xbox::discover(self.xbox()))
+    }
+    /// The game's Xbox package, for games upstream finds and starts through
+    /// the Xbox app (`MS_ID`, `launcher: "xbox"`).
+    fn xbox(&self) -> Option<crate::gamestore::XboxId> {
+        None
+    }
     /// Files (relative to the game folder) that must exist for a folder to be this game.
     fn required_files(&self) -> &'static [&'static str];
     /// Main executable, relative to the game folder.
@@ -157,8 +196,80 @@ pub trait GameSupport: Send + Sync {
     /// extension's `getGameVersion`, else the executable's version). For
     /// Cyberpunk both read the executable's product version.
     fn installed_version(&self, game_dir: &Path) -> Option<String> {
-        exe_product_version(&game_dir.join(self.executable()))
+        exe_product_version(&self.executable_in(game_dir))
     }
+    /// The executable in an installed copy (upstream `executable(discoveryPath)`:
+    /// some games pick it by what is installed, such as a store's own build).
+    fn executable_in(&self, game_dir: &Path) -> PathBuf {
+        game_dir.join(self.executable())
+    }
+    /// Where mods of the default type deploy (upstream `queryModPath`). Some
+    /// games keep mods outside the game folder, under Documents or AppData.
+    fn mod_dir(&self, game_dir: &Path) -> PathBuf {
+        match self.mod_path() {
+            "" => game_dir.to_path_buf(),
+            p => game_dir.join(p),
+        }
+    }
+    /// Prepare the game for modding when it becomes the managed game
+    /// (upstream `setup`: mod folders, config files). Returns what to tell
+    /// the user.
+    fn setup(&self, _game_dir: &Path) -> Result<Vec<(crate::engine::Level, String)>> {
+        Ok(Vec::new())
+    }
+    /// Hook run after a purge removed the deployed files.
+    fn after_purge(&self, _ctx: &PurgeContext) -> Result<PostDeploy> {
+        Ok(PostDeploy::default())
+    }
+    /// False for mod types whose mods are not deployed (upstream: a mod type
+    /// without a path, such as Unity Mod Manager, which runs from staging).
+    fn deploys(&self, _mod_type: &str) -> bool {
+        true
+    }
+    /// The folder each mod of this type gets inside the type's target, for
+    /// games that don't merge mods (upstream `mergeMods: false`, or a
+    /// function of the mod). `None` merges mods into the target.
+    fn mod_subdir(&self, _mod_type: &str, _mod_id: &str) -> Option<String> {
+        None
+    }
+    /// Symlink deployment can be used (upstream `details.supportsSymlinks`,
+    /// `compatible.symlinks`). Bethesda games are excluded in `deploy.rs`
+    /// as upstream's symlink activator does.
+    fn supports_symlinks(&self) -> bool {
+        true
+    }
+    /// Move deployment can be used (upstream `details.supportsMoveActivator`).
+    fn supports_move_deployment(&self) -> bool {
+        true
+    }
+    /// The game's load orders (upstream `registerLoadOrder`, and the older
+    /// `registerLoadOrderPage`): a Load Order page shows them.
+    fn load_orders(&self) -> Vec<Arc<dyn crate::load_order::LoadOrderProvider>> {
+        Vec::new()
+    }
+    /// The folder a mod deploys into below its type's root, for games that
+    /// give every mod its own folder (upstream `mergeMods` as a function:
+    /// load order prefixes). `orders` are the profile's load orders.
+    fn mod_folder(&self, _mod: &crate::state::ModEntry, _orders: &crate::load_order::StoredOrders) -> Option<String> {
+        None
+    }
+}
+
+/// Where a mod's files deploy: its type's target, plus the mod's own folder
+/// for games that keep mods apart.
+pub fn mod_deploy_root(game: &dyn GameSupport, mod_type: &str, mod_id: &str, game_dir: &Path) -> PathBuf {
+    let root = mod_type_target(game, mod_type, game_dir);
+    match game.mod_subdir(mod_type, mod_id) {
+        Some(sub) if !sub.is_empty() => root.join(sub),
+        _ => root,
+    }
+}
+
+/// Context passed to `GameSupport::after_purge`.
+pub struct PurgeContext<'a> {
+    pub game_dir: &'a Path,
+    /// Vortex RS's own folder for this game (`<data>/<game>`); its mods are in `mods`.
+    pub game_data: &'a Path,
 }
 
 /// The product version in a Windows executable's version resource, as
@@ -183,7 +294,25 @@ pub fn exe_product_version(path: &Path) -> Option<String> {
 
 /// All supported games.
 pub fn all() -> Vec<Arc<dyn GameSupport>> {
-    vec![Arc::new(cyberpunk2077::Cyberpunk2077), Arc::new(skyrimse::SkyrimSE)]
+    let mut games: Vec<Arc<dyn GameSupport>> = vec![
+        Arc::new(cyberpunk2077::Cyberpunk2077),
+        Arc::new(skyrimse::SkyrimSE),
+        Arc::new(baldursgate3::BaldursGate3),
+        Arc::new(codevein::game()),
+        Arc::new(bloodstained::game()),
+        Arc::new(spyro::game()),
+        Arc::new(witcher3::Witcher3),
+        Arc::new(xcom2::Xcom2(xcom2::Edition::Xcom2)),
+        Arc::new(xcom2::Xcom2(xcom2::Edition::WarOfTheChosen)),
+        Arc::new(conanexiles::ConanExiles),
+        Arc::new(bladeandsorcery::BladeAndSorcery),
+        Arc::new(microsoftflightsimulator::FlightSimulator),
+        Arc::new(sevendaystodie::SevenDaysToDie),
+    ];
+    // After Skyrim SE and Fallout 4: Skyrim VR and Fallout 4 VR share their Nexus domains.
+    games.extend(bethesda::all());
+    games.extend(generic::all());
+    games
 }
 
 pub fn by_id(id: &str) -> Option<Arc<dyn GameSupport>> {
@@ -214,10 +343,7 @@ pub fn in_game_dir(game_dir: &Path, relative: &[&str]) -> Vec<(String, PathBuf)>
 
 /// Where mods of the default type deploy.
 pub fn mod_root(game: &dyn GameSupport, game_dir: &Path) -> PathBuf {
-    match game.mod_path() {
-        "" => game_dir.to_path_buf(),
-        p => game_dir.join(p),
-    }
+    game.mod_dir(game_dir)
 }
 
 /// Deployment root for `mod_type` (falls back to the default type's root).

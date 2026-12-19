@@ -3,59 +3,64 @@
 A Rust port of the [Vortex](https://github.com/Nexus-Mods/Vortex) mod manager, with a
 native [GPUI](https://www.gpui.rs) interface. The goal is the same app, minus the
 freezes: all work runs on background threads, and the UI only reads a snapshot of
-state, so installing a 600-mod collection never blocks scrolling or clicking.
+state, so installing a 2,000-mod collection never blocks scrolling or clicking.
 
-Status: early. Supported today:
+Status: nearing parity with Vortex on Windows. [PARITY.md](PARITY.md) is the full
+checklist for the first (Windows) release. Supported today:
 
-- **Game:** Cyberpunk 2077 (Steam, GOG, Epic, or a folder you choose), with a port of
-  the Cyberpunk extension's installer pipeline (CET, redscript, RED4ext, TweakXL,
-  ArchiveXL, REDmod, INI/Reshade, presets and the rest, 28 installers in upstream's
-  order), the archive `modlist.txt`, and the REDmod deploy (`redMod.exe`, run once at
-  the end of a collection install rather than after every phase).
-- **Game (early):** Skyrim Special Edition: found through Steam, GOG or Epic. Mods
-  install into `Data` (wrapper folders and `Data/` are stripped as upstream does, plus
-  FOMOD, SKSE and `dinput8.dll` mods to the game folder). A Plugins page lists the load
-  order with toggles, and LOOT (the same library Vortex uses, with its masterlist)
-  sorts after each deploy or on "Sort now". Each profile has its own `plugins.txt`. A
-  collection's plugin states and LOOT rules are applied at the end of its install
-  ("Skip plugin rules" in the install dialog leaves the rules out).
+- **Games:** every game Vortex bundles. Cyberpunk 2077 has a port of its extension's
+  installer pipeline (28 installers in upstream's order, its install prompts, the
+  V2077 Settings tab, the archive `modlist.txt` and the REDmod deploy). The Bethesda
+  games (Skyrim, Skyrim SE and VR, Enderal, Fallout 3, New Vegas, Fallout 4 and VR,
+  Oblivion, Nehrim, Morrowind, Starfield) have plugins and LOOT, INIs and saves per
+  profile, and INI tweaks. Baldur's Gate 3, Witcher 3, XCOM 2 and the other games with
+  their own load order have a Load Order page. Stardew Valley (with SMAPI) and about
+  65 more games are ported from Vortex's bundled game extensions. Steam, GOG and Epic
+  copies are found by themselves.
 - **Nexus Mods:** API key login, mod and collection downloads (Premium: automatic;
-  free accounts: one click per file on the website, like Vortex).
-- **Collections:** full install (phases, bundled mods, FOMOD choices, file lists,
-  patches, file overrides, rules, load order, including the archive and REDmod orders
-  upstream writes in `fbLoadOrders`). `vortex-cli inspect <url>` downloads a collection
-  without installing it and lists what it asks for that the port handles, what needs
-  you, and what it doesn't support. Adding a collection opens Vortex's install
-  dialogs: instructions and the profile to install into, a warning when your game
-  version differs from the curator's, and at the end the optional and failed mods.
-- **Profiles:** per game, like Vortex's: each has its own enabled mods and load order
-  files, and mods are installed once and shared. For Skyrim a profile can also have
-  its own game settings (the INIs in My Games) and its own save games. As in Vortex,
-  deploying sets the save folder and archive invalidation in the INIs, and purging puts
-  the user's own INIs back. A collection can go into a new
-  profile, the current one, or another one without switching to it
-  (`vortex-cli install --profile auto|new|current` for the CLI).
-- **Mods:** hardlink deployment, enable/disable, remove, purge. Files changed outside
-  Vortex RS are never deleted or overwritten. They are left in place, or moved aside
-  under a `.vortex_backup.<n>` name, and reported.
+  free accounts: one click per file on the website, like Vortex), update checks.
+- **Collections:** full install (phases, bundled mods, FOMOD choices replayed as
+  Vortex does, file lists, patches, file overrides, rules, load orders, plugin rules,
+  INI tweaks, tools), Vortex's install dialogs, optional and failed mods, revision
+  updates with their changelog, uninstall. Gate To Sovngarde (1,970 mods) installs in
+  full. `vortex-cli inspect <url>` lists what a collection asks for;
+  `vortex-cli rehearse <url>` downloads it and runs every installer into a scratch
+  folder; `vortex-cli install-local <folder>` installs an unpacked collection without
+  the site, for tests.
+- **Mods:** install from file, drag and drop or the Downloads page, reinstall,
+  variants, updates, enable/disable, remove, the conflict and rule editors, file
+  overrides. Deployment by hard link, symlink or move, chosen per game, with staging
+  and download folders you set per game. Files changed outside Vortex RS go through
+  the external changes dialog.
+- **Installers:** FOMOD with Vortex's dialog (images you can zoom, presets, "Invalid
+  fomod" Cancel/Ignore). Installers ask before risky installs as Vortex does: C#
+  script and DLL-injector warnings, Cyberpunk's prompts.
+- **Bethesda plugins:** LOOT sorting (the same library Vortex uses, with its
+  masterlist) with messages, dirty-plugin info, cycle fixes, custom rules and groups
+  (optionally per profile).
+- **Profiles:** per game, like Vortex's: each has its own enabled mods and load order,
+  and for Bethesda games its own INIs and saves.
+- **Tools:** the game's tools (SKSE as the default launcher when found), pinned above
+  Play, edited, added by hand. Play asks before starting when changes are not applied.
+- **The app:** Settings tabs as Vortex's, notifications with buttons, state backups
+  and restore, crash reports and a support bundle, an auto-updater, an installer.
 - **Reuse:** matching archives in Vortex's own download folder are used instead of
   downloading them again.
 
-- **FOMOD installers:** a mod installed by hand, or a collection mod the curator
-  recorded no choices for, opens the installer dialog (steps, options with images and
-  descriptions, Previous / Next / Finish), as in Vortex. Collections with recorded
-  choices install without asking.
-- **Tools:** a Tools page like Vortex's lists the game's tools (for Skyrim: SKSE,
-  FNIS, BodySlide, Creation Kit, SSEEdit, Wrye Bash), found in the game folder after
-  each deploy. SKSE becomes the default launcher when found, so Play starts the game
-  through it. Tools can be pinned above Play, edited (program, arguments, folder,
-  environment, hide or close Vortex RS on start), deleted, or added by hand. Play asks
-  before starting when changes are not applied yet, and deploys refuse while the game
-  runs.
+- **Mods page:** columns you choose, resize, sort and group; categories (from Nexus
+  Mods, with a Categories dialog); notes and highlights; endorse and track; a Health
+  Check that suggests missing requirements.
+- **Coming from Vortex?** Games → Import from Vortex… brings over each game's mods,
+  profiles, load orders and downloads, and takes over what Vortex has deployed.
+  Vortex itself isn't changed. Mod Organizer 2 and Nexus Mod Manager imports are in
+  Settings → Interface → Import and on the Mods page. `vortex-cli import-scan` shows
+  what an import would bring.
+- **App shell:** Vortex's dashboard dashlets, a notification center, themes with an
+  editor, a tray icon, start minimized or at start-up, Xbox (Microsoft Store) games,
+  "Scan for missing games", tool icons.
 
-Not yet: the other installer prompts (such as the dll safety question), the other games
-Vortex supports, and per-profile game saves and settings.
-[PARITY.md](PARITY.md) is the full checklist for the first (Windows) release.
+Not yet: the Saves page, plugin ghosting, translations beyond English, creating and
+uploading collections, Nexus Mods login by OAuth.
 
 See [UPSTREAM.md](UPSTREAM.md) for how this maps to the TypeScript code and how it is
 kept in step with upstream.
@@ -84,13 +89,20 @@ Linux needs the usual GPUI dependencies (Vulkan, Wayland or X11 and xkbcommon
 development packages).
 
 `vortex-rs --page mods` (or `collections`, `profiles`, `downloads`, `dashboard`,
-`games`, `settings`) opens on that page. With `VORTEX_RS_DATA` pointing at a scratch folder
-whose `settings.json` sets `game_paths.cyberpunk2077` to a fake game folder (one file,
-`bin/x64/Cyberpunk2077.exe`), the app can be exercised without touching a real install.
-For a Bethesda game also set `VORTEX_RS_GAME_LOCAL` to a scratch folder: it stands in
-for the game's folder under `%LOCALAPPDATA%`, where `plugins.txt` lives. The fake game
-folder needs a real executable (a copy of the game's), because LOOT's masterlist
-checks its version.
+`games`, `settings`, `plugins`, `tools`) opens on that page. To try things without
+touching a real install, point these at scratch folders:
+
+- `VORTEX_RS_DATA`: the data folder. Its `settings.json` can set `active_game` and
+  `game_paths.<game>` to a fake game folder (the game's required files; for Bethesda
+  games a copy of the real executable, because LOOT's masterlist checks its version).
+- `VORTEX_RS_GAME_LOCAL`: the game's folder under `%LOCALAPPDATA%`, where
+  `plugins.txt` lives.
+- `VORTEX_RS_MY_GAMES`: `Documents\My Games`, where the Bethesda INIs and saves live.
+- `VORTEX_RS_USER_HOME`: a fake user folder for the games that keep mods in
+  Documents or AppData.
+- `VORTEX_RS_VORTEX_DATA`, `VORTEX_RS_MO_INSTANCES`, `VORTEX_RS_NMM_ROOT`: where the import
+  looks for Vortex's data, Mod Organizer's instances and NMM's settings.
+
 Debug builds also take `--demo added|mismatch|optional|failed|done`, which shows a
 made-up collection install so its dialogs can be looked at without Nexus Mods, and
 `--install <archive>`, which installs a local archive as Install From File does (for
@@ -108,5 +120,6 @@ example a FOMOD, to see its installer dialog).
 
 `%APPDATA%\vortex-rs` (Windows), `~/.local/share/vortex-rs` (Linux),
 `~/Library/Application Support/vortex-rs` (macOS). Set `VORTEX_RS_DATA` to use another
-folder. Mods are staged in `<data>/<game>/mods` and hardlinked into the game folder, so
-staging and the game should be on the same drive (it falls back to copying).
+folder. Mods are staged in `<data>/<game>/mods` by default; Settings → Mods sets the
+staging folder per game. Hard links need staging and the game on the same drive:
+"use the suggested path" puts it there.

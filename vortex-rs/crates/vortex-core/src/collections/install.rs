@@ -30,7 +30,7 @@ use crate::games::GameSupport;
 use crate::install::pipeline::{InstallRequest, install};
 use crate::nexus::nxm::parse_collection_reference;
 use crate::profiles::ProfileTarget;
-use crate::state::{CollectionEntry, DownloadEntry, DownloadOrigin, ModEntry, ModRule, NexusRef, RuleKind};
+use crate::state::{CollectionEntry, DownloadEntry, DownloadIndex, DownloadOrigin, ModEntry, ModRule, NexusRef, RuleKind};
 
 const REVISION_QUERY: &str = r#"
 query collectionRevision($slug: String!, $viewAdultContent: Boolean, $revision: Int) {
@@ -120,9 +120,40 @@ struct Ctx {
     premium: bool,
     /// Profile the members are enabled in (maybe not the active one).
     profile: String,
+    /// The profile is the active one: phases are deployed as they finish.
+    deploys: bool,
+    /// Members were installed since the last deploy.
+    undeployed: AtomicBool,
+    /// Held while [`Ctx::deploy_before_dialog`] deploys, so another dialog
+    /// waits for it (only install threads take it, never async tasks).
+    dialog_deploy: parking_lot::Mutex<()>,
 }
 
 impl Ctx {
+    /// Upstream `awaitNextPhaseDeployment`, before a FOMOD dialog shows:
+    /// deploy the mods installed so far, so the installer's conditions see
+    /// their files. Runs on the install's own thread, which waits.
+    fn deploy_before_dialog(&self) {
+        let _turn = self.dialog_deploy.lock();
+        if !self.deploys || !self.undeployed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (done, wait) = std::sync::mpsc::channel();
+        let engine = self.engine.clone();
+        self.view(|v| v.stage = InstallStage::Deploying);
+        tracing::info!(collection = self.slug, "deploying before an installer dialog");
+        rt.spawn(async move {
+            let _ = done.send(engine.deploy_with(false).await);
+        });
+        match wait.recv() {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("deploy before the installer dialog failed: {e:#}"),
+            Err(_) => {}
+        }
+        self.view(|v| v.stage = InstallStage::Installing);
+    }
+
     fn view<R>(&self, f: impl FnOnce(&mut CollectionInstall) -> R) -> Option<R> {
         self.engine.mutate(|s| s.installs.iter_mut().find(|i| i.slug == self.slug).map(f))
     }
@@ -377,10 +408,11 @@ impl Engine {
         premium: bool,
     ) -> Result<()> {
         // Fail before downloading gigabytes if deploying would be refused.
-        let theirs: usize = crate::games::deployment_roots(game.as_ref(), &game_dir)
-            .iter()
-            .map(|d| crate::deploy::vortex_deployed_files(d))
-            .sum();
+        // Files an import took over from Vortex are ours.
+        let theirs = crate::deploy::vortex_deployed_not_adopted(
+            &crate::games::deployment_roots(game.as_ref(), &game_dir),
+            &self.paths.deployment_manifest(game.id()),
+        );
         if theirs > 0 {
             bail!(
                 "Vortex has {theirs} files deployed in {}. Purge them in Vortex first (Mods → Purge), \
@@ -442,13 +474,14 @@ impl Engine {
         let manifest_path = collection_folder.join("collection.json");
         if !manifest_path.is_file() {
             let tag = format!("collection:{slug}:{rev_no}");
-            let existing = self
-                .snapshot()
-                .downloads
-                .files
-                .values()
-                .find(|d| d.name.as_deref() == Some(tag.as_str()) && d.path.is_file())
-                .map(|d| d.path.clone());
+            // `inspect` fetches collections of games that aren't managed:
+            // their downloads go to that game's own index.
+            let managed = self.snapshot().game.as_ref().is_some_and(|g| g.id == game_id);
+            let find = |idx: &DownloadIndex| {
+                idx.files.values().find(|d| d.name.as_deref() == Some(tag.as_str()) && d.path.is_file()).map(|d| d.path.clone())
+            };
+            let existing =
+                if managed { find(&self.snapshot().downloads) } else { find(&DownloadIndex::load(&self.paths, game_id)) };
             let archive = match existing {
                 Some(p) => p,
                 None => {
@@ -474,10 +507,17 @@ impl Engine {
                         nexus: None,
                         origin: DownloadOrigin::Own,
                         finished_at: Utc::now(),
-                        name: Some(tag),
+                        name: Some(tag.clone()),
                         version: Some(rev_no.to_string()),
                     };
-                    self.finish_active_download(&dl_id, Some(entry));
+                    if managed {
+                        self.finish_active_download(&dl_id, Some(entry));
+                    } else {
+                        self.finish_active_download(&dl_id, None);
+                        let mut idx = DownloadIndex::load(&self.paths, game_id);
+                        idx.files.insert(entry.id.clone(), entry);
+                        idx.save(&self.paths, game_id).context("saving the download index")?;
+                    }
                     done.path
                 }
             };
@@ -537,6 +577,18 @@ impl Engine {
         let optional = collection.mods.len() - required;
         let skip_plugin_rules =
             self.snapshot().installs.iter().find(|i| i.slug == slug).is_some_and(|i| i.skip_plugin_rules);
+        // A new revision replaces the old one: its unpacked folder goes.
+        let replaced = self
+            .snapshot()
+            .game_state
+            .collections
+            .get(&slug)
+            .map(|c| c.folder.clone())
+            .filter(|f| *f != folder_name && !f.is_empty() && !f.contains(['/', '\\']) && f != "..");
+        if let Some(old) = replaced {
+            let dir = self.paths.staging(game.id()).join(old);
+            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(dir)).await;
+        }
         self.mutate_persisted(|s| {
             if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
                 v.members = views;
@@ -568,6 +620,15 @@ impl Engine {
             );
         });
 
+        // The collection's INI tweaks are all on (upstream `genEnableIniTweaks`,
+        // which drops their "(optional)." prefix first): they are baked into
+        // the game's INIs by every deploy while its mods are enabled.
+        let tweaks_folder = collection_folder.clone();
+        let tweaks = tokio::task::spawn_blocking(move || crate::ini_tweaks::refresh(&tweaks_folder)).await.unwrap_or_default();
+        if !tweaks.is_empty() {
+            tracing::info!(collection = slug, "INI tweaks: {}", tweaks.join(", "));
+        }
+
         let ctx = Arc::new(Ctx {
             engine: self.clone(),
             game: game.clone(),
@@ -579,11 +640,14 @@ impl Engine {
             plans: parking_lot::Mutex::new(plans),
             premium,
             profile: profile.clone(),
+            // Mods go into an inactive profile without being deployed: they are
+            // deployed when that profile is switched to. (Switching is refused
+            // while a collection installs, so this holds for the whole install.)
+            deploys: self.snapshot().game_state.active_profile == profile,
+            undeployed: AtomicBool::new(false),
+            dialog_deploy: parking_lot::Mutex::new(()),
         });
-        // Mods go into an inactive profile without being deployed: they are
-        // deployed when that profile is switched to. (Switching is refused
-        // while a collection installs, so this holds for the whole install.)
-        let deploys = self.snapshot().game_state.active_profile == profile;
+        let deploys = ctx.deploys;
 
         // 4. What do we already have?
         prepare(&ctx, include_optional).await?;
@@ -689,6 +753,7 @@ impl Engine {
                 }
             }
             if installed_this_phase > 0 && deploys {
+                ctx.undeployed.store(false, Ordering::Release);
                 ctx.view(|v| v.stage = InstallStage::Deploying);
                 self.deploy_with(false).await.with_context(|| format!("deploying phase {phase}"))?;
                 ctx.view(|v| v.stage = InstallStage::Installing);
@@ -710,6 +775,17 @@ impl Engine {
                 }
             });
         }
+        // Games with a load order: the collection's orders (upstream's
+        // collection parser sets them) apply at the profile's next full
+        // deploy, which matches them with what the game has and writes them.
+        if let Some(order) = collection.load_orders()
+            && !game.load_orders().is_empty()
+        {
+            let dir = self.paths.profile_dir(game.id(), &profile);
+            if let Err(e) = crate::load_order::engine::store_collection_orders(game.as_ref(), &dir, &order) {
+                tracing::warn!("storing the collection's load order: {e:#}");
+            }
+        }
         let deployed_files = if deploys {
             ctx.view(|v| v.stage = InstallStage::Deploying);
             let summary = self.deploy_now().await?;
@@ -719,6 +795,8 @@ impl Engine {
         } else {
             None
         };
+        // The curator's tools (after the deploy: a mod may bring them).
+        self.set_up_collection_tools(&collection.tools);
         let failed: Vec<String> = ctx
             .plans
             .lock()
@@ -793,6 +871,7 @@ fn member_views(collection: &CollectionJson) -> Vec<MemberView> {
             progress: None,
             mod_id: None,
             reused: None,
+            instructions: m.instructions.clone().filter(|t| !t.trim().is_empty()),
         })
         .collect()
 }
@@ -959,7 +1038,7 @@ async fn prepare(ctx: &Arc<Ctx>, include_optional: bool) -> Result<()> {
     Ok(())
 }
 
-fn find_installed<'a>(mods: &'a BTreeMap<String, ModEntry>, spec: &CollectionMod, slug: &str) -> Option<&'a ModEntry> {
+pub(crate) fn find_installed<'a>(mods: &'a BTreeMap<String, ModEntry>, spec: &CollectionMod, slug: &str) -> Option<&'a ModEntry> {
     let spec_hash = spec.spec_hash();
     mods.values().find(|m| {
         if m.mod_type == "collection" {
@@ -1077,40 +1156,32 @@ async fn finish_download(
 ) -> Result<(PathBuf, Option<String>, u64, u64)> {
     let engine = ctx.engine.clone();
     ctx.set_status(i, MemberStatus::Downloading, None);
-    let (dl_id, progress) = engine.register_active_download(name, Some(&ctx.slug));
-    ctx.view(|v| v.members[i].progress = Some(progress.clone()));
-    let dest = engine.paths.downloads(ctx.game.id());
-    let result = engine.downloader.download(&urls, &dest, Some(name), progress).await;
-    let finished = match result {
-        Ok(f) => f,
-        Err(e) => {
-            engine.finish_active_download(&dl_id, None);
-            ctx.view(|v| v.members[i].progress = None);
-            return Err(e);
-        }
+    // Through the download queue: an interrupted download continues where
+    // it stopped the next time the collection installs.
+    let source = match &nexus {
+        Some(n) => crate::state::DownloadSource::Nexus { domain: n.domain.clone(), mod_id: n.mod_id, file_id: n.file_id },
+        None => crate::state::DownloadSource::Direct { urls: urls.clone() },
     };
-    let path = finished.path.clone();
-    let md5 = tokio::task::spawn_blocking(move || crate::archive::md5_file(&path)).await??;
+    let id = engine.enqueue_download(crate::download_queue::DownloadRequest {
+        name: name.to_string(),
+        source,
+        file_name_hint: Some(name.to_string()),
+        version: spec.version.clone(),
+        collection: Some(ctx.slug.clone()),
+        then: crate::state::AfterDownload::Keep,
+    })?;
+    let progress = engine.begin_fetch(&id).ok_or_else(|| anyhow!("{name} is already being downloaded"))?;
+    ctx.view(|v| v.members[i].progress = Some(progress.clone()));
+    let result = engine.fetch(ctx.game.id(), &id, &urls, &progress).await;
+    ctx.view(|v| v.members[i].progress = None);
+    let entry = result?;
+    let md5 = entry.md5.clone().unwrap_or_default();
     if let Some(expected) = &spec.source.md5 {
         if !expected.eq_ignore_ascii_case(&md5) && spec.source.update_policy == UpdatePolicy::Exact {
             tracing::warn!(member = spec.name, "downloaded archive md5 differs from the collection's");
         }
     }
-    let entry = DownloadEntry {
-        id: dl_id.clone(),
-        file_name: finished.path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-        path: finished.path.clone(),
-        size: finished.size,
-        md5: Some(md5.clone()),
-        nexus,
-        origin: DownloadOrigin::Own,
-        finished_at: Utc::now(),
-        name: Some(name.to_string()),
-        version: spec.version.clone(),
-    };
-    engine.finish_active_download(&dl_id, Some(entry));
-    ctx.view(|v| v.members[i].progress = None);
-    Ok((finished.path, Some(md5), finished.size, file_id))
+    Ok((entry.path, Some(md5), entry.size, file_id))
 }
 
 async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
@@ -1121,10 +1192,24 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let plan = ctx.plans.lock()[i].clone();
     let spec = plan.spec.clone();
     let payload = plan.payload.clone().ok_or_else(|| anyhow!("no archive"))?;
+    // The curator's instructions for this mod show while it installs and
+    // stay until closed (upstream `withInstructions`: the overlay).
+    if let Some(text) = spec.instructions.as_deref().filter(|t| !t.trim().is_empty()) {
+        engine.show_overlay(super::manage::Overlay {
+            id: format!("install-instructions-{}", spec.source.tag.as_deref().unwrap_or(&spec.name)),
+            title: spec.name.clone(),
+            text: text.to_string(),
+            collection: Some(ctx.slug.clone()),
+        });
+    }
     let staging_root = engine.paths.staging(ctx.game.id());
+    let short_name = crate::fsops::shorten_name(&spec.name, crate::fsops::MAX_FOLDER_NAME);
     let wanted = match spec.nexus_ids() {
-        Some((m, _)) => format!("{}-{}-{}", spec.name, m, spec.version.clone().unwrap_or_default()),
-        None => spec.name.clone(),
+        Some((m, _)) => format!(
+            "{short_name}-{m}-{}",
+            crate::fsops::shorten_name(spec.version.as_deref().unwrap_or_default(), 40)
+        ),
+        None => short_name,
     };
     // Reserve a folder name atomically so parallel installs can't collide.
     fs::create_dir_all(&staging_root)?;
@@ -1134,8 +1219,16 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
         let mut n = 1;
         loop {
             let name = if n == 1 { base.clone() } else { format!("{base} ({n})") };
-            if !taken.contains(&name) && fs::create_dir(staging_root.join(&name)).is_ok() {
-                break name;
+            if !taken.contains(&name) {
+                match fs::create_dir(staging_root.join(&name)) {
+                    Ok(()) => break name,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    // Anything else fails the same way for every suffix.
+                    Err(e) => {
+                        return Err(anyhow::Error::new(e)
+                            .context(format!("creating the staging folder {}", staging_root.join(&name).display())));
+                    }
+                }
             }
             n += 1;
         }
@@ -1147,8 +1240,10 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let collection_folder = ctx.collection_folder.clone();
     let spec2 = spec.clone();
     let folder2 = folder.clone();
-    // A member without recorded choices asks, as upstream's does.
-    let prompt = engine.fomod_prompt();
+    // A member without recorded choices asks, as upstream's does, after
+    // deploying what the collection installed so far.
+    let ctx2 = ctx.clone();
+    let prompt = engine.install_prompt_with(move || ctx2.deploy_before_dialog());
     let outcome = tokio::task::spawn_blocking(move || -> Result<crate::install::pipeline::InstallOutcome> {
         let source = match &payload {
             Payload::Archive(p) | Payload::BundledDir(p) => p.clone(),
@@ -1163,7 +1258,8 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
             choices: spec2.choices.as_ref(),
             file_list: spec2.hashes.as_deref(),
             unattended: true,
-            prompt: Some(prompt.as_ref()),
+            prompt: prompt.as_deref(),
+            nexus_mod_id: spec2.nexus_ids().map(|(m, _)| m),
         };
         let mut outcome = install(&req)?;
         if let Some(patches) = spec2.patches.as_ref().filter(|p| !p.is_empty()) {
@@ -1235,6 +1331,7 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
         s.game_state.mods.insert(folder.clone(), entry);
         s.game_state.set_enabled_in(&ctx.profile, &folder, true);
     });
+    ctx.undeployed.store(true, Ordering::Release);
     Ok(folder)
 }
 
@@ -1259,7 +1356,7 @@ fn relativize_overrides(overrides: &[String], mod_root: &Path) -> Vec<String> {
 }
 
 /// Apply BSDIFF40 patches recorded by the collection. Returns warnings.
-fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap<String, String>) -> Vec<String> {
+pub(super) fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap<String, String>) -> Vec<String> {
     let mut warnings = Vec::new();
     for (rel, expected_crc) in patches {
         // Patch paths come from the collection: never patch outside the mod.
@@ -1419,6 +1516,60 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().all(|w| w.contains("outside the mod")), "{warnings:?}");
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+    }
+
+    /// Upstream `awaitNextPhaseDeployment`: before a FOMOD dialog, what the
+    /// collection installed since the last deploy is deployed, once.
+    #[test]
+    fn deploys_before_an_installer_dialog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let game_dir = tmp.path().join("game");
+        write(&game_dir.join("bin/x64/Cyberpunk2077.exe"), b"exe");
+        let paths = AppPaths { root: root.clone() };
+        let mut settings =
+            Settings { active_game: Some("cyberpunk2077".into()), reuse_vortex_downloads: false, ..Default::default() };
+        settings.game_paths.insert("cyberpunk2077".into(), game_dir.clone());
+        fs::create_dir_all(&root).unwrap();
+        settings.save(&paths).unwrap();
+        let engine = Engine::with_paths(paths.clone()).unwrap();
+        assert_eq!(engine.game_dir().as_deref(), Some(game_dir.as_path()), "must never touch the real game");
+
+        let profile = engine.snapshot().game_state.active_profile.clone();
+        write(&paths.staging("cyberpunk2077").join("m/archive/pc/mod/m.archive"), b"M");
+        engine.mutate_persisted(|s| {
+            s.game_state.mods.insert("m".into(), ModEntry::new_for_test("m"));
+            s.game_state.set_enabled_in(&profile, "m", true);
+        });
+        let ctx = Arc::new(Ctx {
+            engine: engine.clone(),
+            game: engine.game().unwrap(),
+            game_dir: game_dir.clone(),
+            domain: "cyberpunk2077".into(),
+            slug: "test".into(),
+            collection_folder: tmp.path().join("collection"),
+            cancel: Arc::new(AtomicBool::new(false)),
+            plans: parking_lot::Mutex::new(Vec::new()),
+            premium: false,
+            profile,
+            deploys: true,
+            undeployed: AtomicBool::new(false),
+            dialog_deploy: parking_lot::Mutex::new(()),
+        });
+        // As the FOMOD installer calls it: on the install's blocking thread.
+        let before_dialog = |ctx: Arc<Ctx>| {
+            engine.block_on(async move { tokio::task::spawn_blocking(move || ctx.deploy_before_dialog()).await.unwrap() })
+        };
+        let deployed = game_dir.join("archive/pc/mod/m.archive");
+
+        // Nothing installed since the last deploy: nothing to do.
+        before_dialog(ctx.clone());
+        assert!(!deployed.exists());
+
+        ctx.undeployed.store(true, Ordering::Release);
+        before_dialog(ctx.clone());
+        assert_eq!(fs::read(&deployed).unwrap(), b"M");
+        assert!(!ctx.undeployed.load(Ordering::Acquire));
     }
 
     /// A whole collection, offline: bundled mods across phases, a hash-list
@@ -1626,6 +1777,68 @@ mod tests {
         engine.block_on(async move { e.switch_profile_async(crate::state::DEFAULT_PROFILE_ID).await }).unwrap();
         assert_eq!(enabled_names(), ["Mod A", "Mod G"]);
         assert!(deployed("a.archive") && deployed("g.archive") && !deployed("b.archive"));
+    }
+
+    /// A collection's named load order goes through the game's load order
+    /// ("Archives" for Cyberpunk): stored for the profile, written by the
+    /// final deploy, and on the load order page.
+    #[test]
+    fn a_collection_load_order_applies_through_the_load_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let game_dir = tmp.path().join("game");
+        write(&game_dir.join("bin/x64/Cyberpunk2077.exe"), b"exe");
+        let paths = AppPaths { root: root.clone() };
+        let mut settings =
+            Settings { active_game: Some("cyberpunk2077".into()), reuse_vortex_downloads: false, ..Default::default() };
+        settings.game_paths.insert("cyberpunk2077".into(), game_dir.clone());
+        fs::create_dir_all(&root).unwrap();
+        settings.save(&paths).unwrap();
+        let engine = Engine::with_paths(paths.clone()).unwrap();
+        assert_eq!(engine.game_dir().as_deref(), Some(game_dir.as_path()), "must never touch the real game");
+
+        let folder_name = "collection-ordered-rev1".to_string();
+        let cfolder = paths.staging("cyberpunk2077").join(&folder_name);
+        for archive in ["a.archive", "b.archive"] {
+            write(&cfolder.join(format!("bundled/Mod A/archive/pc/mod/{archive}")), archive.as_bytes());
+        }
+        let manifest = json!({
+            "info": { "author": "tester", "name": "ordered", "domainName": "cyberpunk2077" },
+            "mods": [ { "name": "Mod A", "version": "1", "domainName": "cyberpunk2077",
+                        "source": { "type": "bundle", "fileExpression": "Mod A", "tag": "ordered" } } ],
+            "loadOrder": [],
+            "fbLoadOrders": [ { "id": "cyberpunk2077-archive", "entries": [ { "id": "b.archive" }, { "id": "a.archive" } ] } ]
+        });
+        write(&cfolder.join("collection.json"), serde_json::to_vec_pretty(&manifest).unwrap().as_slice());
+        let meta = CollectionMeta {
+            slug: "ordered".into(),
+            revision: 1,
+            name: "ordered".into(),
+            author: "tester".into(),
+            summary: None,
+            tile_image: None,
+        };
+        let profile = engine.snapshot().game_state.active_profile.clone();
+        let (e, game, dir) = (engine.clone(), engine.game().unwrap(), game_dir.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        engine
+            .block_on(async move {
+                e.install_from_folder(game, dir, "cyberpunk2077".into(), meta, cfolder, folder_name, false, cancel, true, profile)
+                    .await
+            })
+            .unwrap();
+
+        let modlist = fs::read_to_string(game_dir.join("archive/pc/mod/modlist.txt")).unwrap();
+        assert_eq!(modlist, "b.archive\r\na.archive");
+        let profile_dir = paths.profile_dir("cyberpunk2077", crate::state::DEFAULT_PROFILE_ID);
+        let stored = crate::load_order::read_stored(&profile_dir).unwrap();
+        let archives = &stored["cyberpunk2077-archive"];
+        assert_eq!(archives.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["b.archive", "a.archive"]);
+        assert!(archives.iter().all(|e| e.mod_id.is_some()), "linked to the mod that deployed them");
+        assert!(!crate::load_order::engine::pending_path(&profile_dir).exists(), "applied once");
+        let s = engine.snapshot();
+        let view = s.load_orders.as_ref().expect("the page's orders");
+        assert_eq!(view.orders.iter().map(|o| o.tab.as_str()).collect::<Vec<_>>(), ["Archives", "REDmods"]);
     }
 
     #[test]

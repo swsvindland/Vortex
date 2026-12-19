@@ -123,6 +123,8 @@ impl Engine {
         };
         let (old_settings, _) = features(&previous);
         let (new_settings, new_saves) = features(id);
+        let loot_rules = |pid: &str| self.snapshot().game_state.profiles.get(pid).is_some_and(|p| p.local_loot_rules);
+        let (old_rules, new_rules) = (loot_rules(&previous), loot_rules(id));
         let local = self.local_settings(game.as_ref());
         // Upstream refuses profiles with their own settings until the game
         // has run once and written its INIs.
@@ -153,14 +155,22 @@ impl Engine {
                 .await?
                 .context("swapping the profiles' load order files")?;
         }
+        if game.loot().is_some() {
+            // Profiles with their own LOOT rules (upstream `swapUserlistForProfile`).
+            self.swap_loot_rules(game.id(), (&previous, old_rules), (id, new_rules))
+                .context("swapping the profiles' LOOT rules")?;
+            // The new profile's plugin list is Vortex RS's own.
+            self.remember_plugin_list();
+        }
         if let Some((settings, my_games, backup)) = local {
             let leaving = old_settings.then(|| self.paths.profile_dir(game.id(), &previous));
             let entering = new_settings.then(|| self.paths.profile_dir(game.id(), id));
             let applied = crate::game_settings::applied_settings(&settings, id, new_saves);
+            let tweaks = self.ini_tweaks_for_bake(&settings.file_names());
             tokio::task::spawn_blocking(move || {
                 crate::game_settings::swap_settings(&settings, &my_games, &backup, leaving.as_deref(), entering.as_deref())
                     .context("failed to swap game settings file")?;
-                crate::game_settings::bake(&settings, &my_games, &applied).context("Failed to bake settings files")
+                crate::game_settings::bake_with_tweaks(&settings, &my_games, &tweaks, &applied).context("Failed to bake settings files")
             })
             .await??;
         }
@@ -200,7 +210,8 @@ impl Engine {
             && let Some((settings, my_games, _)) = self.local_settings(game.as_ref())
         {
             let applied = crate::game_settings::applied_settings(&settings, id, local_saves);
-            crate::game_settings::bake(&settings, &my_games, &applied).context("Failed to bake settings files")?;
+            let tweaks = self.ini_tweaks_for_bake(&settings.file_names());
+            crate::game_settings::bake_with_tweaks(&settings, &my_games, &tweaks, &applied).context("Failed to bake settings files")?;
         }
         Ok(())
     }
@@ -215,7 +226,9 @@ impl Engine {
             (s.game_state.active_profile.clone(), s.game_state.active_profile().is_some_and(|p| p.local_saves))
         };
         let applied = crate::game_settings::applied_settings(&settings, &id, saves);
-        tokio::task::spawn_blocking(move || crate::game_settings::bake(&settings, &my_games, &applied)).await?
+        // The enabled mods' and collections' INI tweaks (upstream `ini_prep`).
+        let tweaks = self.ini_tweaks_for_bake(&settings.file_names());
+        tokio::task::spawn_blocking(move || crate::game_settings::bake_with_tweaks(&settings, &my_games, &tweaks, &applied)).await?
     }
 
     /// Put the user's own INIs back (upstream `purgeChanges`, on purge).
@@ -232,11 +245,11 @@ impl Engine {
         let Some(game) = self.game() else { return };
         let Some(game_dir) = self.game_dir() else { return };
         let store = self.snapshot().game.as_ref().and_then(|g| g.store.clone());
-        let Some((prefix, extension)) = game.game_settings(store.as_ref()).and_then(|s| s.archives) else { return };
+        let Some(invalidation) = game.game_settings(store.as_ref()).and_then(|s| s.invalidation) else { return };
         let data = game_dir.join(game.mod_path());
         let this = self.clone();
         self.spawn(async move {
-            match tokio::task::spawn_blocking(move || crate::game_settings::backdate_archives(&data, prefix, extension)).await? {
+            match tokio::task::spawn_blocking(move || crate::game_settings::backdate_archives(&data, &invalidation)).await? {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("Updated timestamps on {n} archive files for game {}", game.id()),
                 Err(e) => this.notify(Level::Error, format!("Failed to read bsa/ba2 files: {e:#}")),

@@ -1,20 +1,27 @@
-//! Deployment (port of `mod_management` deployment + the hardlink activator).
+//! Deployment (port of `mod_management` deployment, `LinkingDeployment.ts`
+//! and the hardlink, symlink and move activators).
 //!
 //! Enabled mods are ordered by their before/after rules, every staged file is
-//! mapped to a target path (later mods win conflicts, file overrides win
-//! outright), and the result is diffed against the previous manifest so a
-//! redeploy only touches what changed. Links are created in parallel.
+//! mapped to a target path (later mods win conflicts, except over the files
+//! they hand to others with file overrides), and the result is diffed against
+//! the previous manifest so a
+//! redeploy only touches what changed. Files are placed in parallel, by the
+//! game's [`DeployMethod`]: a hard link, a symbolic link, or the staged file
+//! itself moved into the game folder. There is no silent fallback: a method
+//! that can't work here is reported by [`method_problem`] and the deploy
+//! refuses, as upstream's "Deployment not possible".
 //!
 //! Files that already exist in the game folder and are not ours are renamed to
 //! `<name>.vortex_backup` and restored on purge, like upstream.
 //!
-//! Nothing that isn't ours is ever deleted or overwritten. A deployed file
-//! counts as ours only while it is still the one we placed: a hard link to the
-//! staged file, or a file with the size and modification time we recorded.
-//! Anything the game, the user or another tool replaced or edited is left
-//! where it is (or, when a mod needs its place, moved aside under a backup
-//! name) and reported in the warnings. Backups are only ever renamed onto
-//! paths that are free.
+//! Nothing that isn't ours is ever deleted or overwritten, whatever the
+//! method. A deployed file counts as ours only while it is still the one we
+//! placed: a hard link to the staged file, a symlink to it, the very file we
+//! moved there (same file id), or a file with the size and modification time
+//! we recorded. Anything the game, the user or another tool replaced or edited
+//! is left where it is (or, when a mod needs its place, moved aside under a
+//! backup name) and reported in the warnings. Backups are only ever renamed
+//! onto paths that are free.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -23,7 +30,7 @@ use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -33,6 +40,239 @@ use crate::games::{self, GameSupport};
 use crate::state::{ModEntry, RuleKind};
 
 pub const BACKUP_SUFFIX: &str = ".vortex_backup";
+/// Move deployment leaves this next to where a staged file was, recording
+/// where it went (upstream `LNK_EXT`, same JSON: `{"target": …}`).
+pub const LNK_EXT: &str = ".vortex_lnk";
+
+/// How mod files get into the game folder (upstream deployment methods, in
+/// their priority order: the first one that works is the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployMethod {
+    /// `hardlink_activator`, priority 5.
+    #[default]
+    Hardlink,
+    /// `symlink_activator`, priority 10. The elevated variant
+    /// (`symlink_activator_elevate`) is not ported: Vortex RS never runs as
+    /// administrator; Windows' Developer Mode allows symlinks without it.
+    Symlink,
+    /// `move_activator`, priority 50.
+    Move,
+}
+
+impl DeployMethod {
+    /// Priority order.
+    pub const ALL: [DeployMethod; 3] = [DeployMethod::Hardlink, DeployMethod::Symlink, DeployMethod::Move];
+
+    /// Upstream's id, as stored in the settings.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Hardlink => "hardlink_activator",
+            Self::Symlink => "symlink_activator",
+            Self::Move => "move_activator",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hardlink => "Hardlink Deployment",
+            Self::Symlink => "Symlink Deployment",
+            Self::Move => "Move deployment (Experimental!)",
+        }
+    }
+    /// The modern layout's one-line description.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Hardlink => "Uses hard links to deploy mod files to the game directory.",
+            Self::Symlink => "Uses symlinks to deploy mod files to the game directory.",
+            Self::Move => "Moves mod files into the game directory to deploy them.",
+        }
+    }
+    /// Upstream's `detailedDescription`.
+    pub fn detailed_description(self) -> &'static str {
+        match self {
+            Self::Hardlink => {
+                "File Systems store files in two parts: \n - an index entry that contains the file name, access rights, \
+                 change and creating times and so on\n - the actual file data\nHard Links work by creating a second index \
+                 entry referencing the same data as the original. The second index is a full-fledged index, so there is no \
+                 differentiation between \"original\" and \"link\" after the link was created.\nAdvantages:\n - perfect \
+                 compatibility with all applications\n - no performance penalty\n - Wide OS and FS support\nDisadvantages:\n \
+                 - mods have to be on the same partition as the game\n - Due to fact hard links are so \"compatible\", a lot \
+                 of applications will act as if original and link were separate files. This includes some backup solutions, \
+                 tools that measure used disk space and so on, so it will often look like the link was actually a copy."
+            }
+            Self::Symlink => {
+                "Symbolic links are special files containing a reference to another file. They are supported directly by \
+                 the low-level API of the operating system so any application trying to open a symbolic link will actually \
+                 open the referenced file unless the application asks specifically to not be redirected.\nAdvantages:\n - \
+                 good compatibility and availability\n - can link across partitions (unlike hard links)\n - an application \
+                 that absolutely needs to know can recognize a symlink (unlike hard links)\nDisadvantages:\n - some games \
+                 and applications refuse to work with symbolic links for no good reason.\n - On windows you need admin \
+                 rights to create a symbolic link, even when your regular account has write access to source and \
+                 destination."
+            }
+            Self::Move => {
+                "This deployment method doesn't use links but actually moves files to the destination directory.\nFor \
+                 every deployed file it creates a lnk file in the source location to allow clean undeployment.\n\
+                 Advantages:\n - perfect game compatibility\n - no performance penalty\n - perfect OS/FS support\n\
+                 Disadvantages:\n - if mods aren't on the same partition as the game this will be extremely slow\n - \
+                 purging from a different vortex instance won't be possible\n - easier to break since the game directory \
+                 contains real files."
+            }
+        }
+    }
+}
+
+/// Why a deployment method can't be used here (upstream `IUnavailableReason`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    pub description: String,
+    pub solution: Option<String>,
+}
+
+impl Unavailable {
+    fn new(description: impl Into<String>) -> Self {
+        Self { description: description.into(), solution: None }
+    }
+    fn solution(mut self, s: impl Into<String>) -> Self {
+        self.solution = Some(s.into());
+        self
+    }
+}
+
+/// Games whose mods use file types that misbehave behind symbolic links
+/// (upstream symlink activator's `isGamebryoGame` and `isUnsupportedGame`).
+const NO_SYMLINK_GAMES: &[&str] = &[
+    "morrowind", "oblivion", "skyrim", "enderal", "skyrimse", "skyrimvr", "fallout3", "fallout4", "fallout4vr", "falloutnv",
+    "nomanssky", "stateofdecay", "factorio",
+];
+
+const CANARY: &str = "__vortex_canary.tmp";
+
+/// The folders a canary has to be tried in: each deployment root, or its
+/// nearest existing parent inside the game folder.
+fn canary_dirs(game: &dyn GameSupport, game_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = games::deployment_roots(game, game_dir)
+        .iter()
+        .filter_map(|r| crate::storage::nearest_existing(r))
+        .filter(|d| d.starts_with(game_dir))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Can we create (and remove) a file in `dir`?
+fn writable(dir: &Path) -> io::Result<()> {
+    let probe = dir.join(CANARY);
+    let _ = fs::remove_file(&probe);
+    fs::write(&probe, "Should only exist temporarily, feel free to delete")?;
+    fs::remove_file(&probe)
+}
+
+/// Is `method` usable for this game, game folder and staging folder?
+/// `None` when it is (upstream `isSupported`; like upstream it tries a
+/// short-lived `__vortex_canary.tmp` where it needs to know).
+pub fn method_problem(method: DeployMethod, game: &dyn GameSupport, game_dir: &Path, staging: &Path) -> Option<Unavailable> {
+    // Two checks at once would trip over each other's canary files.
+    static CANARIES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one_at_a_time = CANARIES.lock();
+    if !game_dir.is_dir() {
+        return Some(Unavailable::new("Game not discovered."));
+    }
+    match method {
+        DeployMethod::Symlink if NO_SYMLINK_GAMES.contains(&game.id()) || !game.supports_symlinks() => {
+            return Some(Unavailable::new(format!("Incompatible with \"{}\".", game.name())));
+        }
+        DeployMethod::Move if !game.supports_move_deployment() => {
+            return Some(Unavailable::new("Game doesn't support the move deployment method"));
+        }
+        _ => {}
+    }
+    // The staging folder is not created here: one that went missing must
+    // stay missing, so the deploy refuses instead of seeing "no mods".
+    if crate::storage::nearest_existing(staging).is_none() {
+        return Some(Unavailable::new(format!("The drive of the mod staging folder {} is not there.", staging.display())));
+    }
+    for dir in canary_dirs(game, game_dir) {
+        if writable(&dir).is_err() {
+            return Some(Unavailable::new("Can't write to output directory.").solution(format!(
+                "To resolve this problem, the current user account needs to be given write permission to \"{}\".",
+                dir.display()
+            )));
+        }
+        if matches!(method, DeployMethod::Hardlink | DeployMethod::Move) && !crate::storage::same_volume(staging, &dir) {
+            let volume = crate::storage::volume_root(&dir).unwrap_or(dir.clone());
+            return Some(Unavailable::new("Works only if mods are installed on the same drive as the game.").solution(format!(
+                "Please go to Settings->Mods and set the mod staging folder to be on the same drive as the game ({}).",
+                volume.display()
+            )));
+        }
+        match method {
+            // On the same volume as the staging folder (checked above), so a
+            // link inside the output folder tells whether the drive can.
+            DeployMethod::Hardlink => {
+                let (src, link) = (dir.join(CANARY), dir.join(format!("{CANARY}.link")));
+                let _ = fs::remove_file(&link);
+                let made = fs::write(&src, "Should only exist temporarily, feel free to delete").and_then(|_| fs::hard_link(&src, &link));
+                let _ = fs::remove_file(&link);
+                let _ = fs::remove_file(&src);
+                if made.is_err() {
+                    return Some(Unavailable::new("Filesystem doesn't support hard links."));
+                }
+            }
+            DeployMethod::Symlink => {
+                let (src, link) = (dir.join(CANARY), dir.join(format!("{CANARY}.link")));
+                let _ = fs::remove_file(&link);
+                let made = fs::write(&src, "Should only exist temporarily, feel free to delete").and_then(|_| symlink_file(&src, &link));
+                let _ = fs::remove_file(&link);
+                let _ = fs::remove_file(&src);
+                if let Err(e) = made {
+                    // ERROR_PRIVILEGE_NOT_HELD: neither administrator nor Developer Mode.
+                    if cfg!(windows) && e.raw_os_error() == Some(1314) {
+                        return Some(Unavailable::new("Requires admin rights on windows.").solution(
+                            "Vortex RS doesn't run as administrator. Turn on Developer Mode in Windows' settings \
+                             (System → For developers) to allow symbolic links, or use another deployment method.",
+                        ));
+                    }
+                    return Some(Unavailable::new(format!("Filesystem doesn't support symbolic links. Error: \"{e}\"")));
+                }
+            }
+            DeployMethod::Move => {}
+        }
+    }
+    None
+}
+
+/// Every method with its problem, if any, in priority order.
+pub fn method_statuses(game: &dyn GameSupport, game_dir: &Path, staging: &Path) -> Vec<(DeployMethod, Option<Unavailable>)> {
+    DeployMethod::ALL.into_iter().map(|m| (m, method_problem(m, game, game_dir, staging))).collect()
+}
+
+fn symlink_file(source: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(source, link)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source, link)
+    }
+}
+
+/// `x.esp.vortex_lnk` → `x.esp`: the name a staged file has while move
+/// deployment has it in the game folder. Other names are returned as they are.
+pub fn staged_name(name: &str) -> &str {
+    name.strip_suffix(LNK_EXT).unwrap_or(name)
+}
+
+fn lnk_path(source: &Path) -> PathBuf {
+    let mut s = OsString::from(source.as_os_str());
+    s.push(LNK_EXT);
+    PathBuf::from(s)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestFile {
@@ -43,12 +283,21 @@ pub struct ManifestFile {
     /// nanoseconds since 1970. Manifests from before it was recorded lack it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime: Option<u64>,
+    /// Move deployment: the moved file's id ([`crate::storage::file_id`]),
+    /// which stays while the game edits the file in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
 }
 
 impl ManifestFile {
     /// Does `md` still describe exactly the file we placed?
     fn matches(&self, md: &fs::Metadata) -> bool {
         self.mtime.is_some() && md.len() == self.size && mtime_ns(md) == self.mtime
+    }
+
+    /// [`ManifestFile::matches`] for a [`crate::fsops::PathStat`].
+    fn matches_stat(&self, st: &crate::fsops::PathStat) -> bool {
+        self.mtime.is_some() && st.size == self.size && st.mtime_ns == self.mtime
     }
 }
 
@@ -91,7 +340,7 @@ fn same_content(a: &Path, b: &Path) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OnDisk {
+pub(crate) enum OnDisk {
     Missing,
     /// Still the file we placed (or a link to the staged file, edited or not:
     /// the staged file holds the same data, so removing the link loses nothing).
@@ -100,14 +349,48 @@ enum OnDisk {
     Changed,
 }
 
-fn on_disk(target: &Path, f: &ManifestFile) -> OnDisk {
-    match probe(target, &f.source) {
+fn on_disk(method: DeployMethod, target: &Path, f: &ManifestFile) -> OnDisk {
+    match method {
+        DeployMethod::Hardlink => match probe(target, &f.source) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => OnDisk::Missing,
+            Err(_) => OnDisk::Changed,
+            Ok(p) if !p.md.is_file() => OnDisk::Changed,
+            Ok(p) if p.linked || f.matches(&p.md) => OnDisk::Ours,
+            Ok(p) if f.mtime.is_none() && p.md.len() == f.size && same_content(target, &f.source) => OnDisk::Ours,
+            Ok(_) => OnDisk::Changed,
+        },
+        // Ours while it is a link to the staged file (upstream `isLink`: readlink == source).
+        DeployMethod::Symlink => match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => OnDisk::Missing,
+            Ok(md) if md.file_type().is_symlink() && fs::read_link(target).is_ok_and(|to| to == f.source) => OnDisk::Ours,
+            _ => OnDisk::Changed,
+        },
+        // Ours while it is the very file we moved there, edited in place or not.
+        DeployMethod::Move => match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => OnDisk::Missing,
+            Ok(md) if md.is_file() => match &f.file_id {
+                Some(id) if crate::storage::file_id(target).as_ref() == Some(id) => OnDisk::Ours,
+                Some(_) => OnDisk::Changed,
+                None if f.matches(&md) => OnDisk::Ours,
+                None => OnDisk::Changed,
+            },
+            _ => OnDisk::Changed,
+        },
+    }
+}
+
+/// [`on_disk`] for a whole deployment's worth of files: one stat when the
+/// file is still the one we placed, the full check only when it isn't.
+pub(crate) fn on_disk_quick(method: DeployMethod, target: &Path, f: &ManifestFile) -> OnDisk {
+    match crate::fsops::stat_by_name(target) {
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => return OnDisk::Missing,
+        Some(Ok(st)) if st.plain_file && f.matches_stat(&st) => return OnDisk::Ours,
+        _ => {}
+    }
+    match fs::symlink_metadata(target) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => OnDisk::Missing,
-        Err(_) => OnDisk::Changed,
-        Ok(p) if !p.md.is_file() => OnDisk::Changed,
-        Ok(p) if p.linked || f.matches(&p.md) => OnDisk::Ours,
-        Ok(p) if f.mtime.is_none() && p.md.len() == f.size && same_content(target, &f.source) => OnDisk::Ours,
-        Ok(_) => OnDisk::Changed,
+        Ok(md) if md.is_file() && f.matches(&md) => OnDisk::Ours,
+        _ => on_disk(method, target, f),
     }
 }
 
@@ -118,16 +401,41 @@ enum Removal {
     Failed(io::Error),
 }
 
-/// Remove a file we deployed, but only while it is still ours.
-fn remove_if_ours(target: &Path, f: &ManifestFile) -> Removal {
-    match on_disk(target, f) {
-        OnDisk::Missing => Removal::Gone,
+/// Take a file we deployed out of the game folder, but only while it is
+/// still ours: links are deleted, a moved file goes back to the staging
+/// folder (upstream `restoreLink`). A moved file whose staged place is taken
+/// (the mod was reinstalled meanwhile) is an outdated copy and is deleted.
+fn remove_if_ours(method: DeployMethod, target: &Path, f: &ManifestFile) -> Removal {
+    match on_disk(method, target, f) {
+        OnDisk::Missing => {
+            if method == DeployMethod::Move {
+                let _ = fs::remove_file(lnk_path(&f.source));
+            }
+            Removal::Gone
+        }
         OnDisk::Changed => Removal::Changed,
-        OnDisk::Ours => match fs::remove_file(target) {
-            Ok(()) => Removal::Removed,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Removal::Gone,
-            Err(e) => Removal::Failed(e),
-        },
+        OnDisk::Ours => {
+            let result = match method {
+                DeployMethod::Hardlink | DeployMethod::Symlink => fs::remove_file(target),
+                DeployMethod::Move => {
+                    if let Some(parent) = f.source.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match rename_no_clobber(target, &f.source) {
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::remove_file(target),
+                        other => other,
+                    }
+                    .map(|()| {
+                        let _ = fs::remove_file(lnk_path(&f.source));
+                    })
+                }
+            };
+            match result {
+                Ok(()) => Removal::Removed,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Removal::Gone,
+                Err(e) => Removal::Failed(e),
+            }
+        }
     }
 }
 
@@ -220,12 +528,15 @@ enum Decision {
     BackUp { was_ours: bool },
     /// The file we placed was changed outside Vortex RS: leave it.
     KeepChanged,
+    /// Move deployment: the moved file is gone from the game folder, so the
+    /// mod no longer has it anywhere. Forget it and say so.
+    Lost,
     /// Can't deploy here.
     Blocked(String),
 }
 
 /// `current`: what the manifest says we deployed at this target, if anything.
-fn decide(p: &Planned, current: Option<&ManifestFile>) -> Decision {
+fn decide(method: DeployMethod, p: &Planned, current: Option<&ManifestFile>) -> Decision {
     let Some(f) = current else {
         return match fs::symlink_metadata(&p.target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Decision::Place,
@@ -237,10 +548,46 @@ fn decide(p: &Planned, current: Option<&ManifestFile>) -> Decision {
     if f.source != p.source {
         // Another mod's file that step 3 left (changed, or removing it failed):
         // replace it only while it is still ours.
-        return match on_disk(&p.target, f) {
+        return match on_disk(method, &p.target, f) {
             OnDisk::Missing | OnDisk::Ours => Decision::Place,
             OnDisk::Changed => Decision::BackUp { was_ours: true },
         };
+    }
+    match method {
+        DeployMethod::Hardlink => {}
+        // A link reads whatever is staged now, so it stays current.
+        DeployMethod::Symlink => {
+            return match on_disk(method, &p.target, f) {
+                OnDisk::Missing => Decision::Place,
+                OnDisk::Ours => Decision::Unchanged(None),
+                OnDisk::Changed => Decision::KeepChanged,
+            };
+        }
+        // The staged file is the deployed one. A staged file present again
+        // means the mod was reinstalled: the deployed copy is outdated.
+        DeployMethod::Move => {
+            let restaged = fs::symlink_metadata(&p.source).is_ok();
+            return match on_disk(method, &p.target, f) {
+                OnDisk::Missing if restaged => Decision::Place,
+                OnDisk::Missing => Decision::Lost,
+                OnDisk::Ours if restaged => Decision::Place,
+                OnDisk::Ours => match fs::metadata(&p.target) {
+                    Ok(md) if !f.matches(&md) => Decision::Unchanged(Some((md.len(), mtime_ns(&md)))),
+                    _ => Decision::Unchanged(None),
+                },
+                OnDisk::Changed => Decision::KeepChanged,
+            };
+        }
+    }
+    // Still our link, told by the paths alone: no file is opened, which
+    // matters with a few hundred thousand files. Anything else takes the
+    // full check below.
+    if let Some(Ok(t)) = crate::fsops::stat_by_name(&p.target)
+        && t.plain_file
+        && let Some(Ok(s)) = crate::fsops::stat_by_name(&p.source)
+        && s.same_file(&t)
+    {
+        return Decision::Unchanged((!f.matches_stat(&t)).then_some((t.size, t.mtime_ns)));
     }
     match probe(&p.target, &p.source) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Decision::Place,
@@ -269,6 +616,12 @@ fn decide(p: &Planned, current: Option<&ManifestFile>) -> Decision {
 #[serde(default)]
 pub struct Manifest {
     pub game_dir: PathBuf,
+    /// How the files were placed (manifests from before methods existed are
+    /// hard links). Upstream records `deploymentMethod` the same way.
+    pub method: DeployMethod,
+    /// The staging folder the files came from (upstream `stagingPath`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staging: Option<PathBuf>,
     /// Target path → what was deployed there.
     pub files: BTreeMap<PathBuf, ManifestFile>,
     /// Target path → backup of the file that was there before.
@@ -276,6 +629,25 @@ pub struct Manifest {
     /// Folders that did not exist before we deployed (only these are ever removed).
     pub created_dirs: BTreeSet<PathBuf>,
     pub deployed_at: Option<DateTime<Utc>>,
+    /// Vortex's deployment manifests whose files were taken over
+    /// ("Import from Vortex"), as they were then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adopted: Vec<AdoptedManifest>,
+}
+
+/// A `vortex.deployment*.json` whose files Vortex RS took over: its size and
+/// modification time then. While it stays so, its files are not Vortex's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedManifest {
+    pub path: PathBuf,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+}
+
+/// The manifest at `path`, if there is one (for the method it was deployed with).
+pub fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
+    read_json(path)
 }
 
 /// Remove folders we created that are now empty, deepest first.
@@ -297,7 +669,6 @@ pub struct DeployReport {
     pub unchanged: usize,
     /// Files provided by more than one mod.
     pub conflicts: usize,
-    pub copied_instead_of_linked: usize,
     pub warnings: Vec<String>,
 }
 
@@ -363,7 +734,33 @@ struct Planned {
     mod_id: String,
 }
 
-/// Deploy all enabled mods. `mods` is every mod of the game.
+/// The files of one staged mod as (relative path, staged path). While move
+/// deployment has a file in the game folder, its `.vortex_lnk` stands in
+/// for it; other methods ignore those.
+fn staged_files(root: &Path, method: DeployMethod) -> Vec<(PathBuf, PathBuf)> {
+    walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy();
+            let source = if name.ends_with(LNK_EXT) {
+                let staged = e.path().with_file_name(staged_name(&name));
+                // The staged file is back (a reinstall): it is listed by itself.
+                if method != DeployMethod::Move || fs::symlink_metadata(&staged).is_ok() {
+                    return None;
+                }
+                staged
+            } else {
+                e.path().to_path_buf()
+            };
+            Some((source.strip_prefix(root).ok()?.to_path_buf(), source))
+        })
+        .collect()
+}
+
+/// Deploy all enabled mods by hard links. `mods` is every mod of the game.
 pub fn deploy(
     game: &dyn GameSupport,
     game_dir: &Path,
@@ -371,71 +768,170 @@ pub fn deploy(
     mods: &BTreeMap<String, ModEntry>,
     manifest_path: &Path,
 ) -> Result<DeployReport> {
+    deploy_full(game, game_dir, staging_root, mods, manifest_path, DeployMethod::Hardlink, &HashMap::new())
+}
+
+/// Deploy all enabled mods with `method`. `mods` is every mod of the game.
+/// When the manifest was deployed with another method, that deployment is
+/// purged first (upstream purges when the method changes).
+pub fn deploy_with_method(
+    game: &dyn GameSupport,
+    game_dir: &Path,
+    staging_root: &Path,
+    mods: &BTreeMap<String, ModEntry>,
+    manifest_path: &Path,
+    method: DeployMethod,
+) -> Result<DeployReport> {
+    deploy_full(game, game_dir, staging_root, mods, manifest_path, method, &HashMap::new())
+}
+
+/// [`deploy`], with some mods in their own folder below their type's root
+/// (mod id → folder, `GameSupport::mod_folder`).
+pub fn deploy_into(
+    game: &dyn GameSupport,
+    game_dir: &Path,
+    staging_root: &Path,
+    mods: &BTreeMap<String, ModEntry>,
+    manifest_path: &Path,
+    folders: &HashMap<String, String>,
+) -> Result<DeployReport> {
+    deploy_full(game, game_dir, staging_root, mods, manifest_path, DeployMethod::Hardlink, folders)
+}
+
+/// Deploy all enabled mods with `method`, those in `folders` (mod id →
+/// folder, `GameSupport::mod_folder`) into their own folder below their
+/// type's root. A deployment made with another method is purged first.
+pub fn deploy_full(
+    game: &dyn GameSupport,
+    game_dir: &Path,
+    staging_root: &Path,
+    mods: &BTreeMap<String, ModEntry>,
+    manifest_path: &Path,
+    method: DeployMethod,
+    folders: &HashMap<String, String>,
+) -> Result<DeployReport> {
+    let target_of = |m: &ModEntry| {
+        let root = games::mod_deploy_root(game, &m.mod_type, &m.id, game_dir);
+        match folders.get(&m.id) {
+            Some(folder) => root.join(folder),
+            None => root,
+        }
+    };
     let mut report = DeployReport::default();
-    let enabled: Vec<&ModEntry> = mods.values().filter(|m| m.enabled && m.mod_type != "collection").collect();
+    let started = std::time::Instant::now();
+    let mut manifest: Manifest = read_json(manifest_path)?.unwrap_or_default();
+    // A staging folder that is gone (a disconnected drive, a typo in the
+    // settings) would look like "no mods": every deployed file would go.
+    if !manifest.files.is_empty() && !staging_root.is_dir() {
+        bail!(
+            "The mod staging folder {} is missing. Nothing was deployed or removed: reconnect its drive, \
+             or set the folder in Settings → Mods.",
+            staging_root.display()
+        );
+    }
+    let enabled: Vec<&ModEntry> = mods.values().filter(|m| m.enabled && m.mod_type != "collection" && game.deploys(&m.mod_type)).collect();
+    // An enabled mod without its staging folder keeps what it has deployed.
+    let missing: BTreeSet<&str> = enabled.iter().filter(|m| !staging_root.join(&m.id).is_dir()).map(|m| m.id.as_str()).collect();
+    for m in enabled.iter().filter(|m| missing.contains(m.id.as_str())) {
+        report.warnings.push(format!(
+            "{}: its staging folder {} is missing; its deployed files are left as they are",
+            m.name,
+            staging_root.join(&m.id).display()
+        ));
+    }
+    let enabled: Vec<&ModEntry> = enabled.into_iter().filter(|m| !missing.contains(m.id.as_str())).collect();
     let ordered = deployment_order(&enabled, &mut report.warnings);
 
-    // 1. Plan: target key → winning file.
-    let per_mod: Vec<Vec<Planned>> = ordered
-        .par_iter()
+    if !manifest.files.is_empty() && manifest.method != method {
+        let purged = purge_manifest(&mut manifest);
+        report.removed += purged.removed;
+        report.warnings.extend(purged.warnings);
+    }
+    manifest.method = method;
+    manifest.staging = Some(staging_root.to_path_buf());
+
+    // File overrides (upstream `fileOverrides`): files a mod leaves to the
+    // other mods that deploy them, whatever the load order says.
+    let skips: Vec<std::collections::HashSet<String>> = ordered
+        .iter()
         .map(|m| {
-            let root = staging_root.join(&m.id);
-            let target_root = games::mod_type_target(game, &m.mod_type, game_dir);
-            walkdir::WalkDir::new(&root)
-                .min_depth(1)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-                .filter_map(|e| {
-                    let rel = e.path().strip_prefix(&root).ok()?.to_path_buf();
-                    Some(Planned { target: target_root.join(&rel), source: e.path().to_path_buf(), mod_id: m.id.clone() })
+            m.file_overrides
+                .iter()
+                .filter_map(|rel| {
+                    // Overrides come from collections: never let one point outside the mod.
+                    match confined_rel(rel).filter(|r| !r.as_os_str().is_empty()) {
+                        Some(rel_path) => Some(key(&rel_path)),
+                        None => {
+                            report.warnings.push(format!("{}: file override \"{rel}\" ignored, it points outside the mod", m.name));
+                            None
+                        }
+                    }
                 })
                 .collect()
         })
         .collect();
 
+    // 1. Plan: target key → winning file.
+    let per_mod: Vec<Vec<(Planned, bool)>> = ordered
+        .par_iter()
+        .zip(skips.par_iter())
+        .map(|(m, skips)| {
+            let root = staging_root.join(&m.id);
+            let target_root = target_of(m);
+            staged_files(&root, method)
+                .into_iter()
+                .map(|(rel, source)| {
+                    let skipped = !skips.is_empty() && skips.contains(&key(&rel));
+                    (Planned { target: target_root.join(&rel), source, mod_id: m.id.clone() }, skipped)
+                })
+                .collect()
+        })
+        .collect();
+
+    // Later mods win, except over files they skip; a file every provider
+    // skips still comes from the last one (an override only steps aside
+    // for another mod, it never takes a file out of the game).
     let mut plan: HashMap<String, Planned> = HashMap::new();
+    let mut skipped: HashMap<String, Planned> = HashMap::new();
+    let mut planned = 0usize;
     for files in per_mod {
-        for f in files {
-            if plan.insert(key(&f.target), f).is_some() {
-                report.conflicts += 1;
+        for (f, skip) in files {
+            planned += 1;
+            if skip {
+                skipped.insert(key(&f.target), f);
+            } else {
+                plan.insert(key(&f.target), f);
             }
         }
     }
-    // File overrides: the overriding mod wins those files no matter the order.
-    for m in &ordered {
-        if m.file_overrides.is_empty() {
-            continue;
-        }
-        let target_root = games::mod_type_target(game, &m.mod_type, game_dir);
-        for rel in &m.file_overrides {
-            // Overrides come from collections: never let one point outside the mod.
-            let Some(rel_path) = confined_rel(rel).filter(|r| !r.as_os_str().is_empty()) else {
-                report.warnings.push(format!("{}: file override \"{rel}\" ignored, it points outside the mod", m.name));
-                continue;
-            };
-            let source = staging_root.join(&m.id).join(&rel_path);
-            if source.is_file() {
-                let target = target_root.join(&rel_path);
-                plan.insert(key(&target), Planned { target, source, mod_id: m.id.clone() });
-            }
+    for (k, f) in skipped {
+        plan.entry(k).or_insert(f);
+    }
+    report.conflicts = planned - plan.len();
+
+    // A mod whose staging folder is missing may have its only copy deployed:
+    // no other mod takes those places meanwhile.
+    for (t, f) in &manifest.files {
+        if missing.contains(f.mod_id.as_str()) && plan.remove(&key(t)).is_some() {
+            report.warnings.push(format!("{}: kept, its mod's staging folder is missing", t.display()));
         }
     }
 
+    tracing::debug!(files = planned, elapsed = ?started.elapsed(), "deploy: planned");
     // 2. Diff against the previous deployment.
-    let mut manifest: Manifest = read_json(manifest_path)?.unwrap_or_default();
     manifest.game_dir = game_dir.to_path_buf();
     let mut backups = backup_index(&manifest);
     let to_remove: Vec<(PathBuf, ManifestFile)> = manifest
         .files
         .iter()
+        .filter(|(_, f)| !missing.contains(f.mod_id.as_str()))
         .filter(|(t, f)| plan.get(&key(t)).is_none_or(|p| p.source != f.source))
         .map(|(t, f)| (t.clone(), f.clone()))
         .collect();
 
     // 3. Remove files we no longer deploy, as long as they are still ours.
     let removals: Vec<(PathBuf, Removal)> =
-        to_remove.par_iter().map(|(t, f)| (t.clone(), remove_if_ours(t, f))).collect();
+        to_remove.par_iter().map(|(t, f)| (t.clone(), remove_if_ours(method, t, f))).collect();
     for (target, removal) in removals {
         // When another mod takes this place, the original stays backed up.
         let replanned = plan.contains_key(&key(&target));
@@ -464,11 +960,12 @@ pub fn deploy(
         }
     }
 
-    // 4. Decide for every planned file, then link what needs it.
+    tracing::debug!(removed = report.removed, elapsed = ?started.elapsed(), "deploy: removed");
+    // 4. Decide for every planned file, then place what needs it.
     let current: HashMap<String, PathBuf> = manifest.files.keys().map(|t| (key(t), t.clone())).collect();
     let decisions: Vec<(&Planned, Decision)> = plan
         .par_iter()
-        .map(|(k, p)| (p, decide(p, current.get(k).and_then(|t| manifest.files.get(t)))))
+        .map(|(k, p)| (p, decide(method, p, current.get(k).and_then(|t| manifest.files.get(t)))))
         .collect();
     let mut work: Vec<&Planned> = Vec::new();
     let mut in_the_way: Vec<(&Planned, bool)> = Vec::new();
@@ -487,9 +984,20 @@ pub fn deploy(
             Decision::KeepChanged => report
                 .warnings
                 .push(format!("{}: changed outside Vortex RS, left as it is", p.target.display())),
+            Decision::Lost => {
+                report.warnings.push(format!(
+                    "{}: deleted outside Vortex RS. With move deployment this was the mod's only copy; reinstall the mod to get it back",
+                    p.target.display()
+                ));
+                if let Some(t) = current.get(&key(&p.target)) {
+                    manifest.files.remove(t);
+                }
+                let _ = fs::remove_file(lnk_path(&p.source));
+            }
             Decision::Blocked(why) => report.warnings.push(format!("{}: not deployed, {why}", p.target.display())),
         }
     }
+    tracing::debug!(unchanged = report.unchanged, elapsed = ?started.elapsed(), "deploy: decided");
     // Back up foreign files (sequential: renames are cheap and rare).
     for (p, was_ours) in in_the_way {
         match back_up(&mut manifest, &mut backups, &p.target, was_ours) {
@@ -528,22 +1036,28 @@ pub fn deploy(
         }
     }
 
-    let results: Vec<Result<(bool, fs::Metadata)>> = work
+    let results: Vec<io::Result<(fs::Metadata, Option<String>)>> = work
         .par_iter()
         .map(|p| {
-            let copied = link_or_copy(&p.source, &p.target)?;
-            Ok((copied, fs::metadata(&p.target)?))
+            // Whatever is still at the target is ours (callers decide, and
+            // move foreign files aside): take it out the method's way first.
+            if let Some(f) = current.get(&key(&p.target)).and_then(|t| manifest.files.get(t))
+                && let Removal::Failed(e) = remove_if_ours(method, &p.target, f)
+            {
+                return Err(e);
+            }
+            place(method, &p.source, &p.target)?;
+            let md = fs::metadata(&p.target)?;
+            let id = (method == DeployMethod::Move).then(|| crate::storage::file_id(&p.target)).flatten();
+            Ok((md, id))
         })
         .collect();
     for (p, r) in work.iter().zip(results) {
         match r {
-            Ok((copied, md)) => {
+            Ok((md, file_id)) => {
                 report.linked += 1;
-                if copied {
-                    report.copied_instead_of_linked += 1;
-                }
                 // The same target may be recorded under different letter case.
-                if let Some(old) = current.get(&key(&p.target)).filter(|t| **t != p.target) {
+                if let Some(old) = current.get(&key(&p.target)) {
                     manifest.files.remove(old);
                 }
                 manifest.files.insert(
@@ -553,10 +1067,14 @@ pub fn deploy(
                         source: p.source.clone(),
                         size: md.len(),
                         mtime: mtime_ns(&md),
+                        file_id,
                     },
                 );
             }
-            Err(e) => report.warnings.push(format!("{}: {e:#}", p.target.display())),
+            Err(e) => {
+                // Not ours any more if it was replaced meanwhile; still ours otherwise.
+                report.warnings.push(format!("{}: not deployed, {e}", p.target.display()));
+            }
         }
     }
 
@@ -567,29 +1085,28 @@ pub fn deploy(
 
     manifest.deployed_at = Some(Utc::now());
     write_json_atomic(manifest_path, &manifest)?;
+    tracing::debug!(elapsed = ?started.elapsed(), "deploy: done");
     Ok(report)
 }
 
-/// Hardlink, or copy when linking is impossible (different volume). Returns true if copied.
-fn link_or_copy(source: &Path, target: &Path) -> Result<bool> {
+/// Put one staged file in place. The target is free by now. Never copies:
+/// a method that can't work here fails, and the file is reported.
+fn place(method: DeployMethod, source: &Path, target: &Path) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    // Only ever our own file by now (callers decide, and move foreign files aside).
-    if target.symlink_metadata().is_ok() {
-        fs::remove_file(target)?;
-    }
-    match fs::hard_link(source, target) {
-        Ok(()) => Ok(false),
-        Err(_) => {
-            fs::copy(source, target).with_context(|| format!("copying {}", source.display()))?;
-            // Windows keeps the modification time on copy; elsewhere set it,
-            // so the copy and its staged file can be compared later.
-            #[cfg(not(windows))]
-            if let Ok(t) = fs::metadata(source).and_then(|m| m.modified()) {
-                let _ = fs::File::options().write(true).open(target).and_then(|f| f.set_modified(t));
-            }
-            Ok(true)
+    match method {
+        DeployMethod::Hardlink => fs::hard_link(source, target),
+        DeployMethod::Symlink => symlink_file(source, target),
+        DeployMethod::Move => {
+            // Upstream `createLink`: the lnk first, so a crash never leaves a
+            // moved file without the note saying where it went.
+            let lnk = lnk_path(source);
+            let note = serde_json::json!({ "target": target }).to_string();
+            fs::write(&lnk, note)?;
+            rename_no_clobber(source, target).inspect_err(|_| {
+                let _ = fs::remove_file(&lnk);
+            })
         }
     }
 }
@@ -598,19 +1115,49 @@ fn link_or_copy(source: &Path, target: &Path) -> Result<bool> {
 /// `vortex.deployment*.json` manifests (`files: []` after a purge there).
 /// Deploying over them would make the two managers fight over the folder.
 pub fn vortex_deployed_files(dir: &Path) -> usize {
+    vortex_manifest_paths(dir).iter().map(|p| vortex_manifest_len(p)).sum()
+}
+
+/// Files listed in one of Vortex's deployment manifests.
+fn vortex_manifest_len(path: &Path) -> usize {
     #[derive(Deserialize)]
     struct VortexManifest {
         #[serde(default)]
         files: Vec<serde_json::Value>,
     }
-    let Ok(rd) = fs::read_dir(dir) else { return 0 };
-    rd.flatten()
+    read_json::<VortexManifest>(path).ok().flatten().map(|m| m.files.len()).unwrap_or(0)
+}
+
+/// Vortex's deployment manifests in `dir` (`vortex.deployment*.json`).
+pub fn vortex_manifest_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_ascii_lowercase();
             n.starts_with("vortex.deployment") && n.ends_with(".json")
         })
-        .filter_map(|e| read_json::<VortexManifest>(&e.path()).ok().flatten())
-        .map(|m| m.files.len())
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Files Vortex has deployed in `dirs` that Vortex RS has not taken over:
+/// a manifest taken over by an import (recorded in ours at
+/// `manifest_path`) counts while it is unchanged; once Vortex writes it
+/// again (it deployed since), its files are Vortex's again.
+pub fn vortex_deployed_not_adopted(dirs: &[PathBuf], manifest_path: &Path) -> usize {
+    let adopted: Vec<AdoptedManifest> =
+        read_json::<Manifest>(manifest_path).ok().flatten().map(|m| m.adopted).unwrap_or_default();
+    dirs.iter()
+        .flat_map(|d| vortex_manifest_paths(d))
+        .filter(|p| {
+            let Ok(md) = fs::metadata(p) else { return false };
+            let modified = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).and_then(|d| u64::try_from(d.as_nanos()).ok());
+            !adopted.iter().any(|a| a.path == *p && a.size == md.len() && a.modified == modified)
+        })
+        .map(|p| vortex_manifest_len(&p))
         .sum()
 }
 
@@ -622,15 +1169,23 @@ pub struct PurgeReport {
     pub warnings: Vec<String>,
 }
 
-/// Remove everything we deployed that is still ours, and restore backups.
+/// Remove everything we deployed that is still ours, and restore backups,
+/// with the method the files were deployed with.
 pub fn purge(manifest_path: &Path) -> Result<PurgeReport> {
-    let mut report = PurgeReport::default();
     let Some(mut manifest): Option<Manifest> = read_json(manifest_path)? else {
-        return Ok(report);
+        return Ok(PurgeReport::default());
     };
-    let mut backups = backup_index(&manifest);
+    let report = purge_manifest(&mut manifest);
+    write_json_atomic(manifest_path, &manifest)?;
+    Ok(report)
+}
+
+fn purge_manifest(manifest: &mut Manifest) -> PurgeReport {
+    let mut report = PurgeReport::default();
+    let method = manifest.method;
+    let mut backups = backup_index(manifest);
     let removals: Vec<(PathBuf, Removal)> =
-        manifest.files.par_iter().map(|(t, f)| (t.clone(), remove_if_ours(t, f))).collect();
+        manifest.files.par_iter().map(|(t, f)| (t.clone(), remove_if_ours(method, t, f))).collect();
     let mut handled: BTreeSet<String> = BTreeSet::new();
     for (target, removal) in removals {
         handled.insert(key(&target));
@@ -641,28 +1196,36 @@ pub fn purge(manifest_path: &Path) -> Result<PurgeReport> {
                 continue;
             }
             Removal::Changed => {
-                let note = original_note(&manifest, &backups, &target);
-                report.warnings.push(format!("{}: changed outside Vortex RS, left in place{note}", target.display()));
-                manifest.files.remove(&target);
+                let note = original_note(manifest, &backups, &target);
+                let lost = if method == DeployMethod::Move {
+                    "; with move deployment the mod's own copy was there, reinstall the mod to get it back"
+                } else {
+                    ""
+                };
+                report.warnings.push(format!("{}: changed outside Vortex RS, left in place{note}{lost}", target.display()));
+                if let Some(f) = manifest.files.remove(&target)
+                    && method == DeployMethod::Move
+                {
+                    let _ = fs::remove_file(lnk_path(&f.source));
+                }
                 continue;
             }
             Removal::Removed => report.removed += 1,
             Removal::Gone => {}
         }
         manifest.files.remove(&target);
-        report.warnings.extend(restore_backup(&mut manifest, &mut backups, &target));
+        report.warnings.extend(restore_backup(manifest, &mut backups, &target));
     }
     // Backups left from earlier runs (their target was changed then).
     let leftover: Vec<PathBuf> = manifest.backups.keys().filter(|t| !handled.contains(&key(t))).cloned().collect();
     for target in leftover {
-        report.warnings.extend(restore_backup(&mut manifest, &mut backups, &target));
+        report.warnings.extend(restore_backup(manifest, &mut backups, &target));
     }
-    remove_created_empty_dirs(&mut manifest);
+    remove_created_empty_dirs(manifest);
     if manifest.files.is_empty() {
         manifest.deployed_at = None;
     }
-    write_json_atomic(manifest_path, &manifest)?;
-    Ok(report)
+    report
 }
 
 #[cfg(test)]
@@ -943,6 +1506,30 @@ mod tests {
     }
 
     #[test]
+    fn a_file_override_hands_the_file_to_another_mod() {
+        // m2 loads last and would win both files; it overrides (skips) one.
+        let mut s = setup(&[("m1", "Data/a.txt", "m1 a"), ("m1", "b.txt", "m1 b"), ("m2", "Data/a.txt", "m2 a"), ("m2", "b.txt", "m2 b")]);
+        // Windows: case and separators don't matter.
+        let rel = if cfg!(windows) { "data\\A.txt" } else { "Data/a.txt" };
+        s.mods.get_mut("m2").unwrap().file_overrides = vec![rel.into()];
+        let r = s.deploy();
+        assert_eq!(r.conflicts, 2);
+        assert_eq!(s.read("Data/a.txt").unwrap(), "m1 a");
+        assert_eq!(s.read("b.txt").unwrap(), "m2 b");
+        // Disabling the mod the file was handed to: the override has nobody
+        // to step aside for, so the file still comes from m2.
+        s.enable("m1", false);
+        s.deploy();
+        assert_eq!(s.read("Data/a.txt").unwrap(), "m2 a");
+        // Dropping the override: the load order decides again.
+        s.enable("m1", true);
+        s.mods.get_mut("m2").unwrap().file_overrides.clear();
+        s.deploy();
+        assert_eq!(s.read("Data/a.txt").unwrap(), "m2 a");
+        assert_eq!(s.read("b.txt").unwrap(), "m2 b");
+    }
+
+    #[test]
     fn file_overrides_cannot_leave_the_game_folder() {
         let mut s = setup(&[("m1", "data.txt", "mod")]);
         s.mods.get_mut("m1").unwrap().file_overrides = vec!["../../outside.txt".into(), "C:\\evil.txt".into()];
@@ -950,5 +1537,194 @@ mod tests {
         assert_eq!(r.warnings.iter().filter(|w| w.contains("points outside the mod")).count(), 2);
         assert!(!s.game_dir.parent().unwrap().join("outside.txt").exists());
         assert_eq!(s.read("data.txt").unwrap(), "mod");
+    }
+
+    impl Setup {
+        fn deploy_by(&self, method: DeployMethod) -> DeployReport {
+            let game = crate::games::cyberpunk2077::Cyberpunk2077;
+            deploy_with_method(&game, &self.game_dir, &self.staging, &self.mods, &self.manifest, method).unwrap()
+        }
+        fn staged(&self, id: &str, rel: &str) -> Option<String> {
+            fs::read_to_string(self.staging.join(id).join(rel)).ok()
+        }
+        fn lnks(&self) -> usize {
+            walkdir::WalkDir::new(&self.staging)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(LNK_EXT))
+                .count()
+        }
+    }
+
+    /// The methods this machine can do (symlinks need Developer Mode or
+    /// administrator rights on Windows).
+    fn usable_methods(s: &Setup) -> Vec<DeployMethod> {
+        let game = crate::games::cyberpunk2077::Cyberpunk2077;
+        method_statuses(&game, &s.game_dir, &s.staging)
+            .into_iter()
+            .filter_map(|(m, problem)| match problem {
+                None => Some(m),
+                Some(p) => {
+                    eprintln!("skipping {}: {}", m.name(), p.description);
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_method_deploys_and_purges_without_touching_foreign_files() {
+        for method in usable_methods(&setup(&[("x", "x", "x")])) {
+            let mut s = setup(&[
+                ("m1", "data/a.txt", "a1"),
+                ("m1", "data/shared.txt", "s1"),
+                ("m1", "vanilla.txt", "modded"),
+                ("m2", "data/shared.txt", "s2"),
+                ("m2", "cfg/new.ini", "new"),
+            ]);
+            fs::write(s.game_dir.join("vanilla.txt"), "orig").unwrap();
+            fs::create_dir_all(s.game_dir.join("data")).unwrap();
+            fs::write(s.game_dir.join("data/user.txt"), "the user's").unwrap();
+
+            let r = s.deploy_by(method);
+            assert!(r.warnings.is_empty(), "{method:?}: {:?}", r.warnings);
+            assert_eq!(r.linked, 4, "{method:?}");
+            assert_eq!(s.read("data/shared.txt").unwrap(), "s2", "{method:?}");
+            assert_eq!(s.read("vanilla.txt").unwrap(), "modded", "{method:?}");
+            assert_eq!(s.read("vanilla.txt.vortex_backup").unwrap(), "orig", "{method:?}");
+            match method {
+                DeployMethod::Hardlink => assert!(!fs::symlink_metadata(s.game_dir.join("data/a.txt")).unwrap().is_symlink()),
+                DeployMethod::Symlink => assert!(fs::symlink_metadata(s.game_dir.join("data/a.txt")).unwrap().is_symlink()),
+                DeployMethod::Move => {
+                    assert_eq!(s.staged("m1", "data/a.txt"), None, "moved, not copied");
+                    assert_eq!(s.lnks(), 4);
+                    // The losing m1 copy of shared.txt stays staged.
+                    assert_eq!(s.staged("m1", "data/shared.txt").unwrap(), "s1");
+                }
+            }
+            let manifest = read_manifest(&s.manifest).unwrap().unwrap();
+            assert_eq!(manifest.method, method);
+
+            // Nothing changed: nothing is touched.
+            let r = s.deploy_by(method);
+            assert_eq!((r.linked, r.unchanged, r.removed), (0, 4, 0), "{method:?}: {:?}", r.warnings);
+
+            // m2 off: m1's shared.txt takes its place, m2's file goes back.
+            s.enable("m2", false);
+            let r = s.deploy_by(method);
+            assert!(r.warnings.is_empty(), "{method:?}: {:?}", r.warnings);
+            assert_eq!(s.read("data/shared.txt").unwrap(), "s1", "{method:?}");
+            assert_eq!(s.read("cfg/new.ini"), None, "{method:?}");
+            assert!(!s.game_dir.join("cfg").exists(), "{method:?}: the folder we made is gone");
+            assert_eq!(s.staged("m2", "data/shared.txt").unwrap(), "s2", "{method:?}");
+            assert_eq!(s.staged("m2", "cfg/new.ini").unwrap(), "new", "{method:?}");
+
+            // The user replaces a deployed file: it is theirs now.
+            replace(&s.game_dir.join("data/a.txt"), "user edit");
+            let r = purge(&s.manifest).unwrap();
+            assert_eq!(r.removed, 2, "{method:?}: {:?}", r.warnings);
+            assert_eq!(r.warnings.len(), 1, "{method:?}: {:?}", r.warnings);
+            assert!(r.warnings[0].contains("changed outside Vortex RS"), "{:?}", r.warnings);
+            assert_eq!(s.read("data/a.txt").unwrap(), "user edit", "{method:?}");
+            assert_eq!(s.read("data/user.txt").unwrap(), "the user's", "{method:?}");
+            assert_eq!(s.read("vanilla.txt").unwrap(), "orig", "{method:?}");
+            assert_eq!(s.read("data/shared.txt"), None, "{method:?}");
+            assert_eq!(s.staged("m1", "data/shared.txt").unwrap(), "s1", "{method:?}");
+            assert_eq!(s.staged("m1", "vanilla.txt").unwrap(), "modded", "{method:?}");
+            assert_eq!(s.lnks(), 0, "{method:?}");
+            assert!(read_manifest(&s.manifest).unwrap().unwrap().files.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_foreign_file_is_never_overwritten_by_any_method() {
+        for method in usable_methods(&setup(&[("x", "x", "x")])) {
+            let s = setup(&[("m1", "data/a.txt", "mod")]);
+            let r = s.deploy_by(method);
+            assert!(r.warnings.is_empty());
+            // Something else replaces our file, then the mod changes.
+            replace(&s.game_dir.join("data/a.txt"), "theirs");
+            if method != DeployMethod::Move {
+                replace(&s.staging.join("m1/data/a.txt"), "mod v2");
+            }
+            let r = s.deploy_by(method);
+            assert_eq!(s.read("data/a.txt").unwrap(), "theirs", "{method:?}");
+            assert!(r.warnings.iter().any(|w| w.contains("changed outside")), "{method:?}: {:?}", r.warnings);
+            purge(&s.manifest).unwrap();
+            assert_eq!(s.read("data/a.txt").unwrap(), "theirs", "{method:?}");
+        }
+    }
+
+    #[test]
+    fn switching_methods_purges_the_old_deployment_first() {
+        let s = setup(&[("m1", "data/a.txt", "a"), ("m1", "b.txt", "b")]);
+        let methods = usable_methods(&s);
+        assert!(methods.contains(&DeployMethod::Hardlink) && methods.contains(&DeployMethod::Move));
+        s.deploy_by(DeployMethod::Hardlink);
+        let r = s.deploy_by(DeployMethod::Move);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!((r.removed, r.linked), (2, 2));
+        assert_eq!(s.staged("m1", "b.txt"), None);
+        assert_eq!(s.lnks(), 2);
+        let r = s.deploy_by(DeployMethod::Hardlink);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(s.staged("m1", "b.txt").unwrap(), "b");
+        assert_eq!(s.read("b.txt").unwrap(), "b");
+        assert_eq!(s.lnks(), 0);
+        assert_eq!(read_manifest(&s.manifest).unwrap().unwrap().method, DeployMethod::Hardlink);
+    }
+
+    #[test]
+    fn move_deployment_reports_a_deleted_file() {
+        let s = setup(&[("m1", "a.txt", "a"), ("m1", "b.txt", "b")]);
+        s.deploy_by(DeployMethod::Move);
+        fs::remove_file(s.game_dir.join("a.txt")).unwrap();
+        let r = s.deploy_by(DeployMethod::Move);
+        assert!(r.warnings.iter().any(|w| w.contains("deleted outside")), "{:?}", r.warnings);
+        assert_eq!(s.lnks(), 1, "only b.txt is still out");
+        let r = purge(&s.manifest).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(s.staged("m1", "b.txt").unwrap(), "b");
+        assert_eq!(s.lnks(), 0);
+    }
+
+    #[test]
+    fn a_missing_staging_folder_removes_nothing() {
+        let mut s = setup(&[("m1", "a.txt", "a"), ("m2", "b.txt", "b"), ("m3", "c.txt", "c")]);
+        s.deploy_by(DeployMethod::Hardlink);
+        // The whole staging folder is gone (a disconnected drive).
+        let away = s.staging.with_file_name("elsewhere");
+        fs::rename(&s.staging, &away).unwrap();
+        let game = crate::games::cyberpunk2077::Cyberpunk2077;
+        let e = deploy(&game, &s.game_dir, &s.staging, &s.mods, &s.manifest).unwrap_err();
+        assert!(e.to_string().contains("staging folder"), "{e}");
+        assert_eq!(s.read("a.txt").unwrap(), "a");
+        fs::rename(&away, &s.staging).unwrap();
+        // One enabled mod's folder is gone: its files stay, the rest deploys.
+        fs::remove_dir_all(s.staging.join("m1")).unwrap();
+        s.enable("m3", false);
+        let r = s.deploy_by(DeployMethod::Hardlink);
+        assert!(r.warnings.iter().any(|w| w.contains("m1") && w.contains("missing")), "{:?}", r.warnings);
+        assert_eq!(s.read("a.txt").unwrap(), "a");
+        assert_eq!(s.read("c.txt"), None);
+        assert!(read_manifest(&s.manifest).unwrap().unwrap().files.contains_key(&s.game_dir.join("a.txt")));
+    }
+
+    #[test]
+    fn method_checks() {
+        let s = setup(&[("m1", "a.txt", "a")]);
+        let cp = crate::games::cyberpunk2077::Cyberpunk2077;
+        let sky = crate::games::skyrimse::SkyrimSE;
+        assert_eq!(method_problem(DeployMethod::Hardlink, &cp, &s.game_dir, &s.staging), None);
+        assert_eq!(method_problem(DeployMethod::Move, &cp, &s.game_dir, &s.staging), None);
+        let p = method_problem(DeployMethod::Symlink, &sky, &s.game_dir, &s.staging).unwrap();
+        assert_eq!(p.description, "Incompatible with \"Skyrim Special Edition\".");
+        let missing = s.game_dir.join("nope");
+        assert_eq!(method_problem(DeployMethod::Hardlink, &cp, &missing, &s.staging).unwrap().description, "Game not discovered.");
+        // No canary is left behind.
+        assert!(fs::read_dir(&s.game_dir).unwrap().next().is_none());
+        assert!(!s.staging.join(CANARY).exists());
+        assert_eq!(DeployMethod::from_id("move_activator"), Some(DeployMethod::Move));
+        assert_eq!(staged_name("x.esp.vortex_lnk"), "x.esp");
     }
 }

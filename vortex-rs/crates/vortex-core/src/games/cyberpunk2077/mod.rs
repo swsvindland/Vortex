@@ -4,14 +4,16 @@
 //! - Installing: one installer, the V2077 pipeline (`pipeline.rs`), picks one
 //!   of the extension's sub-installers (`installers/`) for each mod.
 //! - Deploying: the extension registers no mod types, so everything deploys
-//!   into the game folder. After a deployment the archive `modlist.txt` and
-//!   the REDmod load order are written and `redMod.exe` is run
-//!   (`load_order.rs`, `redmod_deploy.rs`).
+//!   into the game folder. Its two load orders, archives and REDmods, are on
+//!   the load order API (`load_orders.rs`); after a deployment `redMod.exe`
+//!   deploys the REDmod order (`load_order.rs`, `redmod_deploy.rs`).
 
+mod dialogs;
 mod filetree;
 mod installers;
 mod layouts;
 mod load_order;
+mod load_orders;
 mod paths;
 mod pipeline;
 mod redmod_deploy;
@@ -25,6 +27,7 @@ use crate::games::{DeployContext, GameSupport, ModType, ToolDef};
 use crate::gamestore::StoreIds;
 use crate::install::Installer;
 
+pub use dialogs::FALLBACK_INSTALL_ANYWAYS;
 use load_order::CollectionOrders;
 
 /// `GAME_ID`.
@@ -101,19 +104,25 @@ impl GameSupport for Cyberpunk2077 {
         TOOLS
     }
 
-    /// The archive modlist and the REDmod modlist: upstream keeps both load
-    /// orders per profile, and the port reads them back from these files.
+    /// The archive modlist and the REDmod modlist, kept per profile beside
+    /// the profile's load orders (redMod.exe compares the modlist it ran
+    /// with last to decide whether to rebuild).
     fn profile_files(&self, game_dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
         crate::games::in_game_dir(game_dir, &["archive/pc/mod/modlist.txt", "V2077/modlist.txt"])
     }
 
-    /// Upstream writes the archive modlist whenever its load order changes,
-    /// and runs the REDmod deploy on game launch (or from the REDdeploy tool).
-    /// Without load order state or launch hooks, both happen here, after
-    /// every deployment, with a collection's orders taking precedence. The
-    /// REDmod deploy (slow) is skipped between collection install phases.
+    /// Upstream runs the REDmod deploy on game launch (or from the REDdeploy
+    /// tool); without launch hooks it runs here, after every full deployment,
+    /// with the REDmod order the deployment synced. Between collection
+    /// install phases nothing is synced: the archive modlist is written from
+    /// the collection's order and the REDmod deploy (slow) is skipped.
     fn after_deploy(&self, ctx: &DeployContext) -> Result<crate::games::PostDeploy> {
         self.write_load_orders(ctx).map(|()| crate::games::PostDeploy::default())
+    }
+
+    /// "Archives" and "REDmods", as upstream registers them on Vortex 2.10+.
+    fn load_orders(&self) -> Vec<Arc<dyn crate::load_order::LoadOrderProvider>> {
+        vec![Arc::new(load_orders::ArchiveOrder), Arc::new(load_orders::RedmodOrder)]
     }
 }
 
@@ -121,6 +130,22 @@ impl Cyberpunk2077 {
     fn write_load_orders(&self, ctx: &DeployContext) -> Result<()> {
         let game_dir = ctx.game_dir;
         redmod_deploy::ensure_dirs(game_dir);
+
+        // A full deployment synced both orders through the load order API:
+        // the archive modlist is written, the REDmod order is deployed here.
+        if let Some(orders) = ctx.load_orders {
+            if !ctx.run_tools {
+                return Ok(());
+            }
+            let mod_list = match load_orders::stored_redmod_order(orders) {
+                Some(order) => load_orders::redmod_deploy_list(order),
+                None => {
+                    let previous = load_order::mod_list_on_disk(&redmod_deploy::mod_list_path(game_dir));
+                    load_order::redmod_mod_list(&load_order::deployed_redmods(ctx.mods), None, previous.as_deref())
+                }
+            };
+            return redmod_deploy::deploy(game_dir, &mod_list).context("REDmod deployment failed");
+        }
 
         let collection = ctx
             .collection_load_order
@@ -213,5 +238,19 @@ mod tests {
         }
         // No redMod.exe: no REDmod modlist and nothing run.
         assert!(!game.path().join("V2077/modlist.txt").exists());
+    }
+
+    /// A synced deployment leaves the archive modlist to the load order API.
+    #[test]
+    fn after_a_synced_deploy_the_archive_modlist_is_left_alone() {
+        let game = tempfile::tempdir().unwrap();
+        let archive_dir = game.path().join("archive/pc/mod");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("modlist.txt"), "b.archive\r\na.archive").unwrap();
+        let orders = crate::load_order::StoredOrders::new();
+        let ctx = DeployContext { load_orders: Some(&orders), ..DeployContext::simple(game.path(), &[], game.path()) };
+        Cyberpunk2077.after_deploy(&ctx).unwrap();
+        assert_eq!(fs::read_to_string(archive_dir.join("modlist.txt")).unwrap(), "b.archive\r\na.archive");
+        assert_eq!(Cyberpunk2077.load_orders().len(), 2);
     }
 }

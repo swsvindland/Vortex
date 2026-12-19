@@ -34,8 +34,8 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     // The parts that may ask the user go first: a cancel stops everything.
     let mut instructions = Vec::new();
     for prompted in [
-        config_json::allowed_in_multi_instructions(tree),
-        config_xml::allowed_in_multi_instructions(tree),
+        config_json::allowed_in_multi_instructions(env),
+        config_xml::allowed_in_multi_instructions(env),
     ] {
         let Some(prompted) = prompted else {
             bail!(
@@ -69,7 +69,7 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     instructions.extend(redmod_instructions);
 
     if instructions.is_empty() {
-        return fallback_or_fail_on_unresolvable_layout(ME, tree);
+        return fallback_or_fail_on_unresolvable_layout(env, ME);
     }
     Ok(instructions)
 }

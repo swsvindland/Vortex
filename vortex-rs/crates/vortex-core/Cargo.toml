@@ -43,10 +43,21 @@ libloadorder = "18"
 libloot = "0.29"
 # Plugin headers (master and light flags) for the plugins page.
 esplugin = "6"
+# The updater compares release versions (upstream uses the `semver` package).
+semver = "1"
+# Crash reports: frames with module offsets, symbolized when possible.
+backtrace = "0.3"
+# Baldur's Gate 3 paks: zlib and zstd compressed files (LZ4 is decoded in place).
+flate2 = "1"
+zstd = "0.14"
+# Tool icons: an executable's icon saved as PNG (upstream `icon-extract`).
+png = "0.18"
+# Reading Vortex's state (its LevelDB, copied first) for "Import from Vortex".
+rusty-leveldb = "4"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 tempfile = "3"

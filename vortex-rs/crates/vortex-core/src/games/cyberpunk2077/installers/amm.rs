@@ -192,7 +192,7 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
     match selected {
         Maybe::Found(found) => Ok(found.instructions),
         Maybe::NoMatch | Maybe::Conflict => {
-            fallback_or_fail_on_unresolvable_layout(InstallerType::Amm, tree)
+            fallback_or_fail_on_unresolvable_layout(env, InstallerType::Amm)
         }
     }
 }

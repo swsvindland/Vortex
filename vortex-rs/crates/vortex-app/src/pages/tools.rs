@@ -220,6 +220,7 @@ impl MainView {
         let view = cx.entity().downgrade();
         let engine = self.engine.clone();
         let menu_id = id.clone();
+        let (custom, name) = (tool.custom, tool.name.clone());
         controls = controls
             .child(Button::new(key("menu")).ghost().small().icon(icon("ellipsis-vertical")).dropdown_menu(move |menu, _, _| {
                 let (edit_view, edit_id) = (view.clone(), menu_id.clone());
@@ -236,7 +237,19 @@ impl MainView {
                             primary_engine.set_primary_tool(if is_primary { None } else { Some(primary_id.as_str()) })
                         }),
                 )
-                .item(PopupMenuItem::new("Delete").icon(icon("trash")).on_click(move |_, _, _| remove_engine.remove_tool(&remove_id)))
+                // Built-in tools are only hidden, so upstream asks first and
+                // says so; a tool the user added is deleted.
+                .item(if custom {
+                    PopupMenuItem::new("Delete").icon(icon("trash")).on_click(move |_, _, _| remove_engine.remove_tool(&remove_id))
+                } else {
+                    let (remove_view, remove_name) = (view.clone(), name.clone());
+                    PopupMenuItem::new("Remove").icon(icon("trash")).on_click(move |_, _, cx| {
+                        let _ = remove_view.update(cx, |this, cx| {
+                            this.removing_tool = Some((remove_id.clone(), remove_name.clone()));
+                            cx.notify();
+                        });
+                    })
+                })
             }))
             .child(divider());
         let run = id.clone();
@@ -273,7 +286,8 @@ impl MainView {
                     .bg(p.surface_high)
                     .text_size(px(18.))
                     .text_color(p.text_moderate)
-                    .child(initial(&tool.name)),
+                    // The icon from the tool's exe, else its initial (`exe_icon.rs`).
+                    .child(crate::pages::dashboard::tool_picture(&self.engine.snapshot().tool_icons, &tool.id, &initial(&tool.name), 32.)),
             )
             .child(
                 div()
@@ -303,7 +317,10 @@ impl MainView {
     /// Play or a tool: ask first when changes are waiting to be applied
     /// (upstream's "Pending deployment" question).
     pub fn launch(&mut self, target: LaunchTarget, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.engine.snapshot().needs_deploy {
+        // Upstream's start hooks: unresolved file conflicts stop the launch first.
+        if self.has_unresolved_conflicts() {
+            self.conflicts_ui.launch_check = true;
+        } else if self.engine.snapshot().needs_deploy {
             self.pending_launch = Some(target);
         } else {
             self.start_target(target, false);
@@ -370,6 +387,55 @@ impl MainView {
         scrim("pending-deployment-scrim", dialog)
     }
 
+    /// Upstream's `RemoveToolDialog` (LAZ-1764): a built-in tool can't be
+    /// deleted, only hidden; "+" brings it back.
+    pub fn render_remove_tool(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let name = self.removing_tool.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+        let dialog = div()
+            .id("remove-tool")
+            .w(px(440.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_6()
+            .rounded(px(8.))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.stroke_weak)
+            .shadow_xl()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(format!("Remove {name}?")))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(p.text_moderate)
+                    .child("This is a built-in tool, so it isn't deleted. You can add it back from Add tool."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("remove-tool-cancel").ghost().label("Cancel").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.removing_tool = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(Button::new("remove-tool-confirm").primary().label("Remove").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some((id, _)) = this.removing_tool.take() {
+                                this.engine.remove_tool(&id);
+                            }
+                            cx.notify();
+                        },
+                    ))),
+            );
+        scrim("remove-tool-scrim", dialog)
+    }
+
     /// The menu's pinned tools above Play (upstream `GameActions`).
     pub fn render_pinned_tools(&mut self, collapsed: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette();
@@ -410,7 +476,11 @@ impl MainView {
                     .when(!found, |d| d.opacity(0.4))
                     .cursor_pointer()
                     .hover(|s| s.border_color(p.stroke_subdued))
-                    .child(if running { icon("loader-circle").with_size(px(18.)).into_any_element() } else { initial(&name).into_any_element() })
+                    .child(if running {
+                        icon("loader-circle").with_size(px(18.)).into_any_element()
+                    } else {
+                        crate::pages::dashboard::tool_picture(&self.engine.snapshot().tool_icons, &id, &initial(&name), 24.)
+                    })
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                     .when(!running, |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.launch(LaunchTarget::Tool(run.clone()), window, cx)))
@@ -627,9 +697,10 @@ impl MainView {
             self.started_seen = started.seq;
             match started.on_start {
                 OnStart::Nothing => {}
-                OnStart::Hide => window.minimize_window(),
+                // Upstream hides the window (it stays in the tray).
+                OnStart::Hide => crate::tray::hide_or_minimize(window),
                 OnStart::HideRecover => {
-                    window.minimize_window();
+                    crate::tray::hide_or_minimize(window);
                     self.recover_after = started.tool.clone();
                 }
                 OnStart::Close => cx.quit(),
@@ -639,6 +710,7 @@ impl MainView {
             && !tools.iter().any(|t| &t.id == id && t.running)
         {
             self.recover_after = None;
+            crate::tray::show_main();
             window.activate_window();
         }
     }

@@ -4,7 +4,8 @@
 
 use anyhow::Result;
 
-use super::super::shared::{Env, InstallerType, install_or_cancel, use_fallback_or_fail};
+use super::super::dialogs::on_reaching_fallback;
+use super::super::shared::{Env, InstallerType, all_files, use_fallback_or_fail};
 use crate::install::Instruction;
 
 const ME: InstallerType = InstallerType::Fallback;
@@ -15,9 +16,8 @@ pub(super) fn test(_env: &Env) -> Result<bool> {
 
 pub(crate) fn install(env: &Env) -> Result<Vec<Instruction>> {
     // Upstream skips the question when the "install anyways" setting is on.
-    // TODO(prompt): "You Have Reached The Fallback Installer!" (promptUserToInstallOrCancelOnReachingFallback)
-    let decision = install_or_cancel(ME, "You Have Reached The Fallback Installer!");
-    use_fallback_or_fail(ME, env.tree, decision)
+    let decision = on_reaching_fallback(env, &all_files(env.tree));
+    use_fallback_or_fail(env, ME, decision)
 }
 
 #[cfg(test)]

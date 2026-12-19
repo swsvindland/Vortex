@@ -5,9 +5,12 @@ mod app;
 #[cfg(debug_assertions)]
 mod demo;
 mod fmt;
+mod i18n;
 mod nxm_handler;
 mod pages;
 mod theme;
+mod themes;
+mod tray;
 mod widgets;
 
 use std::sync::Arc;
@@ -21,6 +24,8 @@ use vortex_core::state::AppPaths;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let paths = AppPaths::default_location();
+    // A panic anywhere leaves a crash report that the next start shows.
+    vortex_core::crash::install_panic_hook(paths.log_dir(), "vortex-rs");
     let links: Vec<String> = args.iter().filter(|a| a.to_ascii_lowercase().starts_with("nxm://")).cloned().collect();
     // `--page mods|collections|downloads|dashboard|games|settings`
     let start_page = args
@@ -28,6 +33,8 @@ fn main() {
         .position(|a| a == "--page")
         .and_then(|i| args.get(i + 1))
         .and_then(|name| app::Page::from_name(name));
+    // Upstream's "Starts Vortex in the task bar": hidden, in the tray.
+    let start_minimized = args.iter().any(|a| a == "--start-minimized");
 
     // Already running? Hand over our links (or just a "show yourself") and exit.
     let forward_args = if links.is_empty() { vec!["--activate".to_string()] } else { links.clone() };
@@ -42,9 +49,14 @@ fn main() {
         Err(e) => {
             eprintln!("Vortex RS could not start: {e:#}");
             tracing::error!("startup failed: {e:#}");
+            // Release builds have no console: say it where it is seen.
+            show_error("Vortex RS could not start", &format!("{e:#}"));
             std::process::exit(1);
         }
     };
+    // Someone is there to answer the external changes dialog and the
+    // installers' questions (the CLI takes their defaults).
+    engine.set_interactive(true);
 
     let activate = Arc::new(AtomicBool::new(false));
     {
@@ -64,6 +76,12 @@ fn main() {
     for link in &links {
         engine.handle_nxm(link);
     }
+    // Checks for an update at launch and every 4 hours (installed copies).
+    engine.start_updater();
+    // Debug builds: `--crash-test` panics on the UI thread once the window is
+    // up, to see the crash report and the next start's dialog.
+    #[cfg(debug_assertions)]
+    let crash_test = args.iter().any(|a| a == "--crash-test");
     #[cfg(debug_assertions)]
     if let Some(kind) = args.iter().position(|a| a == "--demo").and_then(|i| args.get(i + 1)) {
         demo::show(&engine, kind);
@@ -76,14 +94,25 @@ fn main() {
     }
 
     // AllAssets: the full Lucide set, so icons can match Vortex's (puzzle, library, …).
+    // The chosen language and theme (upstream applies both before the first render).
+    let interface = engine.snapshot().settings.interface.clone();
+    i18n::set_language(&engine.paths.root, &interface.language);
+    tray::start();
+
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
+        theme::select(cx, &engine.paths.root, &interface.theme);
         app::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
+        })
+        .detach();
+        cx.on_app_quit(|_| {
+            tray::stop();
+            async {}
         })
         .detach();
 
@@ -102,10 +131,36 @@ fn main() {
                 cx.quit();
                 true
             });
+            tray::attach(window);
+            if start_minimized {
+                tray::hide_main();
+            }
             cx.new(|cx| app::MainView::new(engine, activate, start_page, window, cx))
         })
         .detach_and_log_err(cx);
+        #[cfg(debug_assertions)]
+        if crash_test {
+            cx.spawn(async |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                panic!("crash test (--crash-test)");
+            })
+            .detach();
+        }
     });
+}
+
+/// A blocking message box (before any window exists).
+fn show_error(title: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (title, text) = (wide(title), wide(text));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+    #[cfg(not(windows))]
+    let _ = (title, text);
 }
 
 fn init_logging(dir: &std::path::Path) -> Option<()> {

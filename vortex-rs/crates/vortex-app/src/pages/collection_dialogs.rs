@@ -63,7 +63,7 @@ pub enum MemberFilter {
 
 /// Scrim and frame shared by the dialogs. Like upstream's, they don't close
 /// on a click outside or on Escape: each has its own buttons.
-fn modal(id: &'static str, width: f32, title: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn modal(id: &'static str, width: f32, title: impl Into<SharedString>) -> Stateful<Div> {
     let p = palette();
     div()
         .id(id)
@@ -94,7 +94,7 @@ pub(crate) fn scrim(id: &'static str, dialog: impl IntoElement) -> impl IntoElem
         .child(dialog)
 }
 
-fn footer() -> Div {
+pub(crate) fn footer() -> Div {
     div().flex().flex_row().justify_end().gap_2()
 }
 
@@ -496,7 +496,7 @@ fn mods_count(i: &CollectionInstall) -> usize {
     i.members.iter().filter(|m| !m.optional).count()
 }
 
-fn text(p: &crate::theme::Palette, s: impl Into<SharedString>) -> Div {
+pub(crate) fn text(p: &crate::theme::Palette, s: impl Into<SharedString>) -> Div {
     div().text_size(px(14.)).text_color(p.text_moderate).child(s.into())
 }
 

@@ -1,16 +1,33 @@
 //! Pages of the content pane.
 
+pub mod categories;
 pub mod collection_dialogs;
+pub mod collection_manage;
 pub mod collections;
+pub mod conflicts;
 pub mod dashboard;
 pub mod downloads;
+pub mod external_changes;
 pub mod fomod_dialog;
+pub mod install_question;
 pub mod games;
+pub mod import_dialog;
+pub mod interface_settings;
+pub mod health_check;
+pub mod load_order;
+pub mod mod_details;
 pub mod mods;
+pub mod mods_table;
 pub mod plugins;
 pub mod profiles;
+pub mod question_dialog;
+pub mod scan;
 pub mod settings;
+pub mod shell;
+pub mod support;
+pub mod theme_settings;
 pub mod tools;
+pub mod updates;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
@@ -48,13 +65,14 @@ pub fn page_header(icon_name: &str, title: impl Into<SharedString>, subtitle: im
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(160.))
                         .flex()
                         .flex_col()
-                        .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).text_color(p.text_moderate).truncate().child(title.into()))
-                        .child(div().text_size(px(14.)).text_color(p.text_subdued).truncate().child(subtitle.into())),
+                        .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).text_color(p.text_moderate).truncate().child(crate::i18n::t(&title.into())))
+                        .child(div().text_size(px(14.)).text_color(p.text_subdued).truncate().child(crate::i18n::t(&subtitle.into()))),
                 )
-                .child(div().flex().flex_row().items_center().gap_2().flex_shrink_0().child(actions)),
+                // Actions wrap onto more rows rather than run off the page.
+                .child(div().flex().flex_row().flex_wrap().justify_end().items_center().gap_2().min_w_0().child(actions)),
         )
 }
 

@@ -27,6 +27,26 @@ pub struct Hovered {
     option: usize,
 }
 
+/// Upstream's `.zoom-backdrop` with the `.zoomed-image` (at most 90% of the
+/// window); a click closes it (upstream: on the image only).
+fn render_zoomed(image: std::path::PathBuf, cx: &mut Context<MainView>) -> impl IntoElement {
+    div()
+        .id("fomod-image-zoomed")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0., 0., 0., 0.5))
+        .occlude()
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.fomod_zoomed = None;
+            cx.notify();
+        }))
+        .child(img(image).w(relative(0.9)).h(relative(0.9)).object_fit(ObjectFit::Contain))
+}
+
 impl MainView {
     pub fn render_installer_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
@@ -119,8 +139,24 @@ impl MainView {
                             .border_l_1()
                             .border_color(p.stroke_weak)
                             .bg(p.panel_dark)
-                            .when_some(image, |d, image| {
-                                d.child(div().h(px(280.)).flex_none().flex().items_center().justify_center().child(img(image).max_w_full().max_h_full()))
+                            .when_some(image.clone(), |d, image| {
+                                // Click to enlarge, like upstream's `ZoomableImage`.
+                                let zoom = image.clone();
+                                d.child(
+                                    div()
+                                        .id("fomod-image")
+                                        .h(px(280.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.fomod_zoomed = Some(zoom.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(img(image).max_w_full().max_h_full()),
+                                )
                             })
                             .child(
                                 div()
@@ -135,7 +171,16 @@ impl MainView {
                     ),
             )
             .child(self.render_dialog_footer(&view, cx));
-        scrim("fomod-installer-scrim", dialog).into_any_element()
+        // The enlarged image, while it is still the one shown.
+        if self.fomod_zoomed.is_some() && self.fomod_zoomed != image {
+            self.fomod_zoomed = None;
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .child(scrim("fomod-installer-scrim", dialog))
+            .when_some(self.fomod_zoomed.clone(), |d, zoomed| d.child(render_zoomed(zoomed, cx)))
+            .into_any_element()
     }
 
     /// The option whose description shows: the one under the pointer, else

@@ -31,6 +31,10 @@ struct Row {
     last_used: Option<chrono::DateTime<chrono::Utc>>,
     /// "Game Settings" and "Save Games", for games that have them.
     features: Option<(bool, bool)>,
+    /// Whether the game keeps its saves where Vortex can point it per profile.
+    saves_feature: bool,
+    /// "LOOT Rules", for games with plugins.
+    loot_rules: Option<bool>,
 }
 
 impl MainView {
@@ -78,7 +82,11 @@ impl MainView {
         let (rows, total, busy) = {
             let s = self.engine.snapshot();
             let gs = &s.game_state;
-            let has_features = self.engine.game().is_some_and(|g| g.game_settings(s.game.as_ref().and_then(|g| g.store.as_ref())).is_some());
+            let settings = self.engine.game().and_then(|g| g.game_settings(s.game.as_ref().and_then(|g| g.store.as_ref())));
+            let has_features = settings.is_some();
+            // Starfield has game settings but no save game setting.
+            let saves_feature = settings.is_some_and(|s| s.saves_ini.is_some());
+            let has_plugins = self.engine.game().is_some_and(|g| g.loot().is_some());
             let rows: Vec<Row> = gs
                 .profiles_sorted()
                 .into_iter()
@@ -90,6 +98,8 @@ impl MainView {
                     collection: pr.collection.as_ref().map(|c| gs.collections.get(c).map(|e| e.name.clone()).unwrap_or_else(|| c.clone())),
                     last_used: pr.last_activated,
                     features: has_features.then_some((pr.local_game_settings, pr.local_saves)),
+                    saves_feature,
+                    loot_rules: has_plugins.then_some(pr.local_loot_rules),
                 })
                 .collect();
             let busy = s.deploying || s.installs.iter().any(|i| i.stage.is_running());
@@ -265,7 +275,7 @@ impl MainView {
                                             cx.notify();
                                         })),
                                 )
-                                .child(
+                                .when(row.saves_feature, |d| d.child(
                                     Checkbox::new(SharedString::from(format!("profile-saves-{}", row.id)))
                                         .label("Save Games")
                                         .tooltip("This profile has its own save games")
@@ -276,7 +286,25 @@ impl MainView {
                                             }
                                             cx.notify();
                                         })),
-                                ),
+                                )),
+                        )
+                    })
+                    .when_some(row.loot_rules, |d, on| {
+                        // Upstream's `local_loot_rules` profile feature.
+                        let id = row.id.clone();
+                        d.child(
+                            div().flex().flex_row().pt_1().text_size(px(12.)).child(
+                                Checkbox::new(SharedString::from(format!("profile-loot-rules-{}", row.id)))
+                                    .label("LOOT Rules")
+                                    .tooltip("This profile has its own plugin rules and groups")
+                                    .checked(on)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        if let Err(e) = this.engine.set_profile_loot_rules(&id, *checked) {
+                                            this.engine.notify(Level::Error, format!("{e:#}"));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                         )
                     }),
             )

@@ -41,16 +41,75 @@ enum Command {
     /// Download a collection's manifest (no mods) and list what it needs and
     /// what Vortex RS doesn't handle. A later install reuses the download.
     Inspect { url: String },
+    /// Install a collection from its unpacked folder (the one holding
+    /// collection.json) without Nexus Mods: nothing is downloaded, so its
+    /// archives must already be in the download folder.
+    InstallLocal {
+        folder: std::path::PathBuf,
+        /// Also install the collection's optional mods.
+        #[arg(long)]
+        optional: bool,
+        /// Which profile: auto, current or new (as for install).
+        #[arg(long, default_value = "auto")]
+        profile: String,
+    },
+    /// Try a collection without touching the game: download its mods into the
+    /// game's download folder (a later install reuses them), run every
+    /// installer into a scratch folder phase by phase, and report.
+    Rehearse {
+        url: String,
+        /// Scratch folder for the stand-in game folder and the report.
+        #[arg(long)]
+        work: std::path::PathBuf,
+        /// Include the optional mods.
+        #[arg(long)]
+        optional: bool,
+        /// Only download, don't run installers.
+        #[arg(long)]
+        download_only: bool,
+        /// Don't download: rehearse with the archives already here.
+        #[arg(long)]
+        no_download: bool,
+        /// Only the first n members.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Deploy enabled mods into the game folder.
     Deploy,
     /// Remove everything this app deployed.
     Purge,
+    /// Write a support bundle (logs, crash reports, settings without secrets,
+    /// state summaries) to attach to a bug report. Nothing is sent.
+    SupportBundle,
+    /// Look for a newer Vortex RS release on GitHub (nothing is downloaded).
+    CheckUpdate {
+        /// Include pre-releases (the Beta channel).
+        #[arg(long)]
+        beta: bool,
+    },
+    /// What "Import from Vortex" would bring over: the games Vortex manages,
+    /// with their mods, profiles, downloads and deployed files. Vortex's
+    /// database is read from a copy; nothing is imported or changed.
+    ImportScan {
+        /// Vortex's data folder (default: %APPDATA%\Vortex).
+        #[arg(long)]
+        from: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
-    let engine = Engine::new()?;
-    let _guard = init_logging(&engine.paths.log_dir());
     let cli = Cli::parse();
+    let paths = vortex_core::state::AppPaths::default_location();
+    vortex_core::crash::install_panic_hook(paths.log_dir(), "vortex-cli");
+    let engine = match Engine::with_paths(paths) {
+        Ok(e) => e,
+        Err(e) => {
+            // Most likely the app holds the data folder (one writer at a time).
+            eprintln!("{e:#}");
+            std::process::exit(2);
+        }
+    };
+    let _guard = init_logging(&engine.paths.log_dir());
     match cli.command {
         Command::Status => status(&engine),
         Command::Login => {
@@ -132,10 +191,47 @@ fn main() -> Result<()> {
             print_failures(&engine);
             result
         }
+        Command::InstallLocal { folder, optional, profile } => {
+            let target = vortex_core::profiles::ProfileTarget::parse(&profile)
+                .ok_or_else(|| anyhow::anyhow!("--profile must be auto, current or new"))?;
+            let started = Instant::now();
+            let engine2 = engine.clone();
+            let handle = std::thread::spawn(move || {
+                engine2.block_on(engine2.install_collection_from_folder(folder, optional, target))
+            });
+            let mut last = String::new();
+            while !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(500));
+                let line = progress_line(&engine);
+                if line != last {
+                    println!("[{:>5}s] {line}", started.elapsed().as_secs());
+                    last = line;
+                }
+            }
+            let result = handle.join().expect("install thread");
+            engine.flush();
+            print_failures(&engine);
+            result
+        }
         Command::Inspect { url } => {
             let report = engine.block_on(engine.inspect_collection(&url))?;
             engine.flush();
             print!("{report}");
+            Ok(())
+        }
+        Command::Rehearse { url, work, optional, download_only, no_download, limit } => {
+            let opts = vortex_core::collections::rehearse::RehearseOptions {
+                include_optional: optional,
+                download: !no_download,
+                install: !download_only,
+                work: work.clone(),
+                limit,
+            };
+            let log: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::new(|line| println!("{line}"));
+            let report = engine.block_on(engine.rehearse_collection(&url, opts, log))?;
+            engine.flush();
+            print!("{report}");
+            println!("Report: {}", work.join("rehearsal.json").display());
             Ok(())
         }
         Command::Deploy => {
@@ -160,6 +256,52 @@ fn main() -> Result<()> {
             wait_until(&engine, |s| s.activity.is_none(), Duration::from_secs(600));
             for n in &engine.snapshot().notifications {
                 println!("{}", n.text);
+            }
+            Ok(())
+        }
+        Command::SupportBundle => {
+            engine.flush();
+            let path = vortex_core::support::create_bundle(&engine.paths, &[])?;
+            println!("Support bundle saved: {}", path.display());
+            Ok(())
+        }
+        Command::ImportScan { from } => {
+            use vortex_core::import::vortex::{VortexData, VortexLocation, summarize};
+            let Some(location) = from.map(|userdata| VortexLocation { userdata }).or_else(VortexLocation::default_location) else {
+                bail!("Vortex's data folder can't be found");
+            };
+            if !location.exists() {
+                bail!("Vortex's data wasn't found at {}", location.db().display());
+            }
+            let data = VortexData::load(&location, &engine.paths.root.join("tmp"))?;
+            let games = summarize(&data);
+            for g in &games {
+                println!(
+                    "{:<28} {:<16} mods {:>5}  collections {:>3}  profiles {:>3}  downloads {:>5}  deployed {:>6}{}",
+                    g.name,
+                    g.id,
+                    g.mods,
+                    g.collections,
+                    g.profiles,
+                    g.downloads,
+                    g.deployed,
+                    if g.supported { "" } else { "  (not supported yet)" }
+                );
+            }
+            println!("{} games", games.len());
+            Ok(())
+        }
+        Command::CheckUpdate { beta } => {
+            use vortex_core::updater::{CURRENT_VERSION, UpdateChannel, UpdateClient};
+            let channel = if beta { UpdateChannel::Beta } else { UpdateChannel::Stable };
+            let client = UpdateClient::new()?;
+            match engine.block_on(client.check(channel, CURRENT_VERSION))? {
+                Some(offer) => {
+                    println!("Vortex RS {} is available (running {CURRENT_VERSION}): {}", offer.version, offer.page);
+                    println!();
+                    println!("{}", offer.notes_markdown());
+                }
+                None => println!("Vortex RS {CURRENT_VERSION} is up to date ({} has no newer release)", client.repo()),
             }
             Ok(())
         }
@@ -188,6 +330,17 @@ fn status(engine: &Engine) -> Result<()> {
     println!("Mods: {} installed, {} enabled", s.game_state.mods.len(), enabled);
     println!("Collections: {}", s.game_state.collections.len());
     println!("Downloads: {}", s.downloads.files.len());
+    if let Some(g) = &s.game {
+        println!("Staging folder: {}", engine.paths.staging(&g.id).display());
+        let method = s.settings.deploy_methods.get(&g.id).and_then(|m| vortex_core::deploy::DeployMethod::from_id(m));
+        println!("Deployment method: {}", method.map(|m| m.name()).unwrap_or("not chosen yet"));
+    }
+    for p in &s.state_problems {
+        println!("Problem: {} could not be read ({}); deploy and purge refuse until it is restored", match p {
+            vortex_core::storage_ops::StateProblem::Settings(_) => "the settings".to_string(),
+            vortex_core::storage_ops::StateProblem::Game { game, .. } => format!("{game}'s mod list"),
+        }, p.error());
+    }
     Ok(())
 }
 

@@ -112,19 +112,20 @@ pub(super) fn install(env: &Env) -> Result<Vec<Instruction>> {
         &|| toplevel_layout(tree),
     ]);
     let Maybe::Found(selected) = selected else {
-        return fallback_or_fail_on_unresolvable_layout(ME, tree);
+        return fallback_or_fail_on_unresolvable_layout(env, ME);
     };
     if selected.kind != PROTECTED && selected.kind != TOPLEVEL {
         return Ok(selected.instructions);
     }
-    match confirm_protected_instructions(ME, CONFIG_XML_MOD_PROTECTED_FILES, selected) {
+    match confirm_protected_instructions(env, ME, CONFIG_XML_MOD_PROTECTED_FILES, selected) {
         Some(confirmed) => Ok(confirmed.instructions),
         None => bail!("{ME}: user chose to cancel installing to protected paths"),
     }
 }
 
 /// `configXmlAllowedInMultiInstructions`: `None` when the user cancels.
-pub(super) fn allowed_in_multi_instructions(tree: &FileTree) -> Option<Instructions> {
+pub(super) fn allowed_in_multi_instructions(env: &Env) -> Option<Instructions> {
+    let tree = env.tree;
     let selected =
         first_matching_layout(&[&|| protected_layout(tree), &|| canon_layout(tree), &|| {
             mergeable_layout(tree)
@@ -136,7 +137,7 @@ pub(super) fn allowed_in_multi_instructions(tree: &FileTree) -> Option<Instructi
         }),
         Maybe::Found(found) if found.kind != PROTECTED => Some(found),
         Maybe::Found(found) => {
-            confirm_protected_instructions(ME, CONFIG_XML_MOD_PROTECTED_FILES, found)
+            confirm_protected_instructions(env, ME, CONFIG_XML_MOD_PROTECTED_FILES, found)
         }
     }
 }

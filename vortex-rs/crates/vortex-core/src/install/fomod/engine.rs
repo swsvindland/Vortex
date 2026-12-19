@@ -105,8 +105,9 @@ pub(super) struct Decision<'c> {
     pub warnings: Vec<String>,
 }
 
-/// Run the script. With `preset`, recorded choices are replayed (see
-/// [`match_choices`]); groups without a recorded choice get the defaults.
+/// Run the script. With `preset`, recorded choices are replayed as
+/// upstream's headless executor does ([`select_replay`], [`match_choices`]);
+/// without, every group gets its defaults.
 pub(super) fn run<'c>(config: &'c ModuleConfig, preset: Option<&FomodChoices>, probe: &FileProbe) -> Decision<'c> {
     let mut env = Env { flags: HashMap::new(), probe };
     let mut decision =
@@ -134,8 +135,13 @@ pub(super) fn run<'c>(config: &'c ModuleConfig, preset: Option<&FomodChoices>, p
         let mut groups = Vec::with_capacity(step.groups.len());
         for group in &step.groups {
             let preset_group = preset_groups.get(&occurrence(&mut seen_groups, &group.name)).copied();
-            let types: Vec<PluginType> = group.plugins.iter().map(|p| env.plugin_type(&p.type_descriptor)).collect();
-            let selected = select(group, &types, preset_group, &mut decision.warnings);
+            let mut types: Vec<PluginType> =
+                group.plugins.iter().map(|p| env.plugin_type(&p.type_descriptor)).collect();
+            let selected = if preset.is_some() {
+                select_replay(group, &mut types, preset_group, &mut decision.warnings)
+            } else {
+                select(group, &types, None, &mut decision.warnings)
+            };
             let mut choices = Vec::new();
             for (idx, plugin) in group.plugins.iter().enumerate() {
                 if selected[idx] {
@@ -236,6 +242,58 @@ pub(super) fn select(
             types.iter().position(|t| *t == PluginType::Recommended).or_else(|| (0..count).find(|&i| usable(i)));
         if let Some(i) = fallback {
             selected[i] = true;
+        }
+    }
+    selected
+}
+
+/// Select the plugins of one group when replaying recorded choices without a
+/// dialog, as upstream's headless executor does (fomod-installer
+/// `XmlScriptExecutor.preselectOptions` then `fixSelected`, preset given and
+/// not preselect):
+///
+/// - every recorded option is selected, even one whose conditions fail here:
+///   upstream turns it into `CouldBeUsable` ("force preset options to be
+///   selectable"), so `types` is updated too. During a collection install
+///   the curator's plugins aren't all deployed or active yet, so these
+///   conditions fail far more often than on the curator's system;
+/// - Required options always are, and nothing else is: Recommended defaults
+///   don't apply while replaying, and group limits aren't enforced on
+///   recorded choices;
+/// - SelectAll selects everything, or only the recorded and Required options
+///   when the group has recorded choices; a SelectExactlyOne group left empty
+///   gets its first option;
+/// - finally options still `NotUsable` are dropped.
+pub(super) fn select_replay(
+    group: &Group,
+    types: &mut [PluginType],
+    recorded: Option<&FomodGroupChoice>,
+    warnings: &mut Vec<String>,
+) -> Vec<bool> {
+    let count = group.plugins.len();
+    let mut selected = vec![false; count];
+    let mut any_recorded = false;
+    if let Some(recorded) = recorded {
+        for i in match_choices(group, recorded, warnings) {
+            if types[i] == PluginType::NotUsable {
+                tracing::debug!(option = group.plugins[i].name, group = group.name, "recorded choice forced usable");
+                types[i] = PluginType::CouldBeUsable;
+            }
+            selected[i] = true;
+            any_recorded = true;
+        }
+    }
+    for i in 0..count {
+        if types[i] == PluginType::Required || (group.kind == GroupType::All && !any_recorded) {
+            selected[i] = true;
+        }
+    }
+    if group.kind == GroupType::ExactlyOne && count > 0 && !selected.contains(&true) {
+        selected[0] = true;
+    }
+    for i in 0..count {
+        if types[i] == PluginType::NotUsable {
+            selected[i] = false;
         }
     }
     selected

@@ -10,6 +10,7 @@
 //!   directory of the archive; directories end with `/`;
 //! * paths keep the archive's original casing.
 
+pub mod csharp;
 pub mod fomod;
 pub mod pipeline;
 pub mod replicate;
@@ -35,6 +36,9 @@ pub enum Instruction {
     Attribute { key: String, value: serde_json::Value },
     /// Upstream `type: "error"`; `fatal` maps to `value: "fatal"`.
     Error { message: String, fatal: bool },
+    /// An INI setting (upstream `type: "iniedit"`): written into a
+    /// `From Installer [<ini>].ini` tweak of the mod, turned on.
+    IniEdit { destination: String, section: String, key: String, value: String },
 }
 
 /// FOMOD choices recorded in a collection (upstream `IChoiceType`).
@@ -89,11 +93,85 @@ pub struct InstallContext<'a> {
     pub prompt: Option<&'a dyn FomodPrompt>,
 }
 
-/// Asks the user through the FOMOD installer dialog.
+/// Asks the user through the FOMOD installer dialog, and the questions
+/// installers ask on the way (upstream `api.showDialog`).
 pub trait FomodPrompt: Send + Sync {
     /// Show `dialog` for `mod_name` and wait for the answer: the choices made,
     /// or `None` when the user cancelled.
     fn ask(&self, mod_name: &str, dialog: fomod::FomodDialog) -> Option<FomodChoices>;
+
+    /// Show `question` for `mod_name` and wait: the index of the button
+    /// clicked, or `None` when the dialog went away unanswered (the app
+    /// closing), which callers treat as their cancel.
+    fn question(&self, _mod_name: &str, _question: Question) -> Option<usize> {
+        None
+    }
+
+    /// Called before the FOMOD dialog shows (upstream `awaitNextPhaseDeployment`):
+    /// a collection install deploys what it installed so far, so the
+    /// installer's conditions see those files.
+    fn before_dialog(&self) {}
+
+    /// A setting an installer keeps between installs (upstream extensions'
+    /// own settings, e.g. Cyberpunk's "Don't prompt when reaching the fallback installer").
+    fn flag(&self, _key: &str) -> bool {
+        false
+    }
+
+    fn set_flag(&self, _key: &str, _value: bool) {}
+}
+
+/// What a question dialog looks like (upstream `DialogType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionKind {
+    Question,
+    Info,
+    Error,
+}
+
+/// A question an install asks: upstream's `api.showDialog(type, title, content, actions)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub kind: QuestionKind,
+    pub title: String,
+    /// The text: Markdown when [`Question::markdown`] (upstream `md`),
+    /// else plain text whose line breaks show (upstream `text` and `bbcode`).
+    pub text: String,
+    pub markdown: bool,
+    /// Details under the text in a box (upstream `message`).
+    pub message: Option<String>,
+    /// The buttons, left to right (upstream `actions`).
+    pub buttons: Vec<String>,
+}
+
+impl Question {
+    pub fn new(kind: QuestionKind, title: impl Into<String>, text: impl Into<String>, buttons: &[&str]) -> Self {
+        Question {
+            kind,
+            title: title.into(),
+            text: text.into(),
+            markdown: false,
+            message: None,
+            buttons: buttons.iter().map(|b| b.to_string()).collect(),
+        }
+    }
+
+    pub fn markdown(mut self) -> Self {
+        self.markdown = true;
+        self
+    }
+
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+
+    /// Ask through `prompt` and return the label of the button clicked;
+    /// `None` when there is no one to ask or the dialog went unanswered.
+    pub fn ask(self, prompt: &dyn FomodPrompt, mod_name: &str) -> Option<String> {
+        let buttons = self.buttons.clone();
+        prompt.question(mod_name, self).and_then(|i| buttons.get(i).cloned())
+    }
 }
 
 /// The user cancelled the install (upstream `UserCanceled`): not reported as an error.
