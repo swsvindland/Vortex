@@ -5,11 +5,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow};
 
 use super::layouts::REDMOD_SCRIPTS_MODDED_DIR;
+use crate::runtime::shown_to;
 use super::load_order::{WINDOWS_LINE_ENDING, mod_list_on_disk, now_millis, write_file_atomically};
 
 /// `V2077_DIR`: the extension's own folder in the game folder.
@@ -38,9 +39,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A game-relative path with native separators (upstream joins with win32 paths).
 fn in_game(game_dir: &Path, relative: &str) -> PathBuf {
-    relative
-        .split('/')
-        .fold(game_dir.to_path_buf(), |path, part| path.join(part))
+    crate::spelling::on_disk(game_dir, relative)
 }
 
 /// What a finished redMod run said.
@@ -82,12 +81,12 @@ pub(crate) fn deploy_args(game_dir: &Path) -> Vec<String> {
         "deploy".to_string(),
         "-reportProgress".to_string(),
         "-root".to_string(),
-        game_dir.display().to_string(),
+        shown_to(game_dir, game_dir),
         format!(
             "-rttiSchemaPath={}",
-            in_game(game_dir, REDMODDING_RTTI_METADATA_FILE_PATH).display()
+            shown_to(game_dir, &in_game(game_dir, REDMODDING_RTTI_METADATA_FILE_PATH))
         ),
-        format!("-modlist={}", mod_list_path(game_dir).display()),
+        format!("-modlist={}", shown_to(game_dir, &mod_list_path(game_dir))),
     ]
 }
 
@@ -137,11 +136,8 @@ fn run_deploy(game_dir: &Path) -> Result<DeployOutcome> {
     let args = deploy_args(game_dir);
     tracing::debug!("Running {} {}", exe.display(), args.join(" "));
 
-    let mut command = Command::new(&exe);
-    command.args(&args).stdin(Stdio::null());
-    if let Some(dir) = exe.parent() {
-        command.current_dir(dir);
-    }
+    let mut command = crate::runtime::program(game_dir, &exe, &args, exe.parent().unwrap_or(game_dir))?;
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -336,7 +332,9 @@ mod tests {
         fs::write(at("r6/cache/modded/stale.bin"), "").unwrap();
 
         let error = deploy(game.path(), &["B".to_string(), "A".to_string()]).unwrap_err();
-        assert!(error.to_string().starts_with("Couldn't run"), "{error:#}");
+        // On Linux it would run in the game's Proton, and the game isn't in Steam.
+        let expected = if cfg!(windows) { "Couldn't run" } else { "Only Windows games installed through Steam" };
+        assert!(error.to_string().starts_with(expected), "{error:#}");
         assert_eq!(
             fs::read_to_string(at(V2077_MODLIST_PATH)).unwrap(),
             "B\r\nA"

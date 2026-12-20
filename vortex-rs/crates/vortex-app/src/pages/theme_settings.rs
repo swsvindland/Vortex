@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
@@ -16,6 +16,7 @@ use vortex_core::engine::Level;
 
 use crate::app::MainView;
 use crate::i18n::{t, tr};
+use crate::nav::{self, Nav as _};
 use crate::pages::page_body;
 use crate::pages::settings::section;
 use crate::theme::palette;
@@ -141,16 +142,16 @@ impl MainView {
                 .gap_6()
                 .child(div().flex().flex_col().gap_2().children(list.iter().map(|theme| {
                     let name = theme.name.clone();
-                    Radio::new(SharedString::from(format!("theme-{}", theme.name))).label(theme.name.clone()).checked(theme.name == current).on_click(cx.listener(
+                    nav::control(Radio::new(SharedString::from(format!("theme-{}", theme.name))).label(theme.name.clone()).checked(theme.name == current).on_click(cx.listener(
                         move |this, _: &bool, _, cx| this.select_theme(&name, cx),
-                    ))
+                    )))
                 })))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(Button::new("theme-clone").small().outline().label(t("Clone")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        .child(nav::button("theme-clone").small().outline().label(t("Clone")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             let from = this.current_theme();
                             let initial = if from == "default" { String::new() } else { from.clone() };
                             let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Theme Name")).default_value(initial));
@@ -163,13 +164,13 @@ impl MainView {
                             cx.notify();
                         })))
                         .when(custom, |d| {
-                            d.child(Button::new("theme-remove").small().outline().label(t("Remove")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            d.child(nav::button("theme-remove").small().outline().label(t("Remove")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.shell.theme.confirm_remove = Some(this.current_theme());
                                 cx.notify();
                             })))
                         })
                         .child(
-                            Button::new("theme-reload")
+                            nav::icon_button("theme-reload", 24.)
                                 .small()
                                 .ghost()
                                 .icon(crate::widgets::icon("refresh-cw"))
@@ -199,7 +200,7 @@ impl MainView {
                 .gap_2()
                 .text_size(px(13.))
                 .child(div().w(px(220.)).child(label))
-                .child(Button::new(SharedString::from(format!("{id}-less"))).xsmall().outline().label("\u{2212}").disabled(value <= min).on_click(cx.listener(
+                .child(nav::button(SharedString::from(format!("{id}-less"))).xsmall().outline().label("\u{2212}").disabled(value <= min).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         if let Some(e) = this.shell.theme.editor.as_mut() {
                             set(e, value.saturating_sub(step).max(min));
@@ -207,7 +208,7 @@ impl MainView {
                         cx.notify();
                     },
                 )))
-                .child(Button::new(SharedString::from(format!("{id}-more"))).xsmall().outline().label("+").disabled(value >= max).on_click(cx.listener(
+                .child(nav::button(SharedString::from(format!("{id}-more"))).xsmall().outline().label("+").disabled(value >= max).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         if let Some(e) = this.shell.theme.editor.as_mut() {
                             set(e, (value + step).min(max));
@@ -225,7 +226,7 @@ impl MainView {
                 .gap_2()
                 .text_size(px(13.))
                 .child(div().w(px(220.)).child(label))
-                .child(Button::new(SharedString::from(format!("font-{headings}"))).small().outline().label(value).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .child(nav::button(SharedString::from(format!("font-{headings}"))).small().outline().label(value).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(e) = this.shell.theme.editor.as_mut() {
                         e.font_menu = if e.font_menu == Some(headings) { None } else { Some(headings) };
                     }
@@ -240,7 +241,7 @@ impl MainView {
                             .left(px(228.))
                             .w(px(220.))
                             .max_h(px(260.))
-                            .overflow_y_scroll()
+                            .overflow_y_scroll().nav_scroll()
                             .flex()
                             .flex_col()
                             .p_1()
@@ -258,7 +259,7 @@ impl MainView {
                                     .hover(|s| s.bg(p.tint_mid))
                                     .font_family(font)
                                     .child(font)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if let Some(e) = this.shell.theme.editor.as_mut() {
                                             if headings {
                                                 e.font_headings = font.to_string();
@@ -285,7 +286,7 @@ impl MainView {
                 .gap_2()
                 .text_size(px(12.))
                 .child(div().text_color(p.text_moderate).child(*name))
-                .child(ColorPicker::new(state).small())
+                .child(nav::control(ColorPicker::new(state).small()))
         }));
         let sample = |font: &str| div().text_size(px(12.)).text_color(p.text_subdued).font_family(font.to_string()).child(t("The quick brown fox jumps over the lazy dog"));
 
@@ -308,27 +309,27 @@ impl MainView {
                 |e, v| e.dashlet_height = v,
             ))
             .child(colours)
-            .child(Switch::new("theme-dark").label(t("Dark Theme")).checked(editor.dark).on_click(cx.listener(|this, checked: &bool, _, cx| {
+            .child(nav::control(Switch::new("theme-dark").label(t("Dark Theme")).checked(editor.dark).on_click(cx.listener(|this, checked: &bool, _, cx| {
                 if let Some(e) = this.shell.theme.editor.as_mut() {
                     e.dark = *checked;
                 }
                 cx.notify();
-            })))
+            }))))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(Button::new("theme-css").ghost().small().label(t("Edit CSS manually...")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("theme-css").ghost().small().label(t("Edit CSS manually...")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open_path(&theme_dir, cx)
                     })))
                     .child(div().flex_1())
-                    .child(Button::new("theme-revert").outline().small().label(t("Revert")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("theme-revert").outline().small().label(t("Revert")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.shell.theme.editor = None;
                         cx.notify();
                     })))
-                    .child(Button::new("theme-apply").primary().small().label(t("Apply")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_theme_editor(cx)))),
+                    .child(nav::button("theme-apply").primary().small().label(t("Apply")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_theme_editor(cx)))),
             )
     }
 
@@ -355,7 +356,7 @@ impl MainView {
             let problem = (!name.is_empty()).then(|| themes::name_problem(&root, &name)).flatten();
             let ok = !name.is_empty() && problem.is_none();
             let dialog = modal(t("Enter a name"))
-                .child(Input::new(&input))
+                .child(nav::text_field(Input::new(&input)))
                 .when_some(problem, |d, e| d.child(div().text_size(px(12.)).text_color(p.danger).child(t(e))))
                 .child(
                     div()
@@ -363,11 +364,11 @@ impl MainView {
                         .flex_row()
                         .gap_2()
                         .child(div().flex_1())
-                        .child(Button::new("clone-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("clone-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.shell.theme.clone = None;
                             cx.notify();
                         })))
-                        .child(Button::new("clone-ok").primary().label(t("Clone")).disabled(!ok).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("clone-ok").primary().label(t("Clone")).disabled(!ok).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let root = this.engine.paths.root.clone();
                             match themes::clone_theme(&root, &from, &name) {
                                 Ok(()) => {
@@ -390,11 +391,11 @@ impl MainView {
                         .flex_row()
                         .gap_2()
                         .child(div().flex_1())
-                        .child(Button::new("remove-theme-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("remove-theme-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.shell.theme.confirm_remove = None;
                             cx.notify();
                         })))
-                        .child(Button::new("remove-theme-ok").danger().label(t("Confirm")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("remove-theme-ok").danger().label(t("Confirm")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.shell.theme.confirm_remove = None;
                             match themes::remove_theme(&this.engine.paths.root, &theme) {
                                 Ok(()) => this.select_theme("default", cx),

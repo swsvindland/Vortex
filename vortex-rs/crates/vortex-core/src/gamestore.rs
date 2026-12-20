@@ -276,7 +276,11 @@ pub mod steam {
 
     /// Install folder of a Steam app, if installed.
     pub fn find_app(app_id: &str) -> Option<PathBuf> {
-        for lib in libraries() {
+        find_app_in(app_id, &libraries())
+    }
+
+    pub fn find_app_in(app_id: &str, libraries: &[PathBuf]) -> Option<PathBuf> {
+        for lib in libraries {
             let acf = lib.join("steamapps").join(format!("appmanifest_{app_id}.acf"));
             let Ok(text) = fs::read_to_string(&acf) else { continue };
             let kv = parse_vdf(&text);
@@ -293,14 +297,6 @@ pub mod steam {
             }
         }
         None
-    }
-
-    /// Proton prefix (`compatdata/<app>/pfx`) for a Windows game run on Linux.
-    pub fn proton_prefix(app_id: &str) -> Option<PathBuf> {
-        libraries()
-            .into_iter()
-            .map(|lib| lib.join("steamapps/compatdata").join(app_id).join("pfx"))
-            .find(|p| p.is_dir())
     }
 
     #[cfg(test)]
@@ -384,7 +380,7 @@ pub mod epic {
 
 /// Validate that `path` looks like the game (all required files exist).
 pub fn has_required_files(path: &Path, required: &[&str]) -> bool {
-    required.iter().all(|f| path.join(f).exists())
+    required.iter().all(|f| crate::spelling::on_disk(path, f).exists())
 }
 
 // ---------------------------------------------------------------------------

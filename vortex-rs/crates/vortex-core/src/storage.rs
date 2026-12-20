@@ -407,8 +407,9 @@ pub fn suggest_staging(game_dir: &Path, userdata: &Path) -> String {
     }
 }
 
-/// A file's identity on disk (volume and file index), which survives renames
-/// and edits in place but not a replacement by another file.
+/// A file's identity on disk (volume and file index, and on Linux when it was
+/// made), which survives renames and edits in place but not a replacement by
+/// another file.
 pub fn file_id(p: &Path) -> Option<String> {
     #[cfg(windows)]
     {
@@ -426,7 +427,12 @@ pub fn file_id(p: &Path) -> Option<String> {
     {
         use std::os::unix::fs::MetadataExt;
         let md = fs::metadata(p).ok()?;
-        Some(format!("{:x}-{:x}", md.dev(), md.ino()))
+        // A new file can get the number of one just deleted.
+        let born = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Some(match born {
+            Some(b) => format!("{:x}-{:x}-{:x}", md.dev(), md.ino(), b.as_nanos()),
+            None => format!("{:x}-{:x}", md.dev(), md.ino()),
+        })
     }
 }
 

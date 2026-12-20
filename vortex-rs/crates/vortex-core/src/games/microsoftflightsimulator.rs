@@ -12,6 +12,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use super::conanexiles::StopPatternInstaller;
+use super::generic::UserDirs;
 use super::{GameSupport, ModType};
 use crate::gamestore::StoreIds;
 use crate::install::{InstallContext, Installer, Instruction, Supported, paths};
@@ -29,15 +30,16 @@ pub const MOD_TYPE_PACK: &str = "msfs-pack";
 /// The game's `LocalCache` (`findLocalCache`): the Store app's, the
 /// dashboard's, or the Steam copy's under `%APPDATA%`; `VORTEX_RS_GAME_LOCAL`
 /// stands in for it.
-fn local_cache() -> Option<PathBuf> {
+fn local_cache(game_dir: &Path) -> Option<PathBuf> {
     if let Some(dir) = super::gamebryo::local_override() {
         return Some(dir);
     }
-    let local = dirs::data_local_dir()?;
+    let dirs = UserDirs::of(game_dir);
+    let local = &dirs.local_app_data;
     let candidates = [
         local.join("Packages").join(format!("{MS_APPID}_{PACKAGE_ID}")).join("LocalCache"),
         local.join("Packages").join(format!("Microsoft.FlightDashboard_{PACKAGE_ID}")).join("LocalCache"),
-        dirs::data_dir()?.join("Microsoft Flight Simulator"),
+        dirs.app_data.join("Microsoft Flight Simulator"),
     ];
     candidates.into_iter().find(|c| c.exists())
 }
@@ -63,25 +65,25 @@ fn parse_opt(text: &str) -> HashMap<String, String> {
 }
 
 /// `getPackagesPath`.
-fn packages_path_in(local_cache: &Path) -> PathBuf {
-    let roaming = dirs::data_dir().map(|d| d.join("Microsoft Flight Simulator"));
+fn packages_path_in(local_cache: &Path, game_dir: &Path) -> PathBuf {
+    let roaming = UserDirs::of(game_dir).app_data.join("Microsoft Flight Simulator");
     let cfg = std::fs::read_to_string(local_cache.join("UserCfg.opt"))
         .ok()
-        .or_else(|| roaming.and_then(|r| std::fs::read_to_string(r.join("UserCfg.opt")).ok()));
+        .or_else(|| std::fs::read_to_string(roaming.join("UserCfg.opt")).ok());
     match cfg.map(|c| parse_opt(&c)).and_then(|c| c.get("InstalledPackagesPath").cloned()) {
-        Some(p) => PathBuf::from(p),
+        Some(p) => crate::runtime::host_path(game_dir, &p),
         None => local_cache.join("Packages"),
     }
 }
 
-fn packages_path() -> Option<PathBuf> {
-    local_cache().map(|c| packages_path_in(&c))
+fn packages_path(game_dir: &Path) -> Option<PathBuf> {
+    local_cache(game_dir).map(|c| packages_path_in(&c, game_dir))
 }
 
 /// `findModPath`: `<packages>/Community` (the game folder's when the
 /// packages path is unknown, so nothing deploys outside a game).
 fn community_dir(game_dir: &Path) -> PathBuf {
-    packages_path().map(|p| p.join("Community")).unwrap_or_else(|| game_dir.join("Community"))
+    packages_path(game_dir).map(|p| p.join("Community")).unwrap_or_else(|| game_dir.join("Community"))
 }
 
 pub struct FlightSimulator;
@@ -221,7 +223,7 @@ impl Installer for ReplacerInstaller {
         Ok(if packaged { Supported::no() } else { Supported::yes() })
     }
     fn install(&self, files: &[String], ctx: &InstallContext) -> Result<Vec<Instruction>> {
-        let official = packages_path().map(|p| official_files(&p)).unwrap_or_default();
+        let official = packages_path(ctx.game_dir).map(|p| official_files(&p)).unwrap_or_default();
         Ok(replace(files, ctx.extracted, &official))
     }
 }
@@ -314,7 +316,7 @@ mod tests {
         assert_eq!(parse_opt(opt).get("InstalledPackagesPath").map(String::as_str), Some("D:\\MSFS\\Packages"));
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("UserCfg.opt"), "Version 1\n").unwrap();
-        assert_eq!(packages_path_in(tmp.path()), tmp.path().join("Packages"));
+        assert_eq!(packages_path_in(tmp.path(), tmp.path()), tmp.path().join("Packages"));
     }
 
     #[test]

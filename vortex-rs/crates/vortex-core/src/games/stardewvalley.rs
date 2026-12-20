@@ -18,6 +18,12 @@ use crate::install::{InstallContext, Installer, Instruction, paths};
 
 pub const GAME_ID: &str = "stardewvalley";
 pub const SMAPI_EXE: &str = "StardewModdingAPI.exe";
+/// SMAPI's program for the game's Linux build (upstream `linuxSMAPIPlatform`).
+pub const SMAPI_LINUX_EXE: &str = "StardewModdingAPI";
+/// The script Steam starts the Linux build with, and the one SMAPI brings to
+/// take its place (its own installer does so too): Steam's Play starts SMAPI.
+const LINUX_LAUNCHER: &str = "StardewValley";
+const SMAPI_LAUNCHER: &str = "unix-launcher.sh";
 /// SMAPI's page on Nexus Mods (upstream `SMAPI_URL`).
 pub const SMAPI_URL: &str = "https://www.nexusmods.com/stardewvalley/mods/2400";
 const MOD_MANIFEST: &str = "manifest.json";
@@ -32,6 +38,7 @@ pub const TOOLS: &[ToolDef] = &[ToolDef {
     exclusive: true,
     default_primary: true,
     shell: true,
+    linux: Some((SMAPI_LINUX_EXE, &["--no-terminal"])),
     ..ToolDef::new("smapi", "SMAPI", &[SMAPI_EXE])
 }];
 
@@ -59,13 +66,18 @@ pub fn mod_types() -> Vec<ModType> {
 /// Upstream `setup`: the Mods folder (created by the table) and a warning
 /// when SMAPI is missing.
 pub fn setup(game_dir: &Path, _dirs: &UserDirs) -> Result<Vec<Notice>> {
-    if game_dir.join(SMAPI_EXE).is_file() {
+    if [SMAPI_EXE, SMAPI_LINUX_EXE].iter().any(|exe| game_dir.join(exe).is_file()) {
         return Ok(Vec::new());
     }
     Ok(vec![(
         Level::Warning,
         format!("SMAPI is not installed. SMAPI is required to mod Stardew Valley. Get it from {SMAPI_URL}"),
     )])
+}
+
+/// The game's version: its program's, and the .NET library's for the Linux build.
+pub fn version(game_dir: &Path) -> Option<String> {
+    ["Stardew Valley.exe", "Stardew Valley.dll"].iter().find_map(|f| super::exe_product_version(&game_dir.join(f)))
 }
 
 // ---------------------------------------------------------------------------
@@ -95,14 +107,16 @@ fn test_smapi(files: &[String], ctx: &InstallContext) -> bool {
 }
 
 /// SMAPI's archive has an installer for each OS; its files for Windows are
-/// a zip named `install.dat` in `internal/windows`. Unpack that and install
+/// a zip named `install.dat` in `internal/windows`, those for Linux one in
+/// `internal/linux`. Unpack the one for this copy of the game and install
 /// what it holds into the game folder, as upstream does instead of running
 /// SMAPI's installer.
 fn install_smapi(files: &[String], ctx: &InstallContext) -> Result<Vec<Instruction>> {
+    let linux = !ctx.game_dir.join("Stardew Valley.exe").is_file() && ctx.game_dir.join(LINUX_LAUNCHER).is_file();
+    let (platform, smapi_exe) = if linux { ("linux", SMAPI_LINUX_EXE) } else { ("windows", SMAPI_EXE) };
     let data_file = files.iter().find(|f| {
-        let platform = f.split('/').any(|s| s.eq_ignore_ascii_case("windows"));
         let name = paths::file_name(f).to_ascii_lowercase();
-        platform && (name == "windows-install.dat" || name == "install.dat")
+        f.split('/').any(|s| s.eq_ignore_ascii_case(platform)) && (name == format!("{platform}-install.dat") || name == "install.dat")
     });
     let Some(data_file) = data_file else {
         bail!(
@@ -136,23 +150,23 @@ fn install_smapi(files: &[String], ctx: &InstallContext) -> Result<Vec<Instructi
             new_files.push(rel);
         }
     }
-    let Some(exe) = new_files.iter().find(|f| paths::file_name(f).eq_ignore_ascii_case(SMAPI_EXE)) else {
-        bail!("Failed to extract {SMAPI_EXE} - download appears to be corrupted; please re-download SMAPI and try again");
+    let Some(exe) = new_files.iter().find(|f| paths::file_name(f).eq_ignore_ascii_case(smapi_exe)) else {
+        bail!("Failed to extract {smapi_exe} - download appears to be corrupted; please re-download SMAPI and try again");
     };
     let idx = exe.len() - paths::file_name(exe).len();
     let mut instructions: Vec<Instruction> = new_files
         .iter()
-        .filter_map(|f| f.get(idx..).filter(|d| !d.is_empty()).map(|d| copy(f, d)))
+        .filter_map(|f| f.get(idx..).filter(|d| !d.is_empty()).map(|d| copy(f, if d == SMAPI_LAUNCHER { LINUX_LAUNCHER } else { d })))
         .collect();
     instructions.push(Instruction::Attribute { key: "smapiBundledMods".into(), value: json!(bundled) });
     instructions.push(Instruction::GenerateFile { destination: "StardewModdingAPI.deps.json".into(), data: deps.into_bytes() });
     Ok(instructions)
 }
 
-/// A mod is SMAPI when it installs `StardewModdingAPI.exe`.
+/// A mod is SMAPI when it installs `StardewModdingAPI.exe`, or its Linux program.
 fn is_smapi_mod_type(instructions: &[Instruction]) -> bool {
     instructions.iter().any(
-        |i| matches!(i, Instruction::Copy { source, .. } if paths::file_name(source).eq_ignore_ascii_case(SMAPI_EXE)),
+        |i| matches!(i, Instruction::Copy { source, .. } if [SMAPI_EXE, SMAPI_LINUX_EXE].iter().any(|exe| paths::file_name(source).eq_ignore_ascii_case(exe))),
     )
 }
 
@@ -381,7 +395,12 @@ mod tests {
         w.finish().unwrap();
         let linux = root.join("SMAPI 4.5.1 installer/internal/linux");
         fs::create_dir_all(&linux).unwrap();
-        fs::write(linux.join("install.dat"), "not for windows").unwrap();
+        let mut w = zip::ZipWriter::new(fs::File::create(linux.join("install.dat")).unwrap());
+        for (name, data) in [("StardewModdingAPI", "\x7fELF"), ("StardewModdingAPI.dll", "d"), ("unix-launcher.sh", "#!/usr/bin/env bash\n")] {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
         fs::write(linux.join("SMAPI.Installer.dll"), "dll").unwrap();
         fs::write(root.join("SMAPI 4.5.1 installer/README.txt"), "readme").unwrap();
     }
@@ -420,6 +439,31 @@ mod tests {
         });
         assert_eq!(bundled.unwrap(), json!(["errorhandler", "consolecommands", "savebackup", "fancybundled"]));
         assert!(is_smapi_mod_type(&out));
+    }
+
+    /// The game's Linux build gets SMAPI's Linux files, and SMAPI's launcher
+    /// takes the place of the script Steam starts.
+    #[test]
+    fn smapi_installs_its_linux_files_for_the_linux_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("StardewValley"), "#!/bin/sh\n").unwrap();
+        let extracted = tmp.path().join("x");
+        smapi_archive(&extracted);
+        let files = crate::install::pipeline::list_files(&extracted);
+        let out = install_smapi(&files, &ctx(&game_dir, &extracted)).unwrap();
+        let mut dests: Vec<String> = copies(&out).into_iter().map(|(_, d)| d).collect();
+        dests.sort();
+        assert_eq!(dests, ["StardewModdingAPI", "StardewModdingAPI.dll", "StardewValley"]);
+        assert!(is_smapi_mod_type(&out));
+
+        // The same folder as a game: found on Linux, started by its script.
+        let game = game();
+        assert_eq!(game.is_installed_in(&game_dir), cfg!(target_os = "linux"));
+        assert_eq!(game.executable_in(&game_dir), game_dir.join("StardewValley"));
+        fs::write(game_dir.join("Stardew Valley.exe"), "MZ").unwrap();
+        assert!(game.is_installed_in(&game_dir) && game.linux_build(&game_dir).is_none(), "the Windows build");
     }
 
     #[test]

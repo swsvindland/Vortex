@@ -6,13 +6,14 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vortex_core::external_changes::{ChangeAction, ChangeKind, ExternalChange};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim, text};
 use crate::theme::palette;
 
@@ -112,13 +113,13 @@ impl MainView {
                 .child(text(&p, format!("You're about to delete {count} files. Are you sure this is what you want?")))
                 .child(
                     footer()
-                        .child(Button::new("ext-back").ghost().label("Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("ext-back").ghost().label("Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(d) = this.conflicts_ui.external.as_mut() {
                                 d.confirm_delete = false;
                             }
                             cx.notify();
                         })))
-                        .child(Button::new("ext-continue").danger().label("Continue").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("ext-continue").danger().label("Continue").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(d) = this.conflicts_ui.external.take() {
                                 this.engine.resolve_external_changes(d.actions);
                             }
@@ -146,7 +147,7 @@ impl MainView {
                             .cursor_pointer()
                             .hover(|s| s.text_color(p.primary_hover))
                             .child(kind.label_all(action))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Some(d) = this.conflicts_ui.external.as_mut() {
                                     let files = d.sections[si].files.clone();
                                     d.set(&files, action);
@@ -181,12 +182,12 @@ impl MainView {
                     )
                     .child(
                         div().h(px(n.min(8) as f32 * ROW_H)).child(
-                            uniform_list(
+                            nav::list(uniform_list(
                                 SharedString::from(format!("ext-rows-{si}")),
                                 n,
                                 cx.processor(move |this, range: Range<usize>, _window, cx| this.render_external_rows(si, range, cx)),
                             )
-                            .size_full(),
+                            .size_full()),
                         ),
                     )
                     .into_any_element()
@@ -194,31 +195,31 @@ impl MainView {
             .collect();
         let dialog = modal("external-changes", 1000., "External Changes")
             .child(text(&p, "Mod files were changed outside Vortex. You can undo these changes now or apply them permanently."))
-            .child(div().id("external-sections").max_h(px(560.)).overflow_y_scroll().flex().flex_col().gap_4().children(sections))
+            .child(div().id("external-sections").max_h(px(560.)).overflow_y_scroll().nav_scroll().flex().flex_col().gap_4().children(sections))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(Checkbox::new("ext-by-file").label("Show individual files").checked(by_file).on_click(cx.listener(
+                    .child(nav::control(Checkbox::new("ext-by-file").label("Show individual files").checked(by_file).on_click(cx.listener(
                         |this, checked: &bool, _, cx| {
                             if let Some(d) = this.conflicts_ui.external.as_mut() {
                                 d.by_file = *checked;
                             }
                             cx.notify();
                         },
-                    )))
+                    ))))
                     .child(div().flex_1())
                     .child(
                         footer()
-                            .child(Button::new("ext-cancel").ghost().label("Cancel").tooltip("Cancel deployment").on_click(cx.listener(
+                            .child(nav::button("ext-cancel").ghost().label("Cancel").tooltip("Cancel deployment").on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     this.conflicts_ui.external = None;
                                     this.engine.cancel_external_changes();
                                     cx.notify();
                                 },
                             )))
-                            .child(Button::new("ext-confirm").primary().label("Confirm").tooltip("Confirm changes").on_click(cx.listener(
+                            .child(nav::button("ext-confirm").primary().label("Confirm").tooltip("Confirm changes").on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     let Some(d) = this.conflicts_ui.external.as_mut() else { return };
                                     if d.deletions() > 1 {
@@ -271,7 +272,7 @@ impl MainView {
                     .hover(|s| s.bg(p.surface_mid))
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(kind.label(action)).build(window, cx))
                     .child(short_label(kind, action))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(d) = this.conflicts_ui.external.as_mut() {
                             d.set(&files, action);
                         }

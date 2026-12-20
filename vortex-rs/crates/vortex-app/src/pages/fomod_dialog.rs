@@ -6,7 +6,7 @@
 //! holds the dialog's state (`vortex_core::installer_dialog`); this draws it.
 
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +15,7 @@ use vortex_core::install::fomod::{FomodView, GroupView, OptionView};
 use vortex_core::installer_dialog::InstallerDialog;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::theme::palette;
 
@@ -40,6 +41,7 @@ fn render_zoomed(image: std::path::PathBuf, cx: &mut Context<MainView>) -> impl 
         .bg(hsla(0., 0., 0., 0.5))
         .occlude()
         .cursor_pointer()
+        .nav_layer()
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.fomod_zoomed = None;
             cx.notify();
@@ -97,7 +99,7 @@ impl MainView {
                             .child(div().text_size(px(13.)).text_color(p.text_subdued).child(view.step_name.clone())),
                     )
                     .child(
-                        Button::new("fomod-cancel")
+                        nav::icon_button("fomod-cancel", 24.)
                             .ghost()
                             .small()
                             .icon(IconName::Close)
@@ -120,7 +122,8 @@ impl MainView {
                             .id("fomod-groups")
                             .flex_1()
                             .min_w_0()
-                            .overflow_y_scroll()
+                            .overflow_y_scroll().nav_scroll()
+                            .nav_start()
                             .px_6()
                             .py_4()
                             .flex()
@@ -151,7 +154,7 @@ impl MainView {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.fomod_zoomed = Some(zoom.clone());
                                             cx.notify();
                                         }))
@@ -163,7 +166,7 @@ impl MainView {
                                     .id("fomod-description")
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scroll()
+                                    .overflow_y_scroll().nav_scroll()
                                     .text_size(px(13.))
                                     .text_color(p.text_moderate)
                                     .children(description.lines().map(|line| div().min_h(px(8.)).child(line.to_string())).collect::<Vec<_>>()),
@@ -202,14 +205,14 @@ impl MainView {
             let none = group.options.iter().all(|o| !o.selected);
             let locked = group.options.iter().any(|o| o.locked && o.selected);
             rows.push(
-                Radio::new(SharedString::from(format!("fomod-{step}-{g}-none")))
+                nav::control(Radio::new(SharedString::from(format!("fomod-{step}-{g}-none")))
                     .label("None")
                     .checked(none)
                     .disabled(locked)
                     .on_click(cx.listener(move |this, _: &bool, _, cx| {
                         this.engine.dialog_select_none(g);
                         cx.notify();
-                    }))
+                    })))
                     .into_any_element(),
             );
         }
@@ -221,9 +224,9 @@ impl MainView {
                 cx.notify();
             });
             let control = if radio {
-                Radio::new(id.clone()).label(label).checked(option.selected).disabled(option.locked).on_click(click).into_any_element()
+                nav::control(Radio::new(id.clone()).label(label).checked(option.selected).disabled(option.locked).on_click(click)).into_any_element()
             } else {
-                Checkbox::new(id.clone()).label(label).checked(option.selected).disabled(option.locked).on_click(click).into_any_element()
+                nav::control(Checkbox::new(id.clone()).label(label).checked(option.selected).disabled(option.locked).on_click(click)).into_any_element()
             };
             let hovered = Hovered { mod_name: mod_name.to_string(), step, group: g, option: o };
             rows.push(
@@ -278,7 +281,7 @@ impl MainView {
             .border_color(p.stroke_weak)
             .child(div().w(px(220.)).flex().flex_row().when_some(view.previous.clone(), |d, previous| {
                 let label = if previous.is_empty() { "Previous".to_string() } else { previous };
-                d.child(Button::new("fomod-previous").ghost().label(label).on_click(cx.listener(
+                d.child(nav::button("fomod-previous").ghost().label(label).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         this.engine.dialog_back();
                         cx.notify();
@@ -292,7 +295,7 @@ impl MainView {
             )
             .child(
                 div().w(px(220.)).flex().flex_row().justify_end().child(
-                    Button::new("fomod-next")
+                    nav::button("fomod-next")
                         .primary()
                         .label(next_label)
                         .disabled(!view.can_continue())

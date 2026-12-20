@@ -4,8 +4,12 @@
 mod app;
 #[cfg(debug_assertions)]
 mod demo;
+#[cfg(any(target_os = "linux", test))]
+mod desktop;
 mod fmt;
+mod gamepad;
 mod i18n;
+mod nav;
 mod nxm_handler;
 mod pages;
 mod theme;
@@ -21,7 +25,20 @@ use gpui_kit::*;
 use vortex_core::engine::Engine;
 use vortex_core::state::AppPaths;
 
+/// Gaming Mode on the Steam Deck states no scale, and GPUI's guess from the
+/// screen's size (2) leaves too little room; 1.25 reads well there. A scale
+/// the user set for GPUI stays.
+#[cfg(target_os = "linux")]
+fn gaming_mode_scale() {
+    if std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some() && std::env::var_os("GPUI_X11_SCALE_FACTOR").is_none() {
+        // SAFETY: the first thing `main` does, before any other thread exists.
+        unsafe { std::env::set_var("GPUI_X11_SCALE_FACTOR", "1.25") };
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    gaming_mode_scale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let paths = AppPaths::default_location();
     // A panic anywhere leaves a crash report that the next start shows.
@@ -119,7 +136,13 @@ fn main() {
         .detach();
 
         let mut options = TitleBar::window_options();
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1360.), px(860.)), cx)));
+        let wanted = size(px(1360.), px(860.));
+        let screen = cx.primary_display().or_else(|| cx.displays().into_iter().next()).map(|d| d.visible_bounds().size);
+        options.window_bounds = Some(match screen {
+            // All of a small screen, such as the Steam Deck's.
+            Some(s) if s.width < wanted.width || s.height < wanted.height => WindowBounds::Maximized(Bounds::centered(None, wanted.min(&s), cx)),
+            _ => WindowBounds::Windowed(Bounds::centered(None, wanted, cx)),
+        });
         options.window_min_size = Some(size(px(960.), px(600.)));
         if let Some(t) = options.titlebar.as_mut() {
             t.title = Some("Vortex RS".into());

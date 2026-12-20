@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +15,7 @@ use vortex_core::engine::{Level, NoteCommand};
 
 use crate::app::MainView;
 use crate::i18n::t;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim};
 use crate::pages::settings::section;
 use crate::theme::palette;
@@ -95,7 +96,7 @@ impl MainView {
     fn save_backup_copy(&mut self, backup: PathBuf, cx: &mut Context<Self>) {
         let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| self.engine.paths.root.clone());
         let name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "backup.json".into());
-        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        let rx = self.prompt_for_new_path(&dir, Some(&name), cx);
         let engine = self.engine.clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(path))) = rx.await
@@ -126,7 +127,7 @@ impl MainView {
             .hover(|s| s.bg(p.surface_mid).text_color(p.text_strong))
             .child(icon("circle-question-mark").with_size(px(18.)))
             .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Help")).build(window, cx))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.extras.help_menu_open = !this.extras.help_menu_open;
                 this.account_menu_open = false;
                 cx.notify();
@@ -158,6 +159,7 @@ impl MainView {
             .absolute()
             .inset_0()
             .occlude()
+            .nav_layer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 cx.notify();
@@ -178,24 +180,24 @@ impl MainView {
                     .border_color(p.surface_high)
                     .shadow_lg()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(item("help-centre", "circle-question-mark", "Help centre").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(item("help-centre", "circle-question-mark", "Help centre").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         close(this);
                         cx.open_url(WIKI_URL);
                         cx.notify();
                     })))
-                    .child(item("help-logs", "file-text", "View logs").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(item("help-logs", "file-text", "View logs").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         close(this);
                         this.open_logs_dialog(cx);
                         cx.notify();
                     })))
-                    .child(item("help-support-bundle", "package", "Create support bundle").on_click(cx.listener(
+                    .child(item("help-support-bundle", "package", "Create support bundle").nav().on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             close(this);
                             this.create_support_bundle(cx);
                             cx.notify();
                         },
                     )))
-                    .child(item("help-about", "info", "About").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(item("help-about", "info", "About").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         close(this);
                         this.open_about_dialog(cx);
                         cx.notify();
@@ -216,12 +218,12 @@ impl MainView {
             .child(div().p_3().rounded(px(4.)).bg(p.surface_low).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(url))
             .child(
                 footer()
-                    .child(Button::new("report-open").outline().label(t("Open Report")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("report-open").outline().label(t("Open Report")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.open_url(&open);
                         this.extras.uploaded = None;
                         cx.notify();
                     })))
-                    .child(Button::new("report-copy").primary().label(t("Copy Link")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("report-copy").primary().label(t("Copy Link")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         this.extras.uploaded = None;
                         cx.notify();
@@ -257,12 +259,12 @@ impl MainView {
         let shared = self.engine.multi_user();
         let at_start = *self.extras.multi_user_at_start.get_or_insert(shared);
         let pick = |id: &'static str, label: &'static str, value: bool| {
-            Radio::new(id).label(t(label)).checked(shared == value).on_click(cx.listener(move |this, _: &bool, _, cx| {
+            nav::control(Radio::new(id).label(t(label)).checked(shared == value).on_click(cx.listener(move |this, _: &bool, _, cx| {
                 if let Err(e) = this.engine.set_multi_user(value) {
                     this.engine.notify(Level::Error, format!("{e:#}"));
                 }
                 cx.notify();
-            }))
+            })))
         };
         section(
             "Multi-User Mode",
@@ -290,7 +292,7 @@ impl MainView {
                     .border_color(p.info_weak)
                     .bg(p.surface_low)
                     .child(div().flex_1().text_size(px(13.)).text_color(p.text_moderate).child(t("You need to restart Vortex to activate this change")))
-                    .child(Button::new("multi-user-restart").outline().small().label(t("Restart now")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("multi-user-restart").outline().small().label(t("Restart now")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.restart_app(cx);
                     }))),
             )
@@ -303,13 +305,13 @@ impl MainView {
             .flex()
             .flex_row()
             .gap_2()
-            .child(Button::new("settings-about").outline().small().icon(icon("info")).label(t("About")).on_click(cx.listener(
+            .child(nav::button("settings-about").outline().small().icon(icon("info")).label(t("About")).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.open_about_dialog(cx);
                     cx.notify();
                 },
             )))
-            .child(Button::new("settings-view-logs").outline().small().icon(icon("file-text")).label(t("View logs")).on_click(cx.listener(
+            .child(nav::button("settings-view-logs").outline().small().icon(icon("file-text")).label(t("View logs")).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| this.open_logs_dialog(cx),
             )))
     }

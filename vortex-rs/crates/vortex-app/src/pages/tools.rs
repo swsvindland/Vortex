@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -17,6 +17,7 @@ use vortex_core::starter::{MAX_PINNED_TOOLS, ToolEdit};
 use vortex_core::tools::{OnStart, ToolView, join_command_line, split_command_line};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
@@ -135,7 +136,7 @@ impl MainView {
     /// "+": a new tool, or (upstream's classic "Add Tool" menu) a deleted
     /// supported tool brought back.
     fn render_add_tool(&mut self, hidden: Vec<(String, String)>, cx: &mut Context<Self>) -> AnyElement {
-        let button = Button::new("add-tool").ghost().small().icon(icon("plus")).tooltip("Add tool");
+        let button = nav::icon_button("add-tool", 24.).ghost().small().icon(icon("plus")).tooltip("Add tool");
         if hidden.is_empty() {
             return button
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_tool_editor(None, window, cx)))
@@ -169,7 +170,7 @@ impl MainView {
             let (up, down) = (id.clone(), id.clone());
             controls = controls
                 .child(
-                    Button::new(key("up"))
+                    nav::icon_button(key("up"), 24.)
                         .ghost()
                         .small()
                         .icon(icon("arrow-up"))
@@ -181,7 +182,7 @@ impl MainView {
                         })),
                 )
                 .child(
-                    Button::new(key("down"))
+                    nav::icon_button(key("down"), 24.)
                         .ghost()
                         .small()
                         .icon(icon("arrow-down"))
@@ -199,7 +200,7 @@ impl MainView {
             let full = matches!(section, Section::Other { pin_full: true });
             let pin = id.clone();
             controls = controls.child(
-                Button::new(key("pin"))
+                nav::icon_button(key("pin"), 24.)
                     .ghost()
                     .small()
                     .icon(icon(if pinned { "pin-off" } else { "pin" }))
@@ -222,7 +223,7 @@ impl MainView {
         let menu_id = id.clone();
         let (custom, name) = (tool.custom, tool.name.clone());
         controls = controls
-            .child(Button::new(key("menu")).ghost().small().icon(icon("ellipsis-vertical")).dropdown_menu(move |menu, _, _| {
+            .child(nav::icon_button(key("menu"), 24.).ghost().small().icon(icon("ellipsis-vertical")).dropdown_menu(move |menu, _, _| {
                 let (edit_view, edit_id) = (view.clone(), menu_id.clone());
                 let (primary_engine, primary_id) = (engine.clone(), menu_id.clone());
                 let (remove_engine, remove_id) = (engine.clone(), menu_id.clone());
@@ -254,7 +255,7 @@ impl MainView {
             .child(divider());
         let run = id.clone();
         controls = controls.child(
-            Button::new(key("run"))
+            nav::icon_button(key("run"), 24.)
                 .primary()
                 .small()
                 .icon(icon("play"))
@@ -380,9 +381,9 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(Button::new("pending-cancel").ghost().label("Cancel").on_click(cx.listener(answer(None))))
-                    .child(Button::new("pending-skip").ghost().label("Skip").on_click(cx.listener(answer(Some(false)))))
-                    .child(Button::new("pending-deploy").primary().label("Deploy").on_click(cx.listener(answer(Some(true))))),
+                    .child(nav::button("pending-cancel").ghost().label("Cancel").on_click(cx.listener(answer(None))))
+                    .child(nav::button("pending-skip").ghost().label("Skip").on_click(cx.listener(answer(Some(false)))))
+                    .child(nav::button("pending-deploy").primary().label("Deploy").on_click(cx.listener(answer(Some(true))))),
             );
         scrim("pending-deployment-scrim", dialog)
     }
@@ -418,13 +419,13 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(Button::new("remove-tool-cancel").ghost().label("Cancel").on_click(cx.listener(
+                    .child(nav::button("remove-tool-cancel").ghost().label("Cancel").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.removing_tool = None;
                             cx.notify();
                         },
                     )))
-                    .child(Button::new("remove-tool-confirm").primary().label("Remove").on_click(cx.listener(
+                    .child(nav::button("remove-tool-confirm").primary().label("Remove").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             if let Some((id, _)) = this.removing_tool.take() {
                                 this.engine.remove_tool(&id);
@@ -483,7 +484,7 @@ impl MainView {
                     })
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                     .when(!running, |d| {
-                        d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.launch(LaunchTarget::Tool(run.clone()), window, cx)))
+                        d.nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.launch(LaunchTarget::Tool(run.clone()), window, cx)))
                     }),
             );
         }
@@ -534,12 +535,12 @@ impl MainView {
     }
 
     fn browse_tool_path(&mut self, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = self.prompt_for_paths(PathPromptOptions {
             files: !directory,
             directories: directory,
             multiple: false,
             prompt: Some("Select".into()),
-        });
+        }, cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(path) = paths.pop()
@@ -609,9 +610,9 @@ impl MainView {
                 .flex()
                 .flex_row()
                 .gap_2()
-                .child(div().flex_1().min_w_0().child(Input::new(input)))
+                .child(div().flex_1().min_w_0().child(nav::text_field(Input::new(input))))
                 .child(
-                    Button::new(id)
+                    nav::icon_button(id, 32.)
                         .ghost()
                         .icon(icon("folder-open"))
                         .tooltip("Browse…")
@@ -622,14 +623,14 @@ impl MainView {
         let mut on_start = div().flex().flex_col().gap_1();
         for (value, label) in ON_START {
             on_start = on_start.child(
-                Radio::new(SharedString::from(format!("tool-on-start-{label}"))).label(label).checked(editor.on_start == value).on_click(cx.listener(
+                nav::control(Radio::new(SharedString::from(format!("tool-on-start-{label}"))).label(label).checked(editor.on_start == value).on_click(cx.listener(
                     move |this, _: &bool, _, cx| {
                         if let Some(e) = this.tool_editor.as_mut() {
                             e.on_start = value;
                         }
                         cx.notify();
                     },
-                )),
+                ))),
             );
         }
         let dialog = div()
@@ -646,22 +647,22 @@ impl MainView {
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).truncate().child(editor.title.clone()))
-            .child(field("Name", Input::new(&editor.name).into_any_element()))
+            .child(field("Name", nav::text_field(Input::new(&editor.name)).into_any_element()))
             .child(field("Target", with_browse(&editor.target, "tool-browse-target", false, cx)))
-            .child(field("Command Line", Input::new(&editor.command_line).into_any_element()))
+            .child(field("Command Line", nav::text_field(Input::new(&editor.command_line)).into_any_element()))
             .child(field("Start In", with_browse(&editor.start_in, "tool-browse-start", true, cx)))
-            .child(field("Environment Variables", Input::new(&editor.environment).into_any_element()))
+            .child(field("Environment Variables", nav::text_field(Input::new(&editor.environment)).into_any_element()))
             .child(field("On Start", on_start.into_any_element()))
             .child(field(
                 "Run in shell",
-                Checkbox::new("tool-shell")
+                nav::control(Checkbox::new("tool-shell")
                     .checked(editor.shell)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         if let Some(e) = this.tool_editor.as_mut() {
                             e.shell = *checked;
                         }
                         cx.notify();
-                    }))
+                    })))
                     .into_any_element(),
             ))
             .child(
@@ -670,12 +671,12 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(Button::new("tool-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("tool-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.tool_editor = None;
                         cx.notify();
                     })))
                     .child(
-                        Button::new("tool-save")
+                        nav::button("tool-save")
                             .primary()
                             .label("Save")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_tool_editor(cx))),

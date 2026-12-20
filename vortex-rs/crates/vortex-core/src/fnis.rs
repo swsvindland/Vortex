@@ -284,7 +284,7 @@ const MY_PATCHES: &[&str] = &["tools", "GenerateFNIS_for_Users", "MyPatches.txt"
 /// Run FNIS for Users into `mod_dir` and wait for it (upstream `runFNIS`):
 /// its patches go into `MyPatches.txt` next to it while it runs, and into
 /// the mod.
-pub fn run_fnis(tool: &Path, mod_dir: &Path, patches: &[String]) -> Result<()> {
+pub fn run_fnis(game_dir: &Path, tool: &Path, mod_dir: &Path, patches: &[String]) -> Result<()> {
     if !tool.is_file() {
         bail!(SetupError);
     }
@@ -303,12 +303,9 @@ pub fn run_fnis(tool: &Path, mod_dir: &Path, patches: &[String]) -> Result<()> {
         let _ = std::fs::remove_file(&beside);
         std::fs::write(&beside, patches.join("\n")).with_context(|| format!("writing {}", beside.display()))?;
     }
-    let status = std::process::Command::new(tool)
-        .arg(format!("RedirectFiles=\"{}\"", mod_dir.display()))
-        .arg("InstantExecute=1")
-        .current_dir(tool_dir)
-        .status()
-        .with_context(|| format!("starting {}", tool.display()));
+    let args = [format!("RedirectFiles=\"{}\"", crate::runtime::shown_to(game_dir, mod_dir)), "InstantExecute=1".into()];
+    let status = crate::runtime::program(game_dir, tool, &args, tool_dir)
+        .and_then(|mut command| command.status().with_context(|| format!("starting {}", tool.display())));
     // FNIS Data has the file; the next deployment puts it back.
     let _ = std::fs::remove_file(&beside);
     let status = status?;
@@ -457,7 +454,8 @@ impl Engine {
                     self.mutate_persisted(|s| {
                         s.game_state.mods.insert(entry.id.clone(), entry);
                     });
-                    tokio::task::spawn_blocking(move || run_fnis(&tool, &mod_dir, &patches)).await?
+                    let dir = game_dir.clone();
+                    tokio::task::spawn_blocking(move || run_fnis(&dir, &tool, &mod_dir, &patches)).await?
                 }
             };
             self.set_activity(None);
@@ -586,7 +584,7 @@ mod tests {
     #[test]
     fn a_missing_tool_is_a_setup_error() {
         let dir = tempfile::tempdir().unwrap();
-        let e = run_fnis(&dir.path().join("GenerateFNISForUsers.exe"), &dir.path().join("mod"), &[]).unwrap_err();
+        let e = run_fnis(dir.path(), &dir.path().join("GenerateFNISForUsers.exe"), &dir.path().join("mod"), &[]).unwrap_err();
         assert!(e.downcast_ref::<SetupError>().is_some());
     }
 }

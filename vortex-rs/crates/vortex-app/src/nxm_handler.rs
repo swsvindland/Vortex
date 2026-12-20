@@ -18,9 +18,7 @@ pub fn current() -> Option<String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let out = std::process::Command::new("xdg-mime").args(["query", "default", "x-scheme-handler/nxm"]).output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
+        linux::current()
     }
     #[cfg(target_os = "macos")]
     {
@@ -36,6 +34,49 @@ pub fn is_ours() -> bool {
         let c = c.to_lowercase();
         c.contains(&exe) || c.contains("vortex-rs")
     })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    const LINKS: &str = "x-scheme-handler/nxm";
+
+    /// The last answer and when it came. Asking takes a program that is too
+    /// slow to run each time the settings are drawn.
+    static KNOWN: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
+
+    fn ask() -> Option<String> {
+        let out = Command::new("xdg-mime").args(["query", "default", LINKS]).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let s = (!s.is_empty()).then_some(s);
+        *KNOWN.lock() = Some((s.clone(), Instant::now()));
+        s
+    }
+
+    pub fn current() -> Option<String> {
+        let mut known = KNOWN.lock();
+        let Some((value, at)) = known.as_mut() else {
+            drop(known);
+            return ask();
+        };
+        let value = value.clone();
+        if at.elapsed() > Duration::from_secs(5) {
+            *at = Instant::now();
+            std::thread::spawn(ask);
+        }
+        value
+    }
+
+    pub fn register() -> anyhow::Result<()> {
+        let status = Command::new("xdg-mime").args(["default", crate::desktop::FILE, LINKS]).status()?;
+        anyhow::ensure!(status.success(), "xdg-mime failed");
+        ask();
+        Ok(())
+    }
 }
 
 pub fn register() -> Result<()> {
@@ -56,18 +97,9 @@ pub fn register() -> Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let apps = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no data dir"))?.join("applications");
-        std::fs::create_dir_all(&apps)?;
-        let desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=Vortex RS\nExec=\"{}\" %u\nNoDisplay=true\nMimeType=x-scheme-handler/nxm;\n",
-            exe.display()
-        );
-        std::fs::write(apps.join("vortex-rs-nxm.desktop"), desktop)?;
-        let status = std::process::Command::new("xdg-mime")
-            .args(["default", "vortex-rs-nxm.desktop", "x-scheme-handler/nxm"])
-            .status()?;
-        anyhow::ensure!(status.success(), "xdg-mime failed");
-        Ok(())
+        let _ = exe;
+        crate::desktop::install()?;
+        linux::register()
     }
     #[cfg(target_os = "macos")]
     {

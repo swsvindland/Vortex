@@ -51,7 +51,7 @@ impl LootFiles {
 /// A LOOT handle on a game install. `local` overrides where the plugin list
 /// lives (tests); otherwise libloot finds it under `%LOCALAPPDATA%`.
 pub fn open(game_type: GameType, game_dir: &Path, local: Option<&Path>) -> Result<Game> {
-    let fallback = super::local_override();
+    let fallback = super::local_dir(game_type.into(), game_dir);
     let game = match local.or(fallback.as_deref()) {
         Some(local) => Game::with_local_path(game_type, game_dir, local),
         None => Game::new(game_type, game_dir),

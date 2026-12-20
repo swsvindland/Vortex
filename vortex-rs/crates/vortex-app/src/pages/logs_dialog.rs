@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::Local;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +15,7 @@ use vortex_core::logs::{LogLevel, LogLine, Session};
 
 use crate::app::MainView;
 use crate::i18n::{t, tr};
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim};
 use crate::theme::palette;
 
@@ -139,7 +140,7 @@ impl MainView {
             }
             Some(Ok(sessions)) => {
                 let selected = dialog.selected;
-                let list = div().id("log-sessions").w(px(330.)).flex_none().h_full().overflow_y_scroll().flex().flex_col().gap_1().children(
+                let list = div().id("log-sessions").w(px(330.)).flex_none().h_full().overflow_y_scroll().nav_scroll().flex().flex_col().gap_1().children(
                     sessions.iter().enumerate().map(|(i, s)| {
                         let from = s.from.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string();
                         let to = s.to.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string();
@@ -159,7 +160,7 @@ impl MainView {
                             .when(selected == Some(i), |d| d.bg(p.primary).text_color(p.text_inverted))
                             .when(selected != Some(i), |d| d.text_color(p.text_moderate).hover(|s| s.bg(p.surface_mid)))
                             .child(text)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Some(d) = this.extras.logs.as_mut() {
                                     d.selected = Some(i);
                                 }
@@ -171,7 +172,7 @@ impl MainView {
                     None => div().flex_1(),
                     Some(_) => {
                         let filters = div().flex().flex_row().items_center().gap_4().children(LogLevel::ALL.iter().enumerate().map(|(i, level)| {
-                            Checkbox::new(SharedString::from(format!("log-filter-{}", level.name())))
+                            nav::control(Checkbox::new(SharedString::from(format!("log-filter-{}", level.name())))
                                 .label(t(level.label()))
                                 .checked(dialog.show[i])
                                 .on_click(cx.listener(move |this, _: &bool, _, cx| {
@@ -179,7 +180,7 @@ impl MainView {
                                         d.show[i] = !d.show[i];
                                     }
                                     cx.notify();
-                                }))
+                                })))
                         }));
                         div()
                             .flex_1()
@@ -190,7 +191,7 @@ impl MainView {
                             .gap_2()
                             .child(
                                 div().flex().flex_row().items_center().child(filters).child(div().flex_1()).child(
-                                    Button::new("log-copy").outline().small().label(t("Copy to Clipboard")).on_click(cx.listener(
+                                    nav::button("log-copy").outline().small().label(t("Copy to Clipboard")).on_click(cx.listener(
                                         |this, _: &ClickEvent, _, cx| {
                                             if let Some(d) = this.extras.logs.as_ref() {
                                                 let text = vortex_core::logs::clipboard_text(d.lines());
@@ -202,9 +203,9 @@ impl MainView {
                             )
                             .child(
                                 div().flex_1().min_h_0().p_2().rounded(px(4.)).bg(p.surface_low).child(
-                                    uniform_list("log-lines", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_log_rows(range, cx)))
+                                    nav::list(uniform_list("log-lines", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_log_rows(range, cx)))
                                         .track_scroll(&dialog.scroll)
-                                        .size_full(),
+                                        .size_full()),
                                 ),
                             )
                     }
@@ -214,11 +215,11 @@ impl MainView {
         };
         let dialog = modal("logs-dialog", 1100., t("View Logs")).child(body).child(
             footer()
-                .child(Button::new("logs-close").label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(nav::button("logs-close").label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.extras.logs = None;
                     cx.notify();
                 })))
-                .child(Button::new("logs-open-folder").primary().label(t("Open Log Folder")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(nav::button("logs-open-folder").primary().label(t("Open Log Folder")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let dir = this.engine.paths.log_dir();
                     cx.open_with_system(&dir);
                 }))),

@@ -722,7 +722,7 @@ impl Engine {
         let game_dir = self
             .locate_game(&id)
             .dir
-            .or_else(|| data.game_path(&id).filter(|d| crate::gamestore::has_required_files(d, game.required_files())));
+            .or_else(|| data.game_path(&id).filter(|d| game.is_installed_in(d)));
         if first_time {
             self.suggest_import_staging(&id, game_dir.as_deref());
         }

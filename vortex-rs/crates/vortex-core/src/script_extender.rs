@@ -243,9 +243,9 @@ impl Engine {
 
     fn find_extender_errors(&self) -> Vec<ErrorLog> {
         let (Some(game), Some(game_dir)) = (self.game(), self.game_dir()) else { return Vec::new() };
-        let root = crate::game_settings::my_games_root();
+        let root = crate::game_settings::my_games_root(&game_dir);
         let my_games = self.local_settings(game.as_ref()).map(|(_, dir, _)| dir);
-        let paths = log_paths(game.id(), &game_dir, root.as_deref(), my_games.as_deref());
+        let paths = log_paths(game.id(), &game_dir, Some(&root), my_games.as_deref());
         if paths.is_empty() {
             return Vec::new();
         }

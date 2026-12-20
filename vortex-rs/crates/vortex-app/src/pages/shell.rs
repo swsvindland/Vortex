@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,6 +14,7 @@ use vortex_core::notifications::{self, NoteEntry};
 
 use crate::app::MainView;
 use crate::i18n::{t, tr};
+use crate::nav::{self, Nav as _};
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button};
 
@@ -80,7 +81,7 @@ impl MainView {
             .gap_1()
             .children(actions.into_iter().enumerate().map(|(i, (label, command))| {
                 let grouped = group.is_some();
-                Button::new(SharedString::from(format!("note-{id}-{i}"))).outline().xsmall().label(t(&label)).on_click(cx.listener(
+                nav::button(SharedString::from(format!("note-{id}-{i}"))).outline().xsmall().label(t(&label)).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         // Buttons that open a page or a dialog are the app's.
@@ -96,7 +97,7 @@ impl MainView {
             }))
             .when_some(group.clone(), |d, g| {
                 d.child(
-                    Button::new(("note-more", id)).ghost().xsmall().label(tr("{{ count }} More", &[("count", (count - 1).to_string())])).on_click(
+                    nav::button(("note-more", id)).ghost().xsmall().label(tr("{{ count }} More", &[("count", (count - 1).to_string())])).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.shell.expanded_group = Some(g.clone());
@@ -106,7 +107,7 @@ impl MainView {
                 )
             })
             .when(suppressible, |d| {
-                d.child(Button::new(("note-never", id)).ghost().xsmall().label(t("Never show again")).on_click(cx.listener(
+                d.child(nav::button(("note-never", id)).ghost().xsmall().label(t("Never show again")).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.engine.suppress_notification(id);
@@ -143,7 +144,7 @@ impl MainView {
                 d.child(
                     icon_button(("dismiss", id), "x", 20.)
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(dismiss_label.clone()).build(window, cx))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.engine.dismiss_notification_group(id);
                             cx.notify();
@@ -168,6 +169,7 @@ impl MainView {
         div()
             .id("note-center")
             .occlude()
+            .nav_layer()
             .absolute()
             .left(px(80.))
             .bottom(px(64.))
@@ -192,7 +194,7 @@ impl MainView {
                     .border_color(p.stroke_weak)
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(t("Notifications")))
                     .when(any_dismissable, |d| {
-                        d.child(Button::new("dismiss-all").ghost().xsmall().label(t("Dismiss All")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        d.child(nav::button("dismiss-all").ghost().xsmall().label(t("Dismiss All")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.engine.dismiss_all_notifications();
                             this.shell.expanded_group = None;
                             this.tray_open = false;
@@ -205,7 +207,7 @@ impl MainView {
                     .id("tray-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .when(entries.is_empty(), |d| d.child(div().p_3().text_size(px(12.)).text_color(p.text_subdued).child(t("No Notifications"))))
                     .children(entries.iter().map(|e| self.render_note(&notes[e.index], e.count, true, cx))),
             )
@@ -296,7 +298,7 @@ impl MainView {
         use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
         let folders = self.engine.open_folders();
         let view = cx.entity().downgrade();
-        Button::new("open-folders")
+        nav::button("open-folders")
             .ghost()
             .small()
             .icon(icon("folder-open"))
@@ -317,7 +319,7 @@ impl MainView {
     /// A mod's "Open Archive": its archive in the program that opens it.
     pub fn render_open_archive(&mut self, m: &vortex_core::state::ModEntry, cx: &mut Context<Self>) -> AnyElement {
         let archive = self.engine.snapshot().downloads.archive_of(m).map(|d| d.path.clone());
-        Button::new("details-archive")
+        nav::button("details-archive")
             .small()
             .ghost()
             .icon(icon("archive"))

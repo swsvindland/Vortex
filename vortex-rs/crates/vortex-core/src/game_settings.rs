@@ -75,13 +75,10 @@ pub fn applied_settings(settings: &SettingsFiles, profile_id: &str, local_saves:
     out
 }
 
-/// `Documents\My Games`, or `VORTEX_RS_MY_GAMES` (for trying things on a
-/// fake game without touching the real settings).
-pub fn my_games_root() -> Option<PathBuf> {
-    std::env::var_os("VORTEX_RS_MY_GAMES")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::document_dir().map(|d| d.join("My Games")))
+/// `Documents\My Games` of the game in `game_dir`, or `VORTEX_RS_MY_GAMES`
+/// (for trying things on a fake game without touching the real settings).
+pub fn my_games_root(game_dir: &Path) -> PathBuf {
+    crate::games::generic::UserDirs::of(game_dir).my_games
 }
 
 /// The required files that are missing (upstream `checkGlobalFiles`).

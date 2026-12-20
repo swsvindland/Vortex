@@ -1,7 +1,8 @@
 # Windows release parity
 
 What Vortex RS needs before it can replace Vortex on Windows. Mac and SteamOS come
-after this. Statuses were checked against the code (last on 2026-12-18), not taken
+after this; Linux, Proton games and controllers were started on 2026-12-20
+([design](docs/specs/linux-and-controller.md)). Statuses were checked against the code (last on 2026-12-18), not taken
 from the README. **Must** = needed for a first release; **Should** = soon after;
 **Later** = not blocking. Size: S (days), M (a week or two), L (more).
 

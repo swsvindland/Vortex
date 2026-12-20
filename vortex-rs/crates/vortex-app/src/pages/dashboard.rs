@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,6 +18,7 @@ use vortex_core::interface::{self, DashletDef, InterfaceSettings};
 
 use crate::app::{MainView, Page};
 use crate::i18n::{t, tr};
+use crate::nav::{self, Nav as _};
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button, panel};
@@ -193,26 +194,26 @@ impl MainView {
                     .flex()
                     .flex_row()
                     .gap_1()
-                    .child(step("earlier", "arrow-left", "Move earlier").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(step("earlier", "arrow-left", "Move earlier").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.change_interface(|i| i.move_dashlet(&s1, title, true), cx)
                     })))
-                    .child(step("later", "arrow-right", "Move later").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(step("later", "arrow-right", "Move later").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.change_interface(|i| i.move_dashlet(&s2, title, false), cx)
                     })))
-                    .child(step("narrower", "fold-horizontal", "Narrower").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(step("narrower", "fold-horizontal", "Narrower").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.change_interface(|i| i.set_dashlet_size(title, w.saturating_sub(1).max(1), h), cx)
                     })))
-                    .child(step("wider", "unfold-horizontal", "Wider").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(step("wider", "unfold-horizontal", "Wider").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.change_interface(|i| i.set_dashlet_size(title, w + 1, h), cx)
                     })))
-                    .child(step("shorter", "fold-vertical", "Shorter").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(step("shorter", "fold-vertical", "Shorter").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.change_interface(|i| i.set_dashlet_size(title, w, h.saturating_sub(1).max(1)), cx)
                     })))
-                    .child(step("taller", "unfold-vertical", "Taller").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(step("taller", "unfold-vertical", "Taller").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.change_interface(|i| i.set_dashlet_size(title, w, h + 1), cx)
                     })))
                     .when(def.closable, |d| {
-                        d.child(step("close", "x", "Remove").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        d.child(step("close", "x", "Remove").nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.change_interface(|i| i.set_dashlet_enabled(title, false), cx)
                         })))
                     })
@@ -263,7 +264,7 @@ impl MainView {
                     .cursor_pointer()
                     .child(div().flex().flex_row().justify_between().text_size(px(12.)).child(name).child(format!("{done}/{total}")))
                     .child(crate::widgets::progress_bar(done as f32 / total.max(1) as f32, p.legacy_orange))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.selected_collection = Some(slug.clone());
                         this.go(Page::Collections, window, cx);
                     }))
@@ -294,13 +295,13 @@ impl MainView {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(Button::new("dash-add").small().outline().icon(IconName::Plus).label(t("Add Dashlet")).disabled(addable.is_empty()).on_click(cx.listener(
+                        .child(nav::button("dash-add").small().outline().icon(IconName::Plus).label(t("Add Dashlet")).disabled(addable.is_empty()).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.shell.add_dashlet_open = !this.shell.add_dashlet_open;
                                 cx.notify();
                             },
                         )))
-                        .child(Button::new("dash-done").small().primary().label(t("Done")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("dash-done").small().primary().label(t("Done")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.shell.dashboard_edit = false;
                             this.shell.add_dashlet_open = false;
                             cx.notify();
@@ -329,7 +330,7 @@ impl MainView {
                                             .cursor_pointer()
                                             .hover(|s| s.bg(p.tint_mid))
                                             .child(t(title))
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                                 this.shell.add_dashlet_open = false;
                                                 this.change_interface(|i| i.set_dashlet_enabled(title, true), cx)
                                             }))
@@ -339,7 +340,7 @@ impl MainView {
                 )
         });
 
-        let customize = Button::new("dash-customize").small().ghost().icon(crate::widgets::icon("settings-2")).label(t("Customize your dashboard")).on_click(cx.listener(
+        let customize = nav::button("dash-customize").small().ghost().icon(crate::widgets::icon("settings-2")).label(t("Customize your dashboard")).on_click(cx.listener(
             |this, _: &ClickEvent, _, cx| {
                 this.shell.dashboard_edit = !this.shell.dashboard_edit;
                 cx.notify();
@@ -385,7 +386,7 @@ impl MainView {
         div()
             .id("todo-list")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -417,14 +418,14 @@ impl MainView {
                     .child(
                         icon_button(SharedString::from(format!("todo-dismiss-{id}")), "x", 18.)
                             .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Dismiss")).build(window, cx))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.change_interface(|i| {
                                     i.dismissed_steps.insert(id.to_string());
                                 }, cx)
                             })),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match id {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match id {
                         "pick-game" => this.go(Page::Games, window, cx),
                         "download-location" => {
                             this.settings_ui.tab = crate::pages::settings::SettingsTab::Downloads;
@@ -455,7 +456,7 @@ impl MainView {
                 .gap_2()
                 .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(format!("\u{1F389} {}", t("Congratulations, you've made it!"))))
                 .child(div().text_size(px(13.)).text_color(p.text_subdued).child(t("Now you are all set up to enjoy Vortex and start modding!")))
-                .child(Button::new("onboarding-more").primary().small().label(t("Get more mods")).on_click(move |_, _, cx| {
+                .child(nav::button("onboarding-more").primary().small().label(t("Get more mods")).on_click(move |_, _, cx| {
                     cx.open_url(&format!("https://www.nexusmods.com/{}", domain.as_deref().unwrap_or("mods")))
                 }))
                 .child(
@@ -463,10 +464,10 @@ impl MainView {
                         .flex()
                         .flex_row()
                         .gap_3()
-                        .child(Button::new("onboarding-again").ghost().xsmall().label(t("Watch again")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("onboarding-again").ghost().xsmall().label(t("Watch again")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.change_interface(|i| i.onboarding_done.clear(), cx)
                         })))
-                        .child(Button::new("onboarding-hide").ghost().xsmall().label(t("Hide")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("onboarding-hide").ghost().xsmall().label(t("Hide")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.change_interface(|i| i.set_dashlet_enabled("Onboarding", false), cx)
                         }))),
                 )
@@ -475,7 +476,7 @@ impl MainView {
         div()
             .id("onboarding")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -516,7 +517,7 @@ impl MainView {
                             .child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("{} \u{00B7} {length}", t(desc)))),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("onboarding-done-{id}")))
+                        nav::button(SharedString::from(format!("onboarding-done-{id}")))
                             .xsmall()
                             .map(|b| if completed { b.ghost() } else { b.outline() })
                             .label(if completed { t("Completed") } else { t("Mark as complete") })
@@ -532,7 +533,7 @@ impl MainView {
                                 )
                             })),
                     )
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .nav().on_click(move |_, _, cx| cx.open_url(&url))
             }))
             .into_any_element()
     }
@@ -558,7 +559,7 @@ impl MainView {
         div()
             .id("starter")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -595,7 +596,7 @@ impl MainView {
                     )
                     .child(div().w_full().text_size(px(11.)).text_center().truncate().child(name))
                     .when(!running, |d| {
-                        d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.launch(crate::pages::tools::LaunchTarget::Tool(run.clone()), window, cx)))
+                        d.nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.launch(crate::pages::tools::LaunchTarget::Tool(run.clone()), window, cx)))
                     })
             }))
             .into_any_element()
@@ -650,7 +651,7 @@ impl MainView {
         div()
             .id("recent-games")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -678,7 +679,7 @@ impl MainView {
                         .child(div().size(px(44.)).flex().items_center().justify_center().rounded(px(4.)).bg(p.surface_high).text_size(px(20.)).child(picture))
                         .child(div().w_full().text_size(px(12.)).text_center().truncate().child(name.clone()))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Manage {{ game }}", &[("game", name.clone())])).build(window, cx))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id, true, window, cx))),
+                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id, true, window, cx))),
                 )
             }))
             .into_any_element()
@@ -693,7 +694,7 @@ impl MainView {
         div()
             .id("changelog")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .flex()
             .flex_col()
             .gap_3()
@@ -724,7 +725,7 @@ impl MainView {
                 div().flex().flex_row().justify_end().child(
                     icon_button(SharedString::from(format!("feed-refresh-{}", feed.key())), "refresh-cw", 20.)
                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Refresh")).build(window, cx))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.refresh_feed(refresh.clone());
                             cx.notify();
                         })),
@@ -735,7 +736,7 @@ impl MainView {
                     .id(SharedString::from(format!("feed-{}", feed.key())))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -762,7 +763,7 @@ impl MainView {
                             .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(item.title.clone()))
                             .child(div().text_size(px(12.)).text_color(p.text_subdued).child(item.summary.clone()))
                             .when(!extras.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(p.text_weak).child(extras.join(" \u{00B7} "))))
-                            .on_click(move |_, _, cx| cx.open_url(&link))
+                            .nav().on_click(move |_, _, cx| cx.open_url(&link))
                     })),
             )
             .into_any_element()
@@ -793,7 +794,7 @@ fn feed_placeholder(state: &FeedState, empty: &'static str, feed: Feed, cx: &mut
             d.child(
                 icon_button(SharedString::from(format!("feed-retry-{}", feed.key())), "refresh-cw", 20.)
                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Refresh")).build(window, cx))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.engine.refresh_feed(feed.clone());
                         cx.notify();
                     })),
@@ -814,7 +815,7 @@ fn render_go_premium() -> AnyElement {
         .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(t("Get fast downloads with premium")))
         .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("Upgrade to unlock uncapped download speeds, auto-install collections and no ads.")))
         .child(
-            Button::new("go-premium")
+            nav::button("go-premium")
                 .small()
                 .bg(p.premium)
                 .label(t("Go Premium"))

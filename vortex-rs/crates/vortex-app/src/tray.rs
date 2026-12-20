@@ -247,6 +247,7 @@ pub fn attach(window: &gpui_kit::Window) {
 }
 
 /// The Run key's value: the exe, and `--start-minimized` when chosen.
+#[cfg(any(windows, test))]
 pub fn autostart_command(exe: &std::path::Path, minimized: bool) -> String {
     let mut cmd = format!("\"{}\"", exe.display());
     if minimized {
@@ -271,7 +272,13 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> anyhow::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Without a tray icon there is nothing to bring a hidden window back.
+        let _ = (minimized, RUN_KEY, RUN_VALUE);
+        crate::desktop::set_autostart(enabled)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (enabled, minimized, RUN_KEY, RUN_VALUE);
         anyhow::bail!("not supported on this system yet")

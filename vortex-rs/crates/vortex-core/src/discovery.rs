@@ -64,7 +64,7 @@ fn wanted(games: &[Arc<dyn GameSupport>], located: &dyn Fn(&str) -> bool, tools:
     let mut out = Vec::new();
     for g in games {
         if !located(g.id()) {
-            out.extend(g.required_files().iter().map(|f| Wanted { file: norm(f), target: Target::Game(g.id().to_string()) }));
+            out.extend(g.files_to_search().iter().map(|f| Wanted { file: norm(f), target: Target::Game(g.id().to_string()) }));
         }
         let entries = tools.get(g.id());
         for t in g.tools().iter().filter(|t| !t.relative) {
@@ -187,11 +187,11 @@ fn search(
 
 /// Whether `dir` is the game or tool, and the path to record for it.
 fn verify_in(games: &[Arc<dyn GameSupport>], target: &Target, dir: &Path) -> Option<PathBuf> {
-    let under = |rel: &str| rel.split('/').fold(dir.to_path_buf(), |p, part| p.join(part));
+    let under = |rel: &str| crate::spelling::on_disk(dir, rel);
     match target {
         Target::Game(id) => {
             let g = games.iter().find(|g| g.id() == id)?;
-            crate::gamestore::has_required_files(dir, g.required_files()).then(|| dir.to_path_buf())
+            g.is_installed_in(dir).then(|| dir.to_path_buf())
         }
         Target::Tool(game, tool) => {
             let def = games.iter().find(|g| g.id() == game)?.tools().iter().find(|t| t.id == tool)?;

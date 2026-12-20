@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::deploy;
 use crate::download::{Downloader, Progress};
 use crate::games::{self, GameSupport};
-use crate::gamestore::{self, Store};
+use crate::gamestore::Store;
 use crate::nexus::{NexusClient, UserInfo};
 use crate::state::{AppPaths, Credentials, DownloadEntry, DownloadIndex, GameState, Settings};
 
@@ -824,7 +824,7 @@ impl Engine {
                 None => (None, None),
             },
         };
-        let found = match dir.filter(|d| gamestore::has_required_files(d, game.required_files())) {
+        let found = match dir.filter(|d| game.is_installed_in(d)) {
             Some(dir) => GameLocation { dir: Some(dir), store },
             None => GameLocation::default(),
         };
@@ -904,6 +904,10 @@ impl Engine {
         let (Some(game), Some(dir)) = (self.game(), self.game_dir()) else { return };
         let this = self.clone();
         self.spawn(async move {
+            if let Err(e) = crate::runtime::ensure_ready(&dir, game.name()) {
+                this.notify(Level::Warning, e.to_string());
+                return Ok(());
+            }
             let notices = tokio::task::spawn_blocking(move || game.setup(&dir)).await??;
             for (level, text) in notices {
                 this.notify(level, text);
@@ -920,7 +924,7 @@ impl Engine {
     /// Set where game `id` is installed, managed or not.
     pub fn set_game_dir_for(self: &Arc<Self>, id: &str, dir: PathBuf) -> Result<()> {
         let game = games::by_id(id).ok_or_else(|| anyhow!("unknown game {id}"))?;
-        if !gamestore::has_required_files(&dir, game.required_files()) {
+        if !game.is_installed_in(&dir) {
             anyhow::bail!("{} does not look like a {} installation", dir.display(), game.name());
         }
         self.discovered
@@ -1081,6 +1085,7 @@ impl Engine {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
         self.refuse_while_state_broken(game.id())?;
         let game_dir = self.game_dir().ok_or_else(|| anyhow!("{} installation not found; set its folder in Settings", game.name()))?;
+        crate::runtime::ensure_ready(&game_dir, game.name())?;
         // Files an import took over from Vortex are ours.
         let theirs = deploy::vortex_deployed_not_adopted(
             &games::deployment_roots(game.as_ref(), &game_dir),

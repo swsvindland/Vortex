@@ -2,12 +2,13 @@
 //! PathSelection.tsx` and the Games page's "Scan" button): the folders the
 //! search for missing games and tools walks, fixed drives by default.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::*;
 
 use crate::app::MainView;
 use crate::i18n::{t, tr};
+use crate::nav;
 use crate::theme::palette;
 
 /// The dialog's folders, before "Scan".
@@ -27,7 +28,7 @@ impl MainView {
 
     /// Pick a folder for row `index` ("Change"), or a new row.
     fn browse_search_path(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Select").into()) });
+        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Select").into()) }, cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut picked))) = rx.await
                 && let Some(dir) = picked.pop()
@@ -71,14 +72,14 @@ impl MainView {
                         .child(path.clone()),
                 )
                 .child(
-                    Button::new(("scan-change", i))
+                    nav::icon_button(("scan-change", i), 20.)
                         .xsmall()
                         .ghost()
                         .icon(IconName::FolderOpen)
                         .tooltip(t("Change"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.browse_search_path(Some(i), window, cx))),
                 )
-                .child(Button::new(("scan-remove", i)).xsmall().ghost().icon(IconName::Close).tooltip(t("Remove")).on_click(cx.listener(
+                .child(nav::icon_button(("scan-remove", i), 20.).xsmall().ghost().icon(IconName::Close).tooltip(t("Remove")).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         if let Some(scan) = this.shell.scan.as_mut()
                             && i < scan.paths.len()
@@ -106,7 +107,7 @@ impl MainView {
             .child(div().flex().flex_col().gap_2().children(rows))
             .child(
                 div().flex().flex_row().child(
-                    Button::new("scan-add")
+                    nav::button("scan-add")
                         .small()
                         .ghost()
                         .icon(IconName::Plus)
@@ -121,11 +122,11 @@ impl MainView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1())
-                    .child(Button::new("scan-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("scan-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.shell.scan = None;
                         cx.notify();
                     })))
-                    .child(Button::new("scan-start").primary().label(t("Scan")).disabled(!can_scan).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("scan-start").primary().label(t("Scan")).disabled(!can_scan).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(scan) = this.shell.scan.take() {
                             this.engine.start_game_search(scan.paths);
                         }
@@ -141,7 +142,7 @@ impl MainView {
         let p = palette();
         let progress = self.engine.snapshot().discovery.clone();
         match progress {
-            None => Button::new("games-scan")
+            None => nav::button("games-scan")
                 .small()
                 .outline()
                 .icon(crate::widgets::icon("search"))
@@ -164,7 +165,7 @@ impl MainView {
                             ("count", d.searched.load(std::sync::atomic::Ordering::Relaxed).to_string()),
                         ])),
                 )
-                .child(Button::new("games-scan-cancel").small().ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(nav::button("games-scan-cancel").small().ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.engine.cancel_game_search();
                     cx.notify();
                 })))

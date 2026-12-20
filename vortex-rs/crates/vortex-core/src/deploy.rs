@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsops::{confined_rel, read_json, rename_no_clobber, write_json_atomic};
 use crate::games::{self, GameSupport};
+use crate::spelling::Spelling;
 use crate::state::{ModEntry, RuleKind};
 
 pub const BACKUP_SUFFIX: &str = ".vortex_backup";
@@ -289,6 +290,13 @@ pub struct ManifestFile {
     pub file_id: Option<String>,
 }
 
+impl Manifest {
+    /// Whether the game it belongs to ignores case in file names.
+    fn fold(&self) -> bool {
+        crate::runtime::ignores_case(&self.game_dir)
+    }
+}
+
 impl ManifestFile {
     /// Does `md` still describe exactly the file we placed?
     fn matches(&self, md: &fs::Metadata) -> bool {
@@ -468,7 +476,8 @@ fn toggled_ghost(name: &str) -> Option<String> {
 /// `false` when `from` isn't a file we deployed.
 pub fn rename_deployed(manifest_path: &Path, from: &Path, to: &Path) -> Result<bool> {
     let Some(mut manifest) = read_manifest(manifest_path)? else { return Ok(false) };
-    let Some(target) = manifest.files.keys().find(|t| key(t) == key(from)).cloned() else { return Ok(false) };
+    let fold = manifest.fold();
+    let Some(target) = manifest.files.keys().find(|t| key(t, fold) == key(from, fold)).cloned() else { return Ok(false) };
     let f = manifest.files[&target].clone();
     let method = manifest.method;
     if on_disk(method, &target, &f) != OnDisk::Ours {
@@ -476,7 +485,7 @@ pub fn rename_deployed(manifest_path: &Path, from: &Path, to: &Path) -> Result<b
     }
     let Some(to_name) = to.file_name() else { bail!("{}: not a file name", to.display()) };
     let source = f.source.with_file_name(to_name);
-    if manifest.files.keys().any(|t| key(t) == key(to)) || fs::symlink_metadata(to).is_ok() {
+    if manifest.files.keys().any(|t| key(t, fold) == key(to, fold)) || fs::symlink_metadata(to).is_ok() {
         bail!("{} exists already", to.display());
     }
     if fs::symlink_metadata(&source).is_ok() {
@@ -529,8 +538,9 @@ fn follow_plugin_renames(manifest: &mut Manifest) -> usize {
         })
         .collect();
     let mut followed = 0;
+    let fold = manifest.fold();
     for (from, to) in renamed {
-        if manifest.files.keys().any(|t| key(t) == key(&to)) {
+        if manifest.files.keys().any(|t| key(t, fold) == key(&to, fold)) {
             continue;
         }
         let Some(f) = manifest.files.get(&from).cloned() else { continue };
@@ -589,13 +599,14 @@ pub fn follow_unghosted_plugins_at(path: &Path) -> Result<usize> {
 
 /// Manifest backup keys by [`key`], so lookups match the way the file system does.
 fn backup_index(manifest: &Manifest) -> HashMap<String, PathBuf> {
-    manifest.backups.keys().map(|t| (key(t), t.clone())).collect()
+    let fold = manifest.fold();
+    manifest.backups.keys().map(|t| (key(t, fold), t.clone())).collect()
 }
 
 /// Where the original of `target` is kept, for messages.
 fn original_note(manifest: &Manifest, index: &HashMap<String, PathBuf>, target: &Path) -> String {
     index
-        .get(&key(target))
+        .get(&key(target, manifest.fold()))
         .and_then(|t| manifest.backups.get(t))
         .map(|b| format!("; the original is in {}", b.display()))
         .unwrap_or_default()
@@ -604,7 +615,7 @@ fn original_note(manifest: &Manifest, index: &HashMap<String, PathBuf>, target: 
 /// Put the backup of `target` back, if it has one. Never replaces a file: if
 /// something is at `target` the backup stays where it is, still tracked.
 fn restore_backup(manifest: &mut Manifest, index: &mut HashMap<String, PathBuf>, target: &Path) -> Option<String> {
-    let k = key(target);
+    let k = key(target, manifest.fold());
     let tracked = index.get(&k)?.clone();
     let backup = manifest.backups.get(&tracked)?.clone();
     let warning = match rename_no_clobber(&backup, &tracked) {
@@ -637,7 +648,8 @@ fn back_up(
     target: &Path,
     was_ours: bool,
 ) -> io::Result<Option<String>> {
-    let tracked = was_ours || index.contains_key(&key(target));
+    let k = key(target, manifest.fold());
+    let tracked = was_ours || index.contains_key(&k);
     let mut base = OsString::from(target.as_os_str());
     base.push(BACKUP_SUFFIX);
     for n in 0..1000 {
@@ -656,7 +668,7 @@ fn back_up(
             }
             Ok(()) => {
                 manifest.backups.insert(target.to_path_buf(), candidate);
-                index.insert(key(target), target.to_path_buf());
+                index.insert(k, target.to_path_buf());
                 return Ok(None);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -824,9 +836,11 @@ pub struct DeployReport {
     pub warnings: Vec<String>,
 }
 
-fn key(p: &Path) -> String {
+/// A path as the game sees it: with `fold` (`runtime::ignores_case`), names
+/// that only differ in case are the same.
+fn key(p: &Path, fold: bool) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) || cfg!(target_os = "macos") { s.to_lowercase() } else { s }
+    if fold { s.to_lowercase() } else { s }
 }
 
 /// Order mods so that every mod comes after the mods it must load after.
@@ -988,6 +1002,8 @@ pub fn deploy_full(
     let started = std::time::Instant::now();
     let mut manifest: Manifest = read_json(manifest_path)?.unwrap_or_default();
     follow_plugin_renames(&mut manifest);
+    let fold = crate::runtime::ignores_case(game_dir);
+    let key = |p: &Path| key(p, fold);
     // A staging folder that is gone (a disconnected drive, a typo in the
     // settings) would look like "no mods": every deployed file would go.
     if !manifest.files.is_empty() && !staging_root.is_dir() {
@@ -1046,7 +1062,10 @@ pub fn deploy_full(
         .map(|(m, skips)| {
             let root = staging_root.join(&m.id);
             let target_root = target_of(m);
-            staged_files(&root, method)
+            let mut files = staged_files(&root, method);
+            // Of two files that only differ in case, the same one every time.
+            files.sort();
+            files
                 .into_iter()
                 .map(|(rel, source)| {
                     let skipped = !skips.is_empty() && skips.contains(&key(&rel));
@@ -1076,6 +1095,17 @@ pub fn deploy_full(
         plan.entry(k).or_insert(f);
     }
     report.conflicts = planned - plan.len();
+
+    // One spelling for folders and files that only differ in case: the one in
+    // the game folder, else the one that comes first.
+    if fold && cfg!(target_os = "linux") {
+        let mut targets: Vec<&mut PathBuf> = plan.values_mut().map(|p| &mut p.target).collect();
+        targets.sort();
+        let mut spelling = Spelling::default();
+        for target in targets {
+            *target = spelling.of(target);
+        }
+    }
 
     // A mod whose staging folder is missing may have its only copy deployed:
     // no other mod takes those places meanwhile.
@@ -1380,9 +1410,10 @@ fn purge_manifest(manifest: &mut Manifest) -> PurgeReport {
     let mut backups = backup_index(manifest);
     let removals: Vec<(PathBuf, Removal)> =
         manifest.files.par_iter().map(|(t, f)| (t.clone(), remove_if_ours(method, t, f))).collect();
+    let fold = manifest.fold();
     let mut handled: BTreeSet<String> = BTreeSet::new();
     for (target, removal) in removals {
-        handled.insert(key(&target));
+        handled.insert(key(&target, fold));
         match removal {
             Removal::Failed(e) => {
                 // Still deployed: kept in the manifest so the next purge retries.
@@ -1411,7 +1442,7 @@ fn purge_manifest(manifest: &mut Manifest) -> PurgeReport {
         report.warnings.extend(restore_backup(manifest, &mut backups, &target));
     }
     // Backups left from earlier runs (their target was changed then).
-    let leftover: Vec<PathBuf> = manifest.backups.keys().filter(|t| !handled.contains(&key(t))).cloned().collect();
+    let leftover: Vec<PathBuf> = manifest.backups.keys().filter(|t| !handled.contains(&key(t, fold))).cloned().collect();
     for target in leftover {
         report.warnings.extend(restore_backup(manifest, &mut backups, &target));
     }
@@ -1743,13 +1774,88 @@ mod tests {
         assert_eq!(s.read("data.txt.vortex_backup").unwrap(), "stray");
     }
 
+    /// On Linux the game folder is a Windows game's once it has its program.
+    fn windows_game(s: &Setup) {
+        fs::create_dir_all(s.game_dir.join("bin/x64")).unwrap();
+        fs::write(s.game_dir.join("bin/x64/Cyberpunk2077.exe"), "MZ").unwrap();
+    }
+
+    /// What is in `dir`, in lower case: two spellings of one name show up twice.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn folders_that_only_differ_in_case_are_one_folder() {
+        let mut s = setup(&[
+            ("m1", "Textures/Rock/a.dds", "m1 a"),
+            ("m1", "Textures/Rock/shared.dds", "m1 shared"),
+            ("m2", "textures/rock/b.dds", "m2 b"),
+            ("m2", "textures/rock/SHARED.dds", "m2 shared"),
+        ]);
+        windows_game(&s);
+        let r = s.deploy();
+        assert_eq!((r.linked, r.conflicts, r.warnings), (3, 1, vec![]));
+        assert_eq!(names(&s.game_dir), ["bin", "textures"]);
+        assert_eq!(names(&s.game_dir.join("Textures")), ["rock"]);
+        let rock = s.game_dir.join("Textures/Rock");
+        assert_eq!(names(&rock), ["a.dds", "b.dds", "shared.dds"]);
+        let shared = || fs::read_dir(&rock).unwrap().flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == "shared.dds").map(|e| fs::read_to_string(e.path()).unwrap());
+        assert_eq!(shared().unwrap(), "m2 shared", "the later mod wins");
+
+        // Nothing to do the second time.
+        let r = s.deploy();
+        assert_eq!((r.linked, r.removed, r.unchanged), (0, 0, 3));
+
+        // Without one mod the other's files are all there, in the same folder.
+        s.enable("m2", false);
+        let r = s.deploy();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(names(&s.game_dir.join("Textures")), ["rock"]);
+        assert_eq!(names(&rock), ["a.dds", "shared.dds"]);
+        assert_eq!(shared().unwrap(), "m1 shared");
+        s.enable("m1", false);
+        s.deploy();
+        assert_eq!(names(&s.game_dir), ["bin"]);
+    }
+
+    #[test]
+    fn a_game_file_spelled_differently_is_replaced_and_comes_back() {
+        let s = setup(&[("m1", "data/interface/MAP.txt", "mod")]);
+        windows_game(&s);
+        fs::create_dir_all(s.game_dir.join("Data/Interface")).unwrap();
+        fs::write(s.game_dir.join("Data/Interface/map.txt"), "game").unwrap();
+        s.deploy();
+        assert_eq!(names(&s.game_dir), ["bin", "data"]);
+        assert_eq!(names(&s.game_dir.join("Data")), ["interface"]);
+        assert_eq!(s.read("Data/Interface/map.txt").unwrap(), "mod");
+        assert_eq!(names(&s.game_dir.join("Data/Interface")), ["map.txt", "map.txt.vortex_backup"]);
+        purge(&s.manifest).unwrap();
+        assert_eq!(names(&s.game_dir.join("Data/Interface")), ["map.txt"]);
+        assert_eq!(s.read("Data/Interface/map.txt").unwrap(), "game");
+    }
+
+    /// A native Linux game tells the two apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_games_keep_exact_names() {
+        let s = setup(&[("m1", "Mods/A/x.txt", "upper"), ("m2", "Mods/a/x.txt", "lower")]);
+        let r = s.deploy();
+        assert_eq!((r.linked, r.conflicts), (2, 0));
+        assert_eq!(names(&s.game_dir.join("Mods")), ["a", "a"]);
+        purge(&s.manifest).unwrap();
+        assert!(names(&s.game_dir).is_empty());
+    }
+
     #[test]
     fn a_file_override_hands_the_file_to_another_mod() {
         // m2 loads last and would win both files; it overrides (skips) one.
         let mut s = setup(&[("m1", "Data/a.txt", "m1 a"), ("m1", "b.txt", "m1 b"), ("m2", "Data/a.txt", "m2 a"), ("m2", "b.txt", "m2 b")]);
-        // Windows: case and separators don't matter.
-        let rel = if cfg!(windows) { "data\\A.txt" } else { "Data/a.txt" };
-        s.mods.get_mut("m2").unwrap().file_overrides = vec![rel.into()];
+        // A Windows game: case and separators don't matter.
+        windows_game(&s);
+        s.mods.get_mut("m2").unwrap().file_overrides = vec!["data\\A.txt".into()];
         let r = s.deploy();
         assert_eq!(r.conflicts, 2);
         assert_eq!(s.read("Data/a.txt").unwrap(), "m1 a");

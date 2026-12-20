@@ -991,8 +991,11 @@ mod tests {
                 }
             }
             fs::create_dir_all(pg.local()).unwrap();
-            for m in masters {
+            // Apart in time, as a real game's are: Morrowind loads by file date.
+            for (i, m) in masters.iter().enumerate() {
                 pg.plugin(m, true);
+                let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000 + 60 * i as u64);
+                fs::File::options().write(true).open(pg.data().join(m)).unwrap().set_modified(t).unwrap();
             }
             pg
         }
@@ -1084,8 +1087,11 @@ mod tests {
             }
             assert!(pg.local().join(list_file).is_file(), "{}: no {list_file}", g.id);
             // The profile files: plugins.txt, and loadorder.txt for Skyrim's engine.
+            // (On Linux only a game in Proton has a folder for them, tested in `plugins`.)
             let names: Vec<String> = g.profile_files(&pg.dir()).into_iter().map(|(n, _)| n).collect();
-            assert_eq!(names.contains(&"loadorder.txt".to_string()), *list_file == "loadorder.txt", "{}: {names:?}", g.id);
+            if cfg!(windows) {
+                assert_eq!(names.contains(&"loadorder.txt".to_string()), *list_file == "loadorder.txt", "{}: {names:?}", g.id);
+            }
 
             // The user turns A off: the next deploy leaves it off.
             plugins::set_enabled(&pg.lg(), &pg.dir(), Some(&pg.local()), &["A.esp".into()], false).unwrap();

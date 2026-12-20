@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +22,7 @@ use vortex_core::saves::{Details, SaveEntry, SaveSource};
 
 use crate::app::{MainView, Page};
 use crate::i18n::{t, tr};
+use crate::nav::{self, Nav as _};
 use crate::pages::page_header;
 use crate::theme::palette;
 use crate::widgets::{empty_state, icon, icon_button, label_value, section_title, th};
@@ -125,7 +126,7 @@ impl MainView {
         };
         let transfer = self.saves_ui.transfer;
 
-        let tool = |id: &'static str, ic: &'static str, label: &str| Button::new(id).ghost().small().icon(icon(ic)).label(t(label));
+        let tool = |id: &'static str, ic: &'static str, label: &str| nav::button(id).ghost().small().icon(icon(ic)).label(t(label));
         let actions = if transfer {
             let sources = self.engine.save_sources();
             let chosen = import.as_ref().and_then(|i| sources.iter().find(|(s, _)| *s == i.source)).map(|(_, l)| l.clone());
@@ -133,12 +134,14 @@ impl MainView {
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .justify_end()
                 .items_center()
                 .gap_2()
                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("Import from")))
                 .child({
                     use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-                    Button::new("saves-import-from")
+                    nav::button("saves-import-from")
                         .outline()
                         .small()
                         .label(chosen.unwrap_or_else(|| "------".into()))
@@ -169,6 +172,8 @@ impl MainView {
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .justify_end()
                 .gap_1()
                 .child(tool("saves-refresh", "refresh-cw", "Refresh").disabled(loading).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.engine.refresh_saves();
@@ -272,7 +277,7 @@ impl MainView {
                         .cursor_pointer()
                         .child(t("Saves that couldn't be read"))
                         .child(icon("x").with_size(px(12.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.saves_ui.only_corrupted = false;
                             cx.notify();
                         })),
@@ -292,7 +297,7 @@ impl MainView {
             } else {
                 tr("{{ shown }} of {{ count }} save games", &[("shown", count.to_string()), ("count", total.to_string())])
             }))
-            .child(div().w(px(240.)).child(Input::new(&search).small().cleanable(true).prefix(icon("search").with_size(px(14.)))));
+            .child(div().w(px(240.)).child(nav::text_field(Input::new(&search).small().cleanable(true).prefix(icon("search").with_size(px(14.))))));
 
         let sort_header = |id: &'static str, label: &str, by: SortBy, cx: &mut Context<Self>| {
             let arrow = (sort == by).then(|| icon(if reversed { "chevron-up" } else { "chevron-down" }).with_size(px(12.)));
@@ -305,7 +310,7 @@ impl MainView {
                 .cursor_pointer()
                 .child(th(t(label)))
                 .children(arrow)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if this.saves_ui.sort == by {
                         this.saves_ui.reversed = !this.saves_ui.reversed;
                     } else {
@@ -340,9 +345,9 @@ impl MainView {
             };
             empty_state("save", title, text).into_any_element()
         } else {
-            uniform_list("saves-list", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_save_rows(range, cx)))
+            nav::list(uniform_list("saves-list", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_save_rows(range, cx)))
                 .track_scroll(&self.saves_ui.scroll)
-                .size_full()
+                .size_full())
                 .into_any_element()
         };
         let details = self.saves_ui.current.clone().and_then(|f| self.render_save_details(&f, &shown, cx));
@@ -431,7 +436,7 @@ impl MainView {
                     .when(selected, |d| d.bg(p.tint_mid))
                     .hover(|s| s.bg(p.tint_low))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click_save(&file, ev.modifiers(), cx)))
+                    .nav().on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click_save(&file, ev.modifiers(), cx)))
                     .child(shot)
                     .child(div().w(px(90.)).flex_none().font_family("Consolas").text_color(p.text_moderate).child(number))
                     .child(div().flex_1().min_w(px(140.)).truncate().child(e.character().to_string()))
@@ -491,7 +496,7 @@ impl MainView {
         } else {
             SaveSource::Active
         };
-        let action = |id: &'static str, ic: &'static str, label: String| Button::new(id).small().ghost().icon(icon(ic)).label(label);
+        let action = |id: &'static str, ic: &'static str, label: String| nav::button(id).small().ghost().icon(icon(ic)).label(label);
         let several = |label: &str| if n > 1 { format!("{} ({n})", t(label)) } else { t(label) };
         let mut actions = div().flex().flex_row().flex_wrap().gap_1();
         if transfer {
@@ -594,13 +599,13 @@ impl MainView {
                         .border_b_1()
                         .border_color(p.stroke_weak)
                         .child(div().flex_1().min_w_0().text_size(px(14.)).font_weight(FontWeight::MEDIUM).truncate().child(file.to_string()))
-                        .child(icon_button("close-save-details", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(icon_button("close-save-details", "x", 24.).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.saves_ui.current = None;
                             this.saves_ui.selected.clear();
                             cx.notify();
                         }))),
                 )
-                .child(div().id("save-details-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                .child(div().id("save-details-body").flex_1().min_h_0().overflow_y_scroll().nav_scroll().child(body))
                 .into_any_element(),
         )
     }

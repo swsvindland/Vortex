@@ -261,15 +261,18 @@ impl Engine {
                     let view = this.snapshot().tools.iter().find(|v| &v.id == id).cloned().ok_or_else(|| anyhow!("unknown tool {id}"))?;
                     let mut launch = Launch::of(&view).ok_or_else(|| anyhow!("{} is not set up: edit it to choose its program", view.name))?;
                     // `{PROFILE_PATH}` and the like (upstream `tool_variables_base`).
-                    let vars = this.tool_variables(&launch.env);
+                    let vars = this.tool_variables(&launch, &dir);
                     launch.args = launch.args.iter().map(|a| crate::tool_variables::apply(a, &vars)).collect();
                     // Scripts run with their interpreter (`interpreters.rs`).
-                    let (mut command, program) = match crate::interpreters::command(&launch) {
+                    let (mut command, program) = match tools::command(&launch, &dir) {
                         Ok(c) => c,
-                        Err(missing) => {
-                            this.missing_interpreter(&missing);
-                            return Ok(());
-                        }
+                        Err(e) => match e.downcast_ref() {
+                            Some(missing) => {
+                                this.missing_interpreter(missing);
+                                return Ok(());
+                            }
+                            None => return Err(e.context(format!("Failed to run tool {}", view.name))),
+                        },
                     };
                     command.spawn().with_context(|| format!("Failed to run tool {}", view.name))?;
                     tracing::info!(tool = view.id, exe = %launch.exe.display(), args = ?launch.args, "started tool");
@@ -293,8 +296,34 @@ impl Engine {
     /// store's launcher when the game requires it (`requiresLauncher`: Epic
     /// for Skyrim), else its exe with the game's arguments and environment,
     /// as upstream does for Steam and GOG copies too.
+    ///
+    /// On Linux Steam starts the games in its libraries, so they get its
+    /// overlay, controller layout and cloud saves; any other folder is run
+    /// as it is.
     fn start_game(&self, game: &dyn GameSupport, dir: &std::path::Path, store: Option<Store>) -> Result<()> {
         let ids = game.store_ids();
+        let steam_url = |app: &str| match game.parameters() {
+            [] => format!("steam://run/{app}"),
+            args => format!("steam://run/{app}//{}/", args.join(" ")),
+        };
+        if cfg!(target_os = "linux") {
+            let exe = game.executable_in(dir);
+            let cwd = exe.parent().unwrap_or(dir);
+            let args: Vec<String> = game.parameters().iter().map(|p| p.to_string()).collect();
+            // Steam doesn't pass on which of the game's libraries Wine has to take.
+            let direct = !crate::runtime::dll_overrides(&exe).is_empty();
+            let libraries = crate::gamestore::steam::libraries();
+            match crate::runtime::steam_launches(dir, &libraries).filter(|_| !direct) {
+                Some(app) => crate::ipc::open_url(&steam_url(&app)).context("Steam could not be started")?,
+                None => {
+                    let mut command = crate::runtime::game_program(dir, &exe, &args, cwd)?;
+                    command.envs(game.environment().iter().copied());
+                    command.spawn().with_context(|| format!("starting {}", exe.display()))?;
+                }
+            }
+            self.notify(Level::Info, format!("Starting {}", game.name()));
+            return Ok(());
+        }
         let launcher = store.filter(|s| game.requires_launcher(s));
         let epic = ids.epic_app_name.filter(|_| launcher == Some(Store::Epic));
         // Steam's launcher (upstream `{ launcher: "steam" }`: Dark Souls, Kenshi, RimWorld…).
@@ -306,11 +335,7 @@ impl Engine {
         } else if let Some(app) = epic {
             crate::ipc::open_url(&format!("com.epicgames.launcher://apps/{app}?action=launch&silent=true"))?;
         } else if let Some(app) = steam {
-            let url = match game.parameters() {
-                [] => format!("steam://run/{app}"),
-                args => format!("steam://run/{app}//{}/", args.join(" ")),
-            };
-            crate::ipc::open_url(&url)?;
+            crate::ipc::open_url(&steam_url(app))?;
         } else {
             let exe = game.executable_in(dir);
             std::process::Command::new(&exe)
@@ -489,9 +514,46 @@ fn running_executables() -> Processes {
     processes
 }
 
-#[cfg(not(windows))]
+/// From `/proc`: each process's program, and the files its command line names
+/// (a script's interpreter, Proton and Wine name the program they run; Wine
+/// as `Z:\...`). Programs in Proton aren't descendants of this process.
+#[cfg(target_os = "linux")]
+fn running_executables() -> Processes {
+    let mut all = HashSet::new();
+    for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let dir = process.path();
+        if !process.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(exe) = std::fs::read_link(dir.join("exe")) {
+            all.insert(path_key(&exe));
+        }
+        let Ok(line) = std::fs::read(dir.join("cmdline")) else { continue };
+        for (i, arg) in line.split(|b| *b == 0).enumerate() {
+            all.extend(named_in(&String::from_utf8_lossy(arg), i == 0, || std::fs::read_link(dir.join("cwd")).ok()));
+        }
+    }
+    Processes { ours: all.clone(), all }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn running_executables() -> Processes {
     Processes::default()
+}
+
+/// The file one word of a command line names, as a [`path_key`]. A program
+/// (the first word) can be given by its name alone, in the folder it runs in.
+#[cfg(any(target_os = "linux", test))]
+fn named_in(word: &str, program: bool, cwd: impl Fn() -> Option<PathBuf>) -> Option<String> {
+    let unix = match word.get(..2) {
+        Some(drive) if drive.eq_ignore_ascii_case("z:") => word[2..].replace('\\', "/"),
+        _ => word.to_string(),
+    };
+    if unix.starts_with('/') {
+        return Some(path_key(std::path::Path::new(&unix)));
+    }
+    let name = unix.trim_start_matches("./").trim_start_matches(".\\");
+    (program && !name.is_empty() && !name.contains(['/', '\\', ':'])).then(|| cwd().map(|d| path_key(&d.join(name)))).flatten()
 }
 
 #[cfg(test)]
@@ -501,13 +563,25 @@ mod tests {
     use crate::state::{AppPaths, Settings};
     use crate::tools::GameTools;
 
-    #[cfg(windows)]
     #[test]
     fn sees_its_own_process() {
         let me = std::env::current_exe().unwrap();
         let processes = running_executables();
         assert!(processes.all.contains(&path_key(&me)));
-        assert!(!processes.ours.contains(&path_key(&me)), "itself is not its own child");
+        assert!(!cfg!(windows) || !processes.ours.contains(&path_key(&me)), "itself is not its own child");
+    }
+
+    #[test]
+    fn programs_in_proton_are_recognised_by_their_command_line() {
+        let exe = path_key(std::path::Path::new("/home/deck/common/Skyrim Special Edition/SkyrimSE.exe"));
+        let cwd = || Some(PathBuf::from("/home/deck/common/Skyrim Special Edition"));
+        assert_eq!(named_in("Z:\\home\\deck\\common\\Skyrim Special Edition\\SkyrimSE.exe", true, cwd), Some(exe.clone()));
+        assert_eq!(named_in("/home/deck/common/Skyrim Special Edition/skyrimse.exe", false, cwd), Some(exe.clone()));
+        assert_eq!(named_in("SkyrimSE.exe", true, cwd), Some(exe.clone()));
+        assert_eq!(named_in(".\\SkyrimSE.exe", true, cwd), Some(exe));
+        assert_eq!(named_in("SkyrimSE.exe", false, cwd), None, "a name among the arguments says nothing");
+        assert_eq!(named_in("C:\\windows\\system32\\services.exe", true, cwd), None);
+        assert_eq!(named_in("", true, cwd), None);
     }
 
     #[test]
@@ -600,16 +674,21 @@ mod tests {
         assert!(!engine.snapshot().tools.iter().find(|t| t.id == "REDprelauncher.exe").unwrap().hidden);
 
         // A tool of the user's own: a harmless program that ends at once.
-        let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap_or_else(|| "C:\\Windows\\System32\\cmd.exe".into()));
+        let (cmd, parameters) = if cfg!(windows) {
+            (std::env::var_os("ComSpec").unwrap_or_else(|| "C:\\Windows\\System32\\cmd.exe".into()), ["/C", "exit"])
+        } else {
+            ("/bin/sh".into(), ["-c", "exit"])
+        };
+        let cmd = PathBuf::from(cmd);
         let id = engine.save_tool(None, ToolEdit {
             name: "Quick exit".into(),
             path: Some(cmd.clone()),
-            parameters: vec!["/C".into(), "exit".into()],
+            parameters: parameters.map(String::from).to_vec(),
             ..Default::default()
         });
         let mine = engine.snapshot().tools.iter().find(|t| t.id == id).cloned().unwrap();
         assert!(mine.custom && mine.found() && mine.name == "Quick exit");
-        assert_eq!(crate::tools::split_command_line(&crate::tools::join_command_line(&mine.parameters)), ["/C", "exit"]);
+        assert_eq!(crate::tools::split_command_line(&crate::tools::join_command_line(&mine.parameters)), parameters);
 
         engine.start_tool(&id, false);
         wait_for(&engine, "the start", |s| s.started.as_ref().is_some_and(|st| st.tool.as_deref() == Some(id.as_str())));

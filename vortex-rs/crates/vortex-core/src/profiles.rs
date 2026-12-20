@@ -186,7 +186,7 @@ impl Engine {
     ) -> Option<(crate::game_settings::SettingsFiles, PathBuf, PathBuf)> {
         let store = self.snapshot().game.as_ref().and_then(|g| g.store.clone());
         let settings = game.game_settings(store.as_ref())?;
-        let my_games = crate::game_settings::my_games_root()?.join(settings.my_games);
+        let my_games = crate::game_settings::my_games_root(&self.game_dir().unwrap_or_default()).join(settings.my_games);
         Some((settings, my_games, self.paths.game_root(game.id()).join("game-settings-backup")))
     }
 

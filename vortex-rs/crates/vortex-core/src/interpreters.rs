@@ -78,7 +78,7 @@ pub fn interpreter_for(script: &Path, env: &Env) -> Option<Result<Interpreted, M
                 None => Err(MissingInterpreter { message: "Java isn't installed", url: "https://www.java.com/de/download/" }),
             }
         }
-        "py" => match env.which("python") {
+        "py" => match env.which("python").or_else(|| env.which("python3")) {
             Some(python) => found(python, Vec::new()),
             None => Err(MissingInterpreter { message: "Python isn't installed", url: "https://www.python.org/downloads/" }),
         },

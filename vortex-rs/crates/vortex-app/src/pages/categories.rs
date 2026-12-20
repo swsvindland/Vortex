@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -12,6 +12,7 @@ use gpui_kit::*;
 use vortex_core::categories::{self, CategoryMap, Drop as Place};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button};
@@ -242,7 +243,7 @@ impl MainView {
             .flex_wrap()
             .gap_2()
             .child(
-                Button::new("cat-expand")
+                nav::button("cat-expand")
                     .small()
                     .ghost()
                     .icon(icon(if all_expanded { "chevrons-down-up" } else { "chevrons-up-down" }))
@@ -253,7 +254,7 @@ impl MainView {
                     })),
             )
             .child(
-                Button::new("cat-empty")
+                nav::button("cat-empty")
                     .small()
                     .ghost()
                     .icon(icon(if show_empty { "eye-off" } else { "eye" }))
@@ -263,17 +264,17 @@ impl MainView {
                         cx.notify();
                     })),
             )
-            .child(Button::new("cat-add-top").small().ghost().icon(icon("folder-plus")).label("Add Top Level").on_click(cx.listener(
+            .child(nav::button("cat-add-top").small().ghost().icon(icon("folder-plus")).label("Add Top Level").on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.start_adding_category(None, window, cx),
             )))
-            .child(Button::new("cat-sort").small().ghost().icon(icon("arrow-up-a-z")).label("Sort A-Z").on_click(cx.listener(
+            .child(nav::button("cat-sort").small().ghost().icon(icon("arrow-up-a-z")).label("Sort A-Z").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     let _ = this.engine.edit_categories(categories::sort_alphabetically);
                     cx.notify();
                 },
             )))
             .child(
-                Button::new("cat-fetch")
+                nav::button("cat-fetch")
                     .small()
                     .ghost()
                     .icon(icon("download"))
@@ -297,7 +298,7 @@ impl MainView {
                 .bg(p.danger_weak)
                 .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(title))
                 .child(div().text_size(px(12.)).text_color(p.text_moderate).child(detail))
-                .child(div().child(Button::new("cat-retry").xsmall().outline().label("Try again").on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                .child(div().child(nav::button("cat-retry").xsmall().outline().label("Try again").on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                     let engine = this.engine.clone();
                     this.engine.spawn(async move { engine.fetch_categories(true).await });
                 }))))
@@ -318,11 +319,11 @@ impl MainView {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.mods_ui.categories.name_input).small()))
-                        .child(Button::new("cat-create").small().primary().label("Create").disabled(name_len < 2).on_click(cx.listener(
+                        .child(div().flex_1().child(nav::text_field(Input::new(&self.mods_ui.categories.name_input).small())))
+                        .child(nav::button("cat-create").small().primary().label("Create").disabled(name_len < 2).on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.create_category(window, cx),
                         )))
-                        .child(Button::new("cat-create-cancel").small().ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cat-create-cancel").small().ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.mods_ui.categories.adding = None;
                             cx.notify();
                         }))),
@@ -347,10 +348,10 @@ impl MainView {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(Button::new("cat-empty-create").small().outline().label("Create Category").on_click(cx.listener(
+                        .child(nav::button("cat-empty-create").small().outline().label("Create Category").on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.start_adding_category(None, window, cx),
                         )))
-                        .child(Button::new("cat-empty-sync").small().outline().label("Sync with Nexus Mods").disabled(!logged_in || fetching).on_click(
+                        .child(nav::button("cat-empty-sync").small().outline().label("Sync with Nexus Mods").disabled(!logged_in || fetching).on_click(
                             cx.listener(|this, _: &ClickEvent, _, _| {
                                 let engine = this.engine.clone();
                                 this.engine.spawn(async move { engine.fetch_categories(true).await });
@@ -359,7 +360,7 @@ impl MainView {
                 )
                 .into_any_element()
         } else {
-            let mut list = div().id("categories-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+            let mut list = div().id("categories-tree").flex_1().min_h_0().overflow_y_scroll().nav_scroll().flex().flex_col();
             for (k, line) in lines.iter().enumerate() {
                 let Some(cat) = cats.get(&line.id) else { continue };
                 let id = line.id.clone();
@@ -389,11 +390,11 @@ impl MainView {
                         .items_center()
                         .gap_2()
                         .h(px(30.))
-                        .child(div().w(px(240.)).child(Input::new(&self.mods_ui.categories.rename_input).xsmall()))
-                        .child(Button::new(SharedString::from(format!("cat-rename-save-{k}"))).xsmall().primary().label("Save").on_click(cx.listener(
+                        .child(div().w(px(240.)).child(nav::text_field(Input::new(&self.mods_ui.categories.rename_input).xsmall())))
+                        .child(nav::button(SharedString::from(format!("cat-rename-save-{k}"))).xsmall().primary().label("Save").on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| this.save_category_rename(cx),
                         )))
-                        .child(Button::new(SharedString::from(format!("cat-rename-cancel-{k}"))).xsmall().ghost().label("Cancel").on_click(
+                        .child(nav::button(SharedString::from(format!("cat-rename-cancel-{k}"))).xsmall().ghost().label("Cancel").on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.mods_ui.categories.renaming = None;
                                 cx.notify();
@@ -420,7 +421,7 @@ impl MainView {
                         .child(icon("grip-vertical").with_size(px(12.)).text_color(p.text_weak))
                         .child(if line.has_children {
                             icon_button(SharedString::from(format!("cat-toggle-{k}")), if expanded { "chevron-down" } else { "chevron-right" }, 18.)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let ex = &mut this.mods_ui.categories.expanded;
                                     if !ex.remove(&toggle_id) {
                                         ex.insert(toggle_id.clone());
@@ -436,7 +437,7 @@ impl MainView {
                         .child(
                             icon_button(SharedString::from(format!("cat-edit-{k}")), "pencil", 22.)
                                 .tooltip(|window, cx| Tooltip::new("Edit").build(window, cx))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.mods_ui.categories.renaming = Some(edit_id.clone());
                                     let name = name.clone();
                                     this.mods_ui.categories.rename_input.update(cx, |s, cx| {
@@ -449,12 +450,12 @@ impl MainView {
                         .child(
                             icon_button(SharedString::from(format!("cat-sub-{k}")), "folder-plus", 22.)
                                 .tooltip(|window, cx| Tooltip::new("New Sub-Category").build(window, cx))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.start_adding_category(Some(add_id.clone()), window, cx))),
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.start_adding_category(Some(add_id.clone()), window, cx))),
                         )
                         .child(
                             icon_button(SharedString::from(format!("cat-delete-{k}")), "trash", 22.)
                                 .tooltip(|window, cx| Tooltip::new("Delete").build(window, cx))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let _ = this.engine.edit_categories(|c| categories::remove(c, &delete_id));
                                     cx.notify();
                                 })),
@@ -494,7 +495,7 @@ impl MainView {
                     .flex_row()
                     .items_center()
                     .child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Categories"))
-                    .child(icon_button("categories-close", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(icon_button("categories-close", "x", 24.).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.mods_ui.categories.close();
                         cx.notify();
                     }))),
@@ -507,7 +508,7 @@ impl MainView {
                     .flex_col()
                     .gap_1()
                     .child(div().text_size(px(12.)).text_color(p.text_subdued).child("Filter categories"))
-                    .child(Input::new(&self.mods_ui.categories.filter).small().cleanable(true).prefix(icon("search").with_size(px(14.)))),
+                    .child(nav::text_field(Input::new(&self.mods_ui.categories.filter).small().cleanable(true).prefix(icon("search").with_size(px(14.))))),
             )
             .children(add_form)
             .child(div().flex_1().min_h_0().flex().flex_col().child(tree));

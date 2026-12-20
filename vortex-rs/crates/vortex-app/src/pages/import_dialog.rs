@@ -14,6 +14,7 @@ use gpui_kit::*;
 use vortex_core::import::{ImportStep, ImportTool, ImportView, size_text};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim, text};
 use crate::pages::settings::section;
 use crate::theme::{Palette, palette};
@@ -83,12 +84,12 @@ impl MainView {
         let dialog = modal("import-dialog", 940., v.tool.title())
             .max_h(px(780.))
             .child(steps(&p, v.step))
-            .child(div().id("import-body").flex().flex_col().gap_3().min_h(px(220.)).max_h(px(540.)).overflow_y_scroll().child(body))
+            .child(div().id("import-body").flex().flex_col().gap_3().min_h(px(220.)).max_h(px(540.)).overflow_y_scroll().nav_scroll().child(body))
             .child(
                 footer()
                     .when(!review, |f| {
                         f.child(
-                            Button::new("import-cancel")
+                            nav::button("import-cancel")
                                 .ghost()
                                 .label(if working { "Stop" } else { "Cancel" })
                                 .disabled(working && v.cancelling)
@@ -98,7 +99,7 @@ impl MainView {
                                 })),
                         )
                     })
-                    .child(Button::new("import-next").primary().label(v.next_label()).disabled(!v.can_next()).on_click(cx.listener(
+                    .child(nav::button("import-next").primary().label(v.next_label()).disabled(!v.can_next()).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.engine.import_next();
                             cx.notify();
@@ -161,7 +162,7 @@ impl MainView {
                         .child(div().text_size(px(13.)).text_color(p.text_strong).truncate().child(s.label.clone()))
                         .child(div().text_size(px(11.)).text_color(p.text_subdued).truncate().child(s.detail.clone())),
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.engine.import_select_source(&id);
                     cx.notify();
                 }))
@@ -179,10 +180,10 @@ impl MainView {
             .text_color(p.text_subdued)
             .border_b_1()
             .border_color(p.stroke_weak)
-            .child(Checkbox::new("import-all").checked(all_on).on_click(cx.listener(|this, checked: &bool, _, cx| {
+            .child(nav::control(Checkbox::new("import-all").checked(all_on).on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.engine.import_set_all(*checked);
                 cx.notify();
-            })))
+            }))))
             .children(v.columns.iter().enumerate().map(|(i, c)| {
                 if i == 0 { div().flex_1().min_w_0().child(c.clone()) } else { div().w(px(COL_W)).flex_none().child(c.clone()) }
             }))
@@ -194,8 +195,8 @@ impl MainView {
             .child(header)
             .child(
                 div().h(px(n.clamp(1, 10) as f32 * ROW_H)).child(
-                    uniform_list("import-rows", n, cx.processor(|this, range: Range<usize>, _window, cx| this.render_import_rows(range, cx)))
-                        .size_full(),
+                    nav::list(uniform_list("import-rows", n, cx.processor(|this, range: Range<usize>, _window, cx| this.render_import_rows(range, cx)))
+                        .size_full()),
                 ),
             )
             .child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("{} of {} selected", v.selected(), n)));
@@ -207,7 +208,7 @@ impl MainView {
             .when(!v.sources.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(p.text_moderate).child(v.sources_label.clone())).child(sources))
             .when_some(v.browse.clone(), |d, label| {
                 d.child(
-                    div().child(Button::new("import-browse").small().outline().icon(IconName::FolderOpen).label(label).on_click(cx.listener(
+                    div().child(nav::button("import-browse").small().outline().icon(IconName::FolderOpen).label(label).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.pick_import_folder(cx);
                         },
@@ -228,7 +229,7 @@ impl MainView {
                         .border_1()
                         .border_color(p.warning)
                         .children(v.blockers.iter().map(|b| note(p.warning, b.clone())))
-                        .child(div().child(Button::new("import-recheck").small().outline().label("Check again").on_click(cx.listener(
+                        .child(div().child(nav::button("import-recheck").small().outline().label("Check again").on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.engine.import_recheck();
                                 cx.notify();
@@ -254,12 +255,12 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(Switch::new(SharedString::from(format!("import-opt-{}", o.id))).label(o.label.clone()).checked(o.value).on_click(cx.listener(
+            .child(nav::control(Switch::new(SharedString::from(format!("import-opt-{}", o.id))).label(o.label.clone()).checked(o.value).on_click(cx.listener(
                 move |this, checked: &bool, _, cx| {
                     this.engine.import_set_option(&id, *checked);
                     cx.notify();
                 },
-            )))
+            ))))
             .when_some(o.hint.clone(), |d, h| d.child(div().pl_10().text_size(px(12.)).text_color(p.text_subdued).child(h)))
     }
 
@@ -286,12 +287,12 @@ impl MainView {
                         .text_color(fg)
                         .border_b_1()
                         .border_color(p.stroke_weak)
-                        .child(Checkbox::new(("import-row-check", ix)).checked(r.selected && r.selectable).disabled(!r.selectable).on_click(
+                        .child(nav::control(Checkbox::new(("import-row-check", ix)).checked(r.selected && r.selectable).disabled(!r.selectable).on_click(
                             cx.listener(move |this, _: &bool, _, cx| {
                                 this.engine.import_toggle_row(&id);
                                 cx.notify();
                             }),
-                        ))
+                        )))
                         .children(r.cells.iter().enumerate().map(|(i, c)| {
                             if i == 0 {
                                 div().flex_1().min_w_0().truncate().child(c.clone())
@@ -352,7 +353,7 @@ impl MainView {
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(p.primary_hover))
                                 .child(shown)
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&log))),
+                                .nav().on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&log))),
                         ),
                 )
             })
@@ -360,7 +361,7 @@ impl MainView {
 
     /// "Browse…" for an MO install that isn't listed.
     fn pick_import_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Import from here".into()) });
+        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Import from here".into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut picked))) = rx.await
@@ -413,7 +414,7 @@ impl MainView {
         }
         let view = cx.entity().downgrade();
         Some(
-            Button::new("mods-import")
+            nav::button("mods-import")
                 .ghost()
                 .small()
                 .icon(crate::widgets::icon("import"))
@@ -437,7 +438,7 @@ impl MainView {
     }
 
     fn import_button(&mut self, id: &'static str, label: &'static str, tool: ImportTool, enabled: bool, cx: &mut Context<Self>) -> Button {
-        Button::new(id).outline().label(label).disabled(!enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        nav::button(id).outline().label(label).disabled(!enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.engine.open_import(tool);
             cx.notify();
         }))

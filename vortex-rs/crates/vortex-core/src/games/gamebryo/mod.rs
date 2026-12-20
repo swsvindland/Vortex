@@ -26,6 +26,37 @@ pub fn local_override() -> Option<std::path::PathBuf> {
     std::env::var_os("VORTEX_RS_GAME_LOCAL").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
 }
 
+/// Where the game keeps its plugin list, when libloadorder has to be told:
+/// the folder above, or a Windows game's folder in its Proton folder on
+/// Linux. (On Windows libloadorder finds `%LOCALAPPDATA%` itself, and the
+/// folders of other stores' copies.)
+pub fn local_dir(game: loadorder::GameId, game_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    use loadorder::GameId;
+    if let Some(dir) = local_override() {
+        return Some(dir);
+    }
+    if !matches!(crate::runtime::of(game_dir), crate::runtime::Runtime::Windows(w) if w.user_home().is_some()) {
+        return None;
+    }
+    let enderal = crate::spelling::on_disk(game_dir, "Enderal Launcher.exe").is_file();
+    let folder = match game {
+        GameId::Oblivion => "Oblivion",
+        GameId::Skyrim if enderal => "enderal",
+        GameId::Skyrim => "Skyrim",
+        GameId::SkyrimSE if enderal => "Enderal Special Edition",
+        GameId::SkyrimSE => "Skyrim Special Edition",
+        GameId::SkyrimVR => "Skyrim VR",
+        GameId::Fallout3 => "Fallout3",
+        GameId::FalloutNV => "FalloutNV",
+        GameId::Fallout4 => "Fallout4",
+        GameId::Fallout4VR => "Fallout4VR",
+        GameId::Starfield => "Starfield",
+        // Morrowind, OpenMW and Oblivion Remastered keep theirs elsewhere.
+        _ => return None,
+    };
+    Some(crate::spelling::on_disk(&super::generic::UserDirs::of(game_dir).local_app_data, folder))
+}
+
 /// How LOOT and libloadorder know a Bethesda game.
 #[derive(Debug, Clone, Copy)]
 pub struct LootGame {

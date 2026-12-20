@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::IndexPath;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -23,6 +23,7 @@ use vortex_core::nexus::updates::{UpdateState, update_state};
 use vortex_core::state::ModEntry;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, scrim};
 use crate::pages::mods::{content_icon, highlight_color, highlight_icon};
 use crate::pages::mods_table::{self, Ctx};
@@ -160,7 +161,7 @@ impl MainView {
         let p = palette();
         let editing = self.mods_ui.editing.as_ref().is_some_and(|(id, f)| *id == m.id && *f == field);
         if editing {
-            return label_value(label, Input::new(&self.mods_ui.edit_input).xsmall());
+            return label_value(label, nav::text_field(Input::new(&self.mods_ui.edit_input).xsmall()));
         }
         let value = field.current(m);
         let id = m.id.clone();
@@ -175,7 +176,7 @@ impl MainView {
                 .cursor_pointer()
                 .child(div().min_w_0().truncate().when(value.is_empty(), |d| d.text_color(p.text_weak)).child(if value.is_empty() { "–".to_string() } else { value }))
                 .child(icon("pencil").with_size(px(11.)).text_color(p.text_weak))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.start_mod_edit(&id, field, window, cx))),
+                .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.start_mod_edit(&id, field, window, cx))),
         )
     }
 
@@ -212,7 +213,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(Select::new(&select.state).xsmall().placeholder(if no_cats { "No categories" } else { "" }).search_placeholder("Filter categories...").menu_width(px(360.)))
+            .child(nav::field(Select::new(&select.state).xsmall().placeholder(if no_cats { "No categories" } else { "" }).search_placeholder("Filter categories...").menu_width(px(360.))))
             // A collection's category that doesn't exist here.
             .when(current.is_none() && m.category.is_some(), |d| {
                 d.child(div().text_size(px(11.)).text_color(palette().text_subdued).child(m.category.clone().unwrap_or_default()))
@@ -294,7 +295,7 @@ impl MainView {
 
         let source_menu = {
             let (view, mod_id, current) = (cx.entity().downgrade(), m.id.clone(), source.clone());
-            Button::new("details-source").xsmall().ghost().label(mod_meta::source_name(&m)).dropdown_menu(move |mut menu, _, _| {
+            nav::button("details-source").xsmall().ghost().label(mod_meta::source_name(&m)).dropdown_menu(move |mut menu, _, _| {
                 for (sid, name) in MOD_SOURCES {
                     let (view, mod_id) = (view.clone(), mod_id.clone());
                     menu = menu.item(PopupMenuItem::new(name).checked(current.as_deref() == Some(sid)).on_click(move |_, _, cx| {
@@ -328,7 +329,7 @@ impl MainView {
                     .border_1()
                     .border_color(if selected { p.text_strong } else { p.stroke_subdued })
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.engine.set_mod_attribute(std::slice::from_ref(&mod_id), "color", Some(json!(class)));
                         cx.notify();
                     }))
@@ -343,7 +344,7 @@ impl MainView {
                 let selected = current_icon == *name;
                 icon_button(("hl-icon", k), highlight_icon(name), 22.)
                     .when(selected, |b| b.bg(p.surface_high).text_color(tint))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.engine.set_mod_attribute(std::slice::from_ref(&mod_id), "icon", Some(json!(name)));
                         cx.notify();
                     }))
@@ -365,7 +366,7 @@ impl MainView {
             .id("mod-details-body")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .p_4()
             .flex()
             .flex_col()
@@ -384,7 +385,7 @@ impl MainView {
                             div()
                                 .id("mod-description")
                                 .max_h(px(180.))
-                                .overflow_y_scroll()
+                                .overflow_y_scroll().nav_scroll()
                                 .text_size(px(11.))
                                 .text_color(p.text_subdued)
                                 .whitespace_normal()
@@ -398,7 +399,7 @@ impl MainView {
                             .text_color(p.info)
                             .cursor_pointer()
                             .child("Edit Description")
-                            .on_click(cx.listener({
+                            .nav().on_click(cx.listener({
                                 let id = id_owned.clone();
                                 move |this, _: &ClickEvent, window, cx| {
                                     let text = this
@@ -432,7 +433,7 @@ impl MainView {
                 d.child(self.editable_field("Source website", Field::SourceUrl, &m, cx)).when(!url.is_empty(), |d| {
                     d.child(label_value(
                         "",
-                        Button::new("open-source-url").xsmall().ghost().icon(IconName::ExternalLink).label("Open website in your browser").on_click(move |_, _, cx| cx.open_url(&url)),
+                        nav::button("open-source-url").xsmall().ghost().icon(IconName::ExternalLink).label("Open website in your browser").on_click(move |_, _, cx| cx.open_url(&url)),
                     ))
                 })
             })
@@ -460,7 +461,7 @@ impl MainView {
                                 .text_color(p.info)
                                 .cursor_pointer()
                                 .child("Calculate")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, _| this.engine.calculate_mod_size(&mid))),
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, _| this.engine.calculate_mod_size(&mid))),
                         )
                     }
                 },
@@ -481,7 +482,7 @@ impl MainView {
                             .child(icon(content_icon(&t)).with_size(px(14.)))
                             .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     }))
-                    .child(icon_button("details-refresh-content", "refresh-cw", 18.).tooltip(|window, cx| Tooltip::new("Refresh Content").build(window, cx)).on_click(
+                    .child(icon_button("details-refresh-content", "refresh-cw", 18.).tooltip(|window, cx| Tooltip::new("Refresh Content").build(window, cx)).nav().on_click(
                         cx.listener({
                             let id = id_owned.clone();
                             move |this, _: &ClickEvent, _, _| this.engine.refresh_mod_content(vec![id.clone()])
@@ -496,7 +497,7 @@ impl MainView {
                         d.child(
                             icon_button("details-open-nexus", "external-link", 18.)
                                 .tooltip(|window, cx| Tooltip::new("Open on Nexus Mods").build(window, cx))
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                                .nav().on_click(move |_, _, cx| cx.open_url(&url)),
                         )
                     }),
                 ))
@@ -506,7 +507,7 @@ impl MainView {
                 d.child(label_value(
                     "Endorsed",
                     div().flex().flex_row().items_center().gap_2().child(status.clone()).when(logged_in && status != "pending", |d| {
-                        d.child(Button::new("details-endorse").xsmall().outline().label(if status == "Endorsed" { "Abstain" } else { "Endorse" }).on_click(
+                        d.child(nav::button("details-endorse").xsmall().outline().label(if status == "Endorsed" { "Abstain" } else { "Endorse" }).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.engine.endorse_mod(&id);
                                 cx.notify();
@@ -520,7 +521,7 @@ impl MainView {
                 d.child(label_value(
                     "Tracking",
                     div().flex().flex_row().items_center().gap_2().child(if tracked { "Tracked" } else { "Not tracked" }).child(
-                        Button::new("details-track").xsmall().outline().label(if tracked { "Untrack" } else { "Track" }).on_click(cx.listener(
+                        nav::button("details-track").xsmall().outline().label(if tracked { "Untrack" } else { "Track" }).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, _| this.engine.set_tracked(std::slice::from_ref(&id), !tracked),
                         )),
                     ),
@@ -534,12 +535,12 @@ impl MainView {
                 d.child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child("Ini Tweaks")).children(tweaks.into_iter().enumerate().map(
                     |(i, (file, name, on))| {
                         let mod_id = mod_id.clone();
-                        div().py(px(3.)).child(gpui_kit::component::switch::Switch::new(("ini-tweak", i)).label(name).checked(on).on_click(
+                        div().py(px(3.)).child(nav::control(gpui_kit::component::switch::Switch::new(("ini-tweak", i)).label(name).checked(on).on_click(
                             cx.listener(move |this, checked: &bool, _, cx| {
                                 this.engine.set_ini_tweak_enabled(&mod_id, &file, *checked);
                                 cx.notify();
                             }),
-                        ))
+                        )))
                     },
                 ))
             })
@@ -550,7 +551,7 @@ impl MainView {
             .child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child("Highlight"))
             .child(highlight)
             .child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child("Notes"))
-            .child(Textarea::new(&self.mods_ui.notes).h(px(96.)))
+            .child(nav::text_field(Textarea::new(&self.mods_ui.notes).h(px(96.))))
             .child(rules);
 
         Some(
@@ -574,7 +575,7 @@ impl MainView {
                         .border_b_1()
                         .border_color(p.stroke_weak)
                         .child(div().flex_1().min_w_0().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(mod_meta::display_name(&m).to_string()))
-                        .child(icon_button("close-details", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(icon_button("close-details", "x", 24.).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.flush_mod_notes(true);
                             this.selected_mod = None;
                             this.mods_ui.selected.clear();
@@ -596,7 +597,7 @@ impl MainView {
                                 .flex_row()
                                 .gap_2()
                                 .child(
-                                    Button::new("details-toggle")
+                                    nav::button("details-toggle")
                                         .small()
                                         .map(|b| if m.enabled { b.outline() } else { b.primary() })
                                         .label(if m.enabled { "Disable" } else { "Enable" })
@@ -610,7 +611,7 @@ impl MainView {
                                         })),
                                 )
                                 .when_some(staging, |d, path| {
-                                    d.child(Button::new("details-open").small().ghost().icon(IconName::FolderOpen).label(crate::i18n::t("Open in File Manager")).on_click(
+                                    d.child(nav::button("details-open").small().ghost().icon(IconName::FolderOpen).label(crate::i18n::t("Open in File Manager")).on_click(
                                         cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&path, cx)),
                                     ))
                                 })
@@ -618,7 +619,7 @@ impl MainView {
                                 .child(self.render_open_archive(&m, cx))
                                 .when_some(nexus_url, |d, url| {
                                     d.child(
-                                        Button::new("details-nexus")
+                                        nav::icon_button("details-nexus", 24.)
                                             .small()
                                             .ghost()
                                             .icon(IconName::ExternalLink)
@@ -634,7 +635,7 @@ impl MainView {
                                 .flex_wrap()
                                 .gap_2()
                                 .child(
-                                    Button::new("details-reinstall")
+                                    nav::button("details-reinstall")
                                         .small()
                                         .outline()
                                         .label("Reinstall")
@@ -650,7 +651,7 @@ impl MainView {
                                         })),
                                 )
                                 .when(update != UpdateState::Current, |d| {
-                                    d.child(Button::new("details-update").small().primary().label("Update").on_click(cx.listener({
+                                    d.child(nav::button("details-update").small().primary().label("Update").on_click(cx.listener({
                                         let id = id_owned.clone();
                                         move |this, _: &ClickEvent, _, cx| {
                                             this.engine.update_mods(vec![id.clone()]);
@@ -660,7 +661,7 @@ impl MainView {
                                 })
                                 .when(from_nexus, |d| {
                                     d.child(
-                                        Button::new("details-check-update")
+                                        nav::button("details-check-update")
                                             .small()
                                             .ghost()
                                             .label("Check for Update")
@@ -676,7 +677,7 @@ impl MainView {
                                 }),
                         )
                         .child(
-                            Button::new("details-remove")
+                            nav::button("details-remove")
                                 .small()
                                 .danger()
                                 .w_full()
@@ -711,14 +712,14 @@ impl MainView {
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Description"))
             .child(div().text_size(px(13.)).text_color(p.text_moderate).child("Enter new description"))
-            .child(Textarea::new(&self.mods_ui.description).h(px(220.)))
+            .child(nav::text_field(Textarea::new(&self.mods_ui.description).h(px(220.))))
             .child(
                 footer()
-                    .child(Button::new("description-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("description-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.mods_ui.description_for = None;
                         cx.notify();
                     })))
-                    .child(Button::new("description-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("description-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(id) = this.mods_ui.description_for.take() {
                             let text = this.mods_ui.description.read(cx).value().to_string();
                             this.engine.set_mod_description(&id, &text);

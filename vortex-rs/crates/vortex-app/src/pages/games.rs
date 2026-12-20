@@ -1,7 +1,7 @@
 //! Games page (`GamePicker.tsx`): supported games, where they are installed
 //! and which are managed.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -9,6 +9,7 @@ use gpui_kit::*;
 use vortex_core::engine::Level;
 
 use crate::app::{MENU_WIDTH, MENU_WIDTH_COLLAPSED, MainView, Page, SPINE_WIDTH};
+use crate::nav::{self, Nav as _};
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
 use crate::widgets::{panel, pill};
@@ -63,7 +64,7 @@ impl MainView {
             let location = self.engine.locate_game(&id);
             let (dir, store) = (location.dir, location.store);
             let (id_open, id_browse) = (id.clone(), id.clone());
-            let open = Button::new(SharedString::from(format!("manage-{id}"))).small();
+            let open = nav::button(SharedString::from(format!("manage-{id}"))).small();
             // Upstream's lead actions: "Open" goes to a managed game, "Manage" adds one.
             let open = if managed { open.outline().label(crate::i18n::t("Open")) } else { open.primary().label(crate::i18n::t("Manage")) };
             panel()
@@ -71,6 +72,7 @@ impl MainView {
                 .flex()
                 .flex_col()
                 .gap_2()
+                .nav_group()
                 .child(
                     div()
                         .flex()
@@ -95,16 +97,16 @@ impl MainView {
                         .gap_2()
                         .pt_2()
                         .child(
-                            Button::new(SharedString::from(format!("browse-{id}")))
+                            nav::button(SharedString::from(format!("browse-{id}")))
                                 .small()
                                 .outline()
                                 .icon(IconName::FolderOpen)
                                 .label("Set game folder…")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_game_folder_for(id_browse.clone(), cx))),
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_game_folder_for(id_browse.clone(), false, cx))),
                         )
                         .when_some(dir, |d, dir| {
                             d.child(
-                                Button::new(SharedString::from(format!("open-{id}")))
+                                nav::button(SharedString::from(format!("open-{id}")))
                                     .small()
                                     .ghost()
                                     .label(crate::i18n::t("Open Game Folder"))
@@ -115,7 +117,7 @@ impl MainView {
                         .when(managed, |d| {
                             let staging = self.engine.paths.staging(&id);
                             d.child(
-                                Button::new(SharedString::from(format!("open-mods-{id}")))
+                                nav::button(SharedString::from(format!("open-mods-{id}")))
                                     .small()
                                     .ghost()
                                     .label(crate::i18n::t("Open Mod Folder"))
@@ -133,7 +135,7 @@ impl MainView {
                 "gamepad-2",
                 "Games",
                 "Games Vortex RS can manage. More are ported from Vortex over time.",
-                div().flex().flex_row().items_center().gap_2().child(import).child(scan),
+                div().flex().flex_row().flex_wrap().justify_end().items_center().gap_2().child(import).child(scan),
             ))
             .child(page_body("games-body").child(div().grid().grid_cols(columns).gap(px(GAP)).children(cards)))
             .into_any_element()
@@ -142,6 +144,13 @@ impl MainView {
     /// Make a game the active one: from its card, the rail or the dashboard.
     /// A game that was managed already opens on its mods (upstream `selectGame`).
     pub fn open_game(&mut self, id: &str, show_mods: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A game not found yet is managed once the user says where it is
+        // (upstream `manageGameUndiscovered`).
+        let managed = self.engine.snapshot().managed_games.iter().any(|g| g.id == id);
+        if !managed && self.engine.locate_game(id).dir.is_none() {
+            self.pick_game_folder_for(id.to_string(), true, cx);
+            return;
+        }
         let active = self.engine.snapshot().game.as_ref().is_some_and(|g| g.id == id);
         // Stays on the page when the engine can't switch now; it says why.
         if (active || self.engine.select_game(id)) && show_mods {
@@ -150,15 +159,20 @@ impl MainView {
         cx.notify();
     }
 
-    pub fn pick_game_folder_for(&mut self, id: String, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use this folder".into()) });
+    /// Asks where the game is; `manage` starts managing it there.
+    pub fn pick_game_folder_for(&mut self, id: String, manage: bool, cx: &mut Context<Self>) {
+        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use this folder".into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(dir) = paths.pop()
             {
-                if let Err(e) = engine.set_game_dir_for(&id, dir) {
-                    engine.notify(Level::Error, format!("{e:#}"));
+                match engine.set_game_dir_for(&id, dir) {
+                    Err(e) => engine.notify(Level::Error, format!("{e:#}")),
+                    Ok(()) if manage => {
+                        engine.select_game(&id);
+                    }
+                    Ok(()) => {}
                 }
                 let _ = this.update(cx, |_, cx| cx.notify());
             }

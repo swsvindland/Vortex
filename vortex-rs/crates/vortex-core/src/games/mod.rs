@@ -142,6 +142,15 @@ pub trait GameSupport: Send + Sync {
     }
     /// Files (relative to the game folder) that must exist for a folder to be this game.
     fn required_files(&self) -> &'static [&'static str];
+    /// `dir` holds this game: its required files are there (on Linux also
+    /// those of its Linux build, if Vortex supports it).
+    fn is_installed_in(&self, dir: &Path) -> bool {
+        crate::gamestore::has_required_files(dir, self.required_files())
+    }
+    /// Files a search of the disks finds the game by.
+    fn files_to_search(&self) -> Vec<&'static str> {
+        self.required_files().to_vec()
+    }
     /// Main executable, relative to the game folder.
     fn executable(&self) -> &'static str;
     /// Where mods of the default type deploy, relative to the game folder
@@ -201,14 +210,14 @@ pub trait GameSupport: Send + Sync {
     /// The executable in an installed copy (upstream `executable(discoveryPath)`:
     /// some games pick it by what is installed, such as a store's own build).
     fn executable_in(&self, game_dir: &Path) -> PathBuf {
-        game_dir.join(self.executable())
+        crate::spelling::on_disk(game_dir, self.executable())
     }
     /// Where mods of the default type deploy (upstream `queryModPath`). Some
     /// games keep mods outside the game folder, under Documents or AppData.
     fn mod_dir(&self, game_dir: &Path) -> PathBuf {
         match self.mod_path() {
             "" => game_dir.to_path_buf(),
-            p => game_dir.join(p),
+            p => crate::spelling::on_disk(game_dir, p),
         }
     }
     /// Prepare the game for modding when it becomes the managed game

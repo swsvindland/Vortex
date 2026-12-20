@@ -6,7 +6,7 @@
 //! entries pinned at the top, and the game's instructions and validation
 //! errors beside the list.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -17,6 +17,7 @@ use vortex_core::load_order::engine::LoadOrderView;
 use vortex_core::load_order::{ActionInput, DEFAULT_INSTRUCTIONS, LoadOrderAction, LoadOrderEntry, plain_text};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::page_header;
 use crate::theme::palette;
@@ -135,7 +136,7 @@ impl MainView {
                     .when(active, |d| d.border_b_2().border_color(p.primary))
                     .hover(|s| s.text_color(p.text_strong))
                     .child(o.tab.clone())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.load_order_tab = Some(id.clone());
                         this.load_order_editing = None;
                         cx.notify();
@@ -151,7 +152,7 @@ impl MainView {
             .gap_2()
             .px_6()
             .py_2()
-            .child(div().w(px(280.)).child(Input::new(&self.load_order_filter).small().cleanable(true).prefix(icon("search").with_size(px(14.)))))
+            .child(div().w(px(280.)).child(nav::text_field(Input::new(&self.load_order_filter).small().cleanable(true).prefix(icon("search").with_size(px(14.))))))
             .child(div().flex_1())
             .when(loading, |d| d.child(div().text_size(px(12.)).text_color(p.text_subdued).child("Refreshing…")));
 
@@ -193,7 +194,7 @@ impl MainView {
             .border_b_1()
             .border_color(p.stroke_weak)
             .child(
-                Button::new("lo-deploy")
+                nav::button("lo-deploy")
                     .ghost()
                     .small()
                     .icon(icon("refresh-cw"))
@@ -202,7 +203,7 @@ impl MainView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
             )
             .child(
-                Button::new("lo-purge")
+                nav::button("lo-purge")
                     .ghost()
                     .small()
                     .icon(icon("eraser"))
@@ -210,7 +211,7 @@ impl MainView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.purge())),
             )
             .child(
-                Button::new("lo-refresh")
+                nav::button("lo-refresh")
                     .ghost()
                     .small()
                     .icon(icon("refresh-ccw"))
@@ -224,7 +225,7 @@ impl MainView {
         let (import_id, export_id, sort_id) = (id.clone(), id.clone(), id.clone());
         bar = bar
             .child(
-                Button::new("lo-import")
+                nav::button("lo-import")
                     .ghost()
                     .small()
                     .icon(icon("import"))
@@ -232,7 +233,7 @@ impl MainView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_load_order_file(import_id.clone(), None, cx))),
             )
             .child(
-                Button::new("lo-export")
+                nav::button("lo-export")
                     .ghost()
                     .small()
                     .icon(icon("upload"))
@@ -240,7 +241,7 @@ impl MainView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_load_order_file(export_id.clone(), None, cx))),
             )
             .child(
-                Button::new("lo-sort-deploy")
+                nav::button("lo-sort-deploy")
                     .ghost()
                     .small()
                     .icon(icon("arrow-down-up"))
@@ -254,7 +255,7 @@ impl MainView {
         for action in current.map(|o| o.actions.clone()).unwrap_or_default() {
             let order = id.clone();
             bar = bar.child(
-                Button::new(SharedString::from(format!("lo-action-{}", action.id)))
+                nav::button(SharedString::from(format!("lo-action-{}", action.id)))
                     .ghost()
                     .small()
                     .icon(icon(action.icon))
@@ -277,7 +278,7 @@ impl MainView {
 
     /// A file to import: "Load Order Import" (`action` None) or a game's import.
     fn pick_load_order_file(&mut self, order: String, action: Option<&'static str>, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) });
+        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -299,7 +300,7 @@ impl MainView {
             None => format!("loadorder_{order}.json"),
         };
         let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| self.engine.paths.root.clone());
-        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let rx = self.prompt_for_new_path(&dir, Some(&suggested), cx);
         let engine = self.engine.clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(path))) = rx.await {
@@ -356,7 +357,7 @@ impl MainView {
         panel()
             .size_full()
             .overflow_hidden()
-            .child(div().id("lo-list").size_full().overflow_y_scroll().py_1().children(rows))
+            .child(div().id("lo-list").size_full().overflow_y_scroll().nav_scroll().py_1().children(rows))
             .into_any_element()
     }
 
@@ -376,7 +377,7 @@ impl MainView {
 
         // `loadOrderIndex.tsx`: a box to type the position into, plain text when locked.
         let index: AnyElement = if editing {
-            div().w(px(56.)).flex_none().child(Input::new(&self.load_order_index).small()).into_any_element()
+            div().w(px(56.)).flex_none().child(nav::text_field(Input::new(&self.load_order_index).small())).into_any_element()
         } else {
             let o = order.clone();
             div()
@@ -389,7 +390,7 @@ impl MainView {
                 .font_family("Consolas")
                 .text_color(p.text_moderate)
                 .when(!locked && !filtering, |d| {
-                    d.border_1().border_color(p.stroke_weak).cursor_text().hover(|s| s.border_color(p.text_subdued)).on_click(cx.listener(
+                    d.border_1().border_color(p.stroke_weak).cursor_text().hover(|s| s.border_color(p.text_subdued)).nav().on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             this.load_order_editing = Some((o.clone(), ix));
                             this.load_order_index.update(cx, |s, cx| {
@@ -406,7 +407,7 @@ impl MainView {
 
         let toggle = view.toggleable.then(|| {
             let (o, id, enabled) = (order.clone(), entry.id.clone(), entry.enabled);
-            Checkbox::new(("lo-enabled", ix)).checked(enabled).disabled(locked).on_click(cx.listener(move |this, checked: &bool, _, cx| {
+            nav::control(Checkbox::new(("lo-enabled", ix)).checked(enabled).disabled(locked).on_click(cx.listener(move |this, checked: &bool, _, cx| {
                 let entries = {
                     let s = this.engine.snapshot();
                     s.load_orders.as_ref().and_then(|v| v.orders.iter().find(|x| x.id == o)).map(|x| x.entries.clone())
@@ -418,7 +419,7 @@ impl MainView {
                     this.engine.set_load_order(&o, entries);
                 }
                 cx.notify();
-            }))
+            })))
         });
 
         let name = div()
@@ -507,11 +508,11 @@ impl MainView {
                         .flex_row()
                         .justify_end()
                         .gap_2()
-                        .child(Button::new("lo-confirm-cancel").label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("lo-confirm-cancel").label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.load_order_confirm = None;
                             cx.notify();
                         })))
-                        .child(Button::new("lo-confirm-ok").primary().label(ok).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("lo-confirm-ok").primary().label(ok).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(c) = this.load_order_confirm.take() {
                                 this.engine.run_load_order_action(&c.order, c.action.id, None);
                             }
@@ -539,7 +540,7 @@ fn render_info_panel(view: &LoadOrderView) -> AnyElement {
             div()
                 .id("lo-info")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scroll().nav_scroll()
                 .p_4()
                 .flex()
                 .flex_col()

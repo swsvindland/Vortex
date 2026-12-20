@@ -7,7 +7,7 @@
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IconName, Sizable as _};
@@ -17,6 +17,7 @@ use vortex_core::download_queue::state_label;
 use vortex_core::state::{AfterDownload, DownloadOrigin, QueueState};
 
 use crate::app::{MainView, Page};
+use crate::nav::{self, Nav as _};
 use crate::pages::page_header;
 use crate::theme::palette;
 use crate::widgets::{empty_state, icon_button, progress_bar, th};
@@ -94,8 +95,10 @@ impl MainView {
         let actions = div()
             .flex()
             .flex_row()
+            .flex_wrap()
+            .justify_end()
             .gap_1()
-            .child(Button::new("download-url").ghost().small().icon(IconName::Plus).label("Download from URL").on_click(cx.listener(
+            .child(nav::button("download-url").ghost().small().icon(IconName::Plus).label("Download from URL").on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| {
                     this.download_url_open = !this.download_url_open;
                     if this.download_url_open {
@@ -105,7 +108,7 @@ impl MainView {
                 },
             )))
             .child(
-                Button::new("downloads-filter")
+                nav::button("downloads-filter")
                     .ghost()
                     .small()
                     .icon(IconName::Eye)
@@ -115,7 +118,7 @@ impl MainView {
                         cx.notify();
                     })),
             )
-            .child(Button::new("open-downloads").ghost().small().icon(IconName::FolderOpen).label("Open Folder").on_click(cx.listener(
+            .child(nav::button("open-downloads").ghost().small().icon(IconName::FolderOpen).label("Open Folder").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     if let Some(g) = this.engine.game() {
                         let path = this.engine.paths.downloads(g.id());
@@ -164,12 +167,12 @@ impl MainView {
                 .border_b_1()
                 .border_color(p.stroke_weak)
                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child("Enter download URL"))
-                .child(div().flex_1().child(Input::new(&self.download_url).small()))
-                .child(Button::new("download-url-cancel").ghost().small().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(div().flex_1().child(nav::text_field(Input::new(&self.download_url).small())))
+                .child(nav::button("download-url-cancel").ghost().small().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.download_url_open = false;
                     cx.notify();
                 })))
-                .child(Button::new("download-url-go").primary().small().label("Download").on_click(cx.listener(
+                .child(nav::button("download-url-go").primary().small().label("Download").on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| this.add_download_url(window, cx),
                 )))
         });
@@ -197,7 +200,7 @@ impl MainView {
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .child(div().w(px(110.)).text_color(p.text_subdued).child(if total > 0 { crate::fmt::bytes(total) } else { "?".into() }))
                     .child(div().w(px(260.)).child(progress_bar(frac, p.legacy_orange)))
-                    .child(icon_button(SharedString::from(format!("cancel-{id}")), "x", 24.).on_click(cx.listener(
+                    .child(icon_button(SharedString::from(format!("cancel-{id}")), "x", 24.).nav().on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             this.engine.cancel_download(&id);
                             cx.notify();
@@ -249,9 +252,9 @@ impl MainView {
                 )
                 .child(
                     div().flex_1().min_h_0().child(
-                        uniform_list("downloads", history_count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_download_rows(range, cx)))
+                        nav::list(uniform_list("downloads", history_count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_download_rows(range, cx)))
                             .track_scroll(&self.downloads_scroll)
-                            .size_full(),
+                            .size_full()),
                     ),
                 )
             })
@@ -320,7 +323,7 @@ impl MainView {
                     .justify_end()
                     .when(can_pause, |d| {
                         let id = id.clone();
-                        d.child(icon_button(SharedString::from(format!("pause-{id}")), "pause", 24.).tooltip(tip("Pause")).on_click(cx.listener(
+                        d.child(icon_button(SharedString::from(format!("pause-{id}")), "pause", 24.).tooltip(tip("Pause")).nav().on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.engine.pause_download(&id);
                                 cx.notify();
@@ -332,14 +335,14 @@ impl MainView {
                         d.child(
                             icon_button(SharedString::from(format!("resume-{id}")), if can_retry { "rotate-cw" } else { "play" }, 24.)
                                 .tooltip(tip(if can_retry { "Retry" } else { "Resume" }))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.engine.resume_download(&id);
                                     cx.notify();
                                 })),
                         )
                     })
                     .when(!q.locked, |d| {
-                        d.child(icon_button(SharedString::from(format!("cancel-{id}")), "x", 24.).tooltip(tip("Cancel")).on_click(cx.listener(
+                        d.child(icon_button(SharedString::from(format!("cancel-{id}")), "x", 24.).tooltip(tip("Cancel")).nav().on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.engine.cancel_download(&id);
                                 cx.notify();
@@ -395,7 +398,7 @@ impl MainView {
                             .flex()
                             .flex_row()
                             .justify_end()
-                            .child(icon_button(("install", ix), "package-plus", 24.).tooltip(tip("Install")).on_click(cx.listener(
+                            .child(icon_button(("install", ix), "package-plus", 24.).tooltip(tip("Install")).nav().on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     let (engine, id) = (this.engine.clone(), install_id.clone());
                                     this.engine.spawn(async move { engine.install_download(&id).await.map(|_| ()) });
@@ -403,7 +406,7 @@ impl MainView {
                                 },
                             )))
                             .when_some(installed, |d, mod_id| {
-                                d.child(icon_button(("show-mod", ix), "puzzle", 24.).tooltip(tip("Show the installed mod")).on_click(cx.listener(
+                                d.child(icon_button(("show-mod", ix), "puzzle", 24.).tooltip(tip("Show the installed mod")).nav().on_click(cx.listener(
                                     move |this, _: &ClickEvent, window, cx| {
                                         this.selected_mod = Some(mod_id.clone());
                                         this.go(Page::Mods, window, cx);
@@ -411,7 +414,7 @@ impl MainView {
                                 )))
                             })
                             .when(can_redownload, |d| {
-                                d.child(icon_button(("redownload", ix), "refresh-cw", 24.).tooltip(tip("Delete & Redownload")).on_click(cx.listener(
+                                d.child(icon_button(("redownload", ix), "refresh-cw", 24.).tooltip(tip("Delete & Redownload")).nav().on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         if let Err(e) = this.engine.redownload(&redownload_id, AfterDownload::Keep) {
                                             this.engine.notify(vortex_core::engine::Level::Error, format!("{e:#}"));
@@ -423,9 +426,9 @@ impl MainView {
                             .child(
                                 icon_button(("reveal", ix), "folder-open", 24.)
                                     .tooltip(tip("Open in folder"))
-                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&path))),
+                                    .nav().on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&path))),
                             )
-                            .child(icon_button(("delete", ix), "trash", 24.).tooltip(tip("Delete")).on_click(cx.listener(
+                            .child(icon_button(("delete", ix), "trash", 24.).tooltip(tip("Delete")).nav().on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     this.engine.confirm_delete_downloads(vec![delete_id.clone()]);
                                     cx.notify();

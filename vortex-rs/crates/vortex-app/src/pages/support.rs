@@ -6,13 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vortex_core::engine::Level;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::settings::section;
 use crate::theme::palette;
@@ -101,7 +102,7 @@ impl MainView {
                 .items_center()
                 .gap_2()
                 .child(
-                    Button::new("create-support-bundle")
+                    nav::button("create-support-bundle")
                         .small()
                         .primary()
                         .label(if working { "Creating support bundle..." } else { "Create support bundle" })
@@ -117,7 +118,7 @@ impl MainView {
                     |d, path| {
                         let shown = path.display().to_string();
                         d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(p.text_subdued).child(shown)).child(
-                            Button::new("reveal-support-bundle").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(
+                            nav::button("reveal-support-bundle").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(
                                 move |_, _, cx| reveal(&path, cx),
                             ),
                         )
@@ -137,7 +138,7 @@ impl MainView {
                     1 => "1 in the logs folder".to_string(),
                     n => format!("{n} in the logs folder"),
                 }))
-                .child(Button::new("open-crash-reports").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(
+                .child(nav::button("open-crash-reports").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&logs, cx)),
                 )),
         )
@@ -182,7 +183,7 @@ impl MainView {
                 div()
                     .id("crash-report-list")
                     .max_h(px(220.))
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -207,7 +208,7 @@ impl MainView {
                     .flex()
                     .flex_row()
                     .gap_2()
-                    .child(Button::new("crash-open-folder").ghost().icon(IconName::FolderOpen).label("Open folder").on_click(cx.listener(
+                    .child(nav::button("crash-open-folder").ghost().icon(IconName::FolderOpen).label("Open folder").on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             match &first {
                                 Some(path) if !many => reveal(path, cx),
@@ -216,13 +217,13 @@ impl MainView {
                         },
                     )))
                     .child(div().flex_1())
-                    .child(Button::new("crash-support-bundle").outline().label("Create support bundle").on_click(cx.listener(
+                    .child(nav::button("crash-support-bundle").outline().label("Create support bundle").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.crash_reports.clear();
                             this.create_support_bundle(cx);
                         },
                     )))
-                    .child(Button::new("crash-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("crash-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.crash_reports.clear();
                         cx.notify();
                     }))),

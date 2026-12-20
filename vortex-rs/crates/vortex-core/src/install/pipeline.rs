@@ -14,6 +14,7 @@ use super::{
 };
 use crate::fsops::{DiskFull, discard_tree, remove_tree};
 use crate::games::{self, GameSupport};
+use crate::spelling::Spelling;
 
 pub struct InstallRequest<'a> {
     pub archive: &'a Path,
@@ -129,7 +130,7 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
             instructions = super::overrides::merge(instructions, overrides, req.game);
         }
 
-        let mut outcome = apply(&extract_dir, &building, &instructions)?;
+        let mut outcome = apply(&extract_dir, &building, &instructions, crate::runtime::ignores_case(req.game_dir))?;
         let nested_type = process_submodules(req, &extract_dir, &building, &instructions, &mut outcome)?;
         outcome.installer = installer;
         // The mod type is set in upstream's order: the detected one, a
@@ -249,7 +250,7 @@ fn process_submodules(
         tracing::debug!(nested = key, temp = %temp.display(), "install submodule");
         let installed = (|| {
             let Installed { instructions: inner, .. } = run_installer(req, &archive, &temp, None, false)?;
-            let mut inner_outcome = apply(&temp, dest, &inner)?;
+            let mut inner_outcome = apply(&temp, dest, &inner, crate::runtime::ignores_case(req.game_dir))?;
             let nested = process_submodules(req, &temp, dest, &inner, &mut inner_outcome)?;
             Ok::<_, anyhow::Error>((inner_outcome, nested))
         })();
@@ -449,28 +450,48 @@ fn link_tree(src: &Path, dst: &Path) -> Result<()> {
 /// and every destination in the mod folder, or the install stops.
 fn source_path(extract_dir: &Path, rel: &str) -> Result<PathBuf> {
     crate::fsops::confined_rel(rel)
-        .map(|r| extract_dir.join(r))
+        .map(|r| crate::spelling::on_disk(extract_dir, &r.to_string_lossy()))
         .ok_or_else(|| anyhow!("the installer refers to \"{rel}\", which is outside the archive; install stopped"))
 }
 
-fn dest_path(dest: &Path, rel: &str) -> Result<PathBuf> {
+fn dest_path(dest: &Path, rel: &str, spelling: &mut Option<Spelling>) -> Result<PathBuf> {
     crate::fsops::confined_rel(rel)
         .map(|r| dest.join(r))
+        .map(|p| spelling.as_mut().map(|s| s.of(&p)).unwrap_or(p))
         .ok_or_else(|| anyhow!("the installer tried to write \"{rel}\", which is outside the mod folder; install stopped"))
 }
 
+/// Programs and scripts for a native Linux game can be run, whether or not
+/// the archive says so.
+fn mark_programs(dest: &Path) {
+    use std::io::Read;
+    for entry in walkdir::WalkDir::new(dest).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
+        let mut start = [0u8; 4];
+        let read = fs::File::open(entry.path()).and_then(|mut f| f.read_exact(&mut start));
+        if read.is_ok()
+            && (start == *b"\x7fELF" || start.starts_with(b"#!"))
+            && let Err(e) = crate::runtime::make_executable(entry.path())
+        {
+            tracing::warn!("{}: {e}", entry.path().display());
+        }
+    }
+}
+
 /// Apply instructions: move/copy files from the extraction folder into `dest`.
-pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> Result<InstallOutcome> {
+/// With `ignore_case` (a Windows game), files that only differ in case are
+/// one file on Linux too: the later instruction replaces the earlier file.
+pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction], ignore_case: bool) -> Result<InstallOutcome> {
     fs::create_dir_all(dest)?;
+    let mut spelling = (ignore_case && cfg!(target_os = "linux")).then(Spelling::default);
     // Check every path before touching anything.
     for i in instructions {
         match i {
             Instruction::Copy { source, destination } => {
                 source_path(extract_dir, source)?;
-                dest_path(dest, destination)?;
+                dest_path(dest, destination, &mut spelling)?;
             }
             Instruction::MkDir { destination } | Instruction::GenerateFile { destination, .. } => {
-                dest_path(dest, destination)?;
+                dest_path(dest, destination, &mut spelling)?;
             }
             Instruction::Submodule { path, .. } => {
                 source_path(extract_dir, path)?;
@@ -490,7 +511,7 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
         match i {
             Instruction::Copy { source, destination } => {
                 let src = source_path(extract_dir, source)?;
-                let dst = dest_path(dest, destination)?;
+                let dst = dest_path(dest, destination, &mut spelling)?;
                 if src.is_dir() {
                     fs::create_dir_all(&dst)?;
                     continue;
@@ -508,10 +529,10 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
                 outcome.file_count += 1;
             }
             Instruction::MkDir { destination } => {
-                fs::create_dir_all(dest_path(dest, destination)?)?;
+                fs::create_dir_all(dest_path(dest, destination, &mut spelling)?)?;
             }
             Instruction::GenerateFile { destination, data } => {
-                let dst = dest_path(dest, destination)?;
+                let dst = dest_path(dest, destination, &mut spelling)?;
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -537,6 +558,9 @@ pub fn apply(extract_dir: &Path, dest: &Path, instructions: &[Instruction]) -> R
             // After the rest: `process_submodules`.
             Instruction::Submodule { .. } => {}
         }
+    }
+    if cfg!(target_os = "linux") && !ignore_case {
+        mark_programs(dest);
     }
     // Upstream `processIniEdits`: the edits become tweaks of the mod, on.
     for tweak in crate::ini_tweaks::write_installer_tweaks(dest, &ini_edits)? {
@@ -575,7 +599,7 @@ mod tests {
             vec![copy("data/a.txt", "ok.txt"), copy("data/a.txt", "../escaped.txt")],
         ];
         for instructions in bad {
-            let err = apply(&extract, &dest, &instructions).unwrap_err().to_string();
+            let err = apply(&extract, &dest, &instructions, true).unwrap_err().to_string();
             assert!(err.contains("outside"), "{err}");
         }
         assert_eq!(fs::read_to_string(&outside).unwrap(), "precious");
@@ -586,9 +610,29 @@ mod tests {
 
         // Ordinary paths, including `.`, `\` and an inner `..`, still work.
         let good = [copy("./data/a.txt", "x/../archive\\pc/a.txt")];
-        let out = apply(&extract, &dest, &good).unwrap();
+        let out = apply(&extract, &dest, &good, true).unwrap();
         assert_eq!(out.file_count, 1);
         assert_eq!(fs::read_to_string(dest.join("archive/pc/a.txt")).unwrap(), "a");
+    }
+
+    /// Installers made on Windows mix the case of folders and files freely.
+    #[test]
+    fn files_that_only_differ_in_case_are_one_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (extract, dest) = (tmp.path().join("extract"), tmp.path().join("dest"));
+        fs::create_dir_all(extract.join("Optional/Textures")).unwrap();
+        fs::write(extract.join("Optional/Textures/Rock.dds"), "optional").unwrap();
+        fs::write(extract.join("rock.dds"), "base").unwrap();
+        let instructions = [
+            copy("rock.dds", "textures/rock.dds"),
+            copy("optional/textures/ROCK.dds", "Textures/Rock.dds"),
+            Instruction::GenerateFile { destination: "TEXTURES/new.txt".into(), data: b"x".to_vec() },
+        ];
+        apply(&extract, &dest, &instructions, true).unwrap();
+        let mut files: Vec<String> = list_files(&dest).into_iter().filter(|f| !f.ends_with('/')).map(|f| f.to_lowercase()).collect();
+        files.sort();
+        assert_eq!(files, ["textures/new.txt", "textures/rock.dds"]);
+        assert_eq!(fs::read_to_string(dest.join("textures/rock.dds")).unwrap(), "optional", "the later one wins");
     }
 
     /// Clicks one button on every question and remembers the titles.

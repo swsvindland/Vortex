@@ -11,6 +11,7 @@ pub mod dashboard;
 pub mod downloads;
 pub mod external_changes;
 pub mod extras;
+pub mod file_picker;
 pub mod fomod_dialog;
 pub mod install_question;
 pub mod games;
@@ -38,6 +39,7 @@ pub mod updates;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 
+use crate::nav::Nav as _;
 use crate::theme::palette;
 use crate::widgets::icon;
 
@@ -84,5 +86,5 @@ pub fn page_header(icon_name: &str, title: impl Into<SharedString>, subtitle: im
 
 /// Standard scrollable page body with Vortex's 24px padding.
 pub fn page_body(id: &'static str) -> Stateful<Div> {
-    div().id(id).flex_1().min_h_0().overflow_y_scroll().p_6().flex().flex_col().gap_6()
+    div().id(id).flex_1().min_h_0().overflow_y_scroll().nav_scroll().p_6().flex().flex_col().gap_6()
 }

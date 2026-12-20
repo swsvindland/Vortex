@@ -96,7 +96,7 @@ impl crate::engine::Engine {
             let Some(game) = this.game() else { return Ok(()) };
             let id = game.id().to_string();
             let root = this.paths.root.clone();
-            let game_exe = this.game_dir().map(|d| d.join(game.executable()));
+            let game_exe = this.game_dir().map(|d| game.executable_in(&d));
             let tools: Vec<(String, PathBuf)> = this.snapshot().tools.iter().filter_map(|t| Some((t.id.clone(), t.path.clone()?))).collect();
             let (icons, game_icon) = tokio::task::spawn_blocking(move || {
                 let mut icons = std::collections::BTreeMap::new();

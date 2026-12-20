@@ -17,6 +17,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use regex::{Regex, RegexBuilder};
 
+use crate::games::generic::UserDirs;
 use crate::games::{GameSupport, ModType, ToolDef};
 use crate::gamestore::StoreIds;
 use crate::install::{InstallContext, Installer, Instruction, Supported, paths};
@@ -57,11 +58,11 @@ const SE_CONFIG_FOLDERS: &[&str] = &["script extender", "se_config"];
 
 /// The game's folder under `%LOCALAPPDATA%` (upstream `documentsPath`), or
 /// `VORTEX_RS_GAME_LOCAL`.
-pub fn local_dir() -> PathBuf {
+pub fn local_dir(game_dir: &Path) -> PathBuf {
     if let Some(dir) = super::gamebryo::local_override() {
         return dir;
     }
-    dirs::data_local_dir().unwrap_or_default().join("Larian Studios").join("Baldur's Gate 3")
+    UserDirs::of(game_dir).local_app_data.join("Larian Studios").join("Baldur's Gate 3")
 }
 
 pub struct BaldursGate3;
@@ -69,8 +70,8 @@ pub struct BaldursGate3;
 const TOOLS: &[ToolDef] =
     &[ToolDef { relative: true, ..ToolDef::new("exevulkan", "Baldur's Gate 3 (Vulkan)", &["bin/bg3.exe"]) }];
 
-fn mods_dir(_game_dir: &Path) -> PathBuf {
-    local_dir().join("Mods")
+fn mods_dir(game_dir: &Path) -> PathBuf {
+    local_dir(game_dir).join("Mods")
 }
 
 fn bin_dir(game_dir: &Path) -> PathBuf {
@@ -81,8 +82,8 @@ fn data_dir(game_dir: &Path) -> PathBuf {
     game_dir.join("Data")
 }
 
-fn se_config_dir(_game_dir: &Path) -> PathBuf {
-    local_dir().join("Script Extender")
+fn se_config_dir(game_dir: &Path) -> PathBuf {
+    local_dir(game_dir).join("Script Extender")
 }
 
 fn game_root(game_dir: &Path) -> PathBuf {
@@ -472,7 +473,7 @@ mod tests {
         // Read only: the override is how tests and fake setups avoid the real folder.
         let real = dirs::data_local_dir().unwrap_or_default().join("Larian Studios").join("Baldur's Gate 3");
         if super::super::gamebryo::local_override().is_none() {
-            assert_eq!(local_dir(), real);
+            assert_eq!(local_dir(Path::new("C:/Games/BG3")), real);
         }
         assert_eq!(BaldursGate3.load_orders().len(), 1);
         assert_eq!(BaldursGate3.load_orders()[0].id(), crate::load_order::DEFAULT_LOAD_ORDER_ID);

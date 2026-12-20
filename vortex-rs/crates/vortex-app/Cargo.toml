@@ -20,8 +20,15 @@ parking_lot.workspace = true
 dirs.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+futures.workspace = true
+# Controllers (evdev on Linux, Windows.Gaming.Input on Windows).
+gilrs = "0.11"
+percent-encoding = "2"
 # The main window's handle, for the tray icon.
 raw-window-handle = "0.6"
+# Icons inside debug builds too, which otherwise read them from the crate's
+# folder: not there when the build ran elsewhere (a container, for the Deck).
+rust-embed = { version = "8", features = ["debug-embed"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::Support::Basic;
-use super::{GameDef, Loc, hooks, installers as inst};
+use super::{GameDef, LinuxBuild, Loc, hooks, installers as inst};
 use crate::games::{ModType, ToolDef, modtypes, stardewvalley};
 use crate::gamestore::Store;
 use crate::install::Installer;
@@ -49,7 +49,7 @@ fn dragonage_installers() -> Vec<Arc<dyn Installer>> {
 }
 
 fn dragonage_types() -> Vec<ModType> {
-    vec![ModType { id: "dazip", priority: 25, target: |_| super::documents("BioWare/Dragon Age"), test: None }]
+    vec![ModType { id: "dazip", priority: 25, target: |dir| super::documents(dir, "BioWare/Dragon Age"), test: None }]
 }
 
 fn dragonage2_types() -> Vec<ModType> {
@@ -377,6 +377,7 @@ pub static GAMES: &[GameDef] = &[
         mod_path: Loc::documents("Almost Human/Legend of Grimrock/Dungeons"),
         ensure_dirs: &[Loc::documents("Almost Human/Legend of Grimrock/Dungeons")],
         environment: &[("SteamAPPId", "207170")],
+        linux: Some(LinuxBuild::new("Grimrock.bin.x86", &["Grimrock.bin.x86"])),
         ..GameDef::DEFAULT
     },
     GameDef {
@@ -713,6 +714,10 @@ pub static GAMES: &[GameDef] = &[
         executables: &["Prison Architect64.exe"],
         mod_path: Loc::local_app_data("Introversion/Prison Architect/mods"),
         ensure_dirs: &[Loc::local_app_data("Introversion/Prison Architect/mods")],
+        linux: Some(LinuxBuild {
+            mod_path: Some(Loc::home(".Prison Architect/mods")),
+            ..LinuxBuild::new("PrisonArchitect", &["PrisonArchitect"])
+        }),
         launcher: STEAM,
         environment: &[("SteamAPPId", "233450")],
         ..GameDef::DEFAULT
@@ -794,6 +799,7 @@ pub static GAMES: &[GameDef] = &[
         mod_path: Loc::game("mods"),
         ensure_dirs: &[Loc::game("mods")],
         environment: &[("SteamAPPId", "211820")],
+        linux: Some(LinuxBuild::new("linux/run-client.sh", &["assets/packed.pak", "linux/run-client.sh"])),
         ..GameDef::DEFAULT
     },
     GameDef {
@@ -810,6 +816,8 @@ pub static GAMES: &[GameDef] = &[
         mod_types: stardewvalley::mod_types,
         tools: stardewvalley::TOOLS,
         setup: Some(stardewvalley::setup),
+        linux: Some(LinuxBuild::new("StardewValley", &["StardewValley"])),
+        version: Some(stardewvalley::version),
         environment: &[("SteamAPPId", "413150")],
         support: Basic(
             "no SMAPI download from the notice, configuration mod sync, SMAPI.io compatibility column or SMAPI log \
@@ -951,6 +959,7 @@ pub static GAMES: &[GameDef] = &[
         installers: inst::torchlight2,
         launcher: STEAM,
         environment: &[("SteamAPPId", "200710")],
+        linux: Some(LinuxBuild::new("ModLauncher.bin.x86", &["Torchlight2.bin.x86", "ModLauncher.bin.x86"])),
         ..GameDef::DEFAULT
     },
     GameDef {

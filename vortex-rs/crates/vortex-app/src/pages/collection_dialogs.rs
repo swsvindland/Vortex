@@ -4,7 +4,7 @@
 //! to switch to this profile?", and "Collection installation complete".
 
 use gpui_kit::component::IndexPath;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::select::{Select, SelectItem, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,6 +12,7 @@ use gpui_kit::*;
 use vortex_core::engine::{CollectionInstall, InstallStage};
 
 use crate::app::{MainView, Page};
+use crate::nav::{self, Nav as _};
 use crate::pages::collections::{Tab, tile_art};
 use crate::theme::palette;
 
@@ -91,6 +92,7 @@ pub(crate) fn scrim(id: &'static str, dialog: impl IntoElement) -> impl IntoElem
         .justify_center()
         .bg(hsla(0., 0., 0., 0.8))
         .occlude()
+        .nav_layer()
         .child(dialog)
 }
 
@@ -265,7 +267,7 @@ impl MainView {
                                         div()
                                             .id("collection-added-instructions")
                                             .max_h(px(200.))
-                                            .overflow_y_scroll()
+                                            .overflow_y_scroll().nav_scroll()
                                             .p_3()
                                             .rounded(px(4.))
                                             .bg(p.surface_low)
@@ -285,7 +287,7 @@ impl MainView {
                             .items_center()
                             .gap_3()
                             .child(div().flex_none().text_size(px(13.)).child("Install this collection to profile:"))
-                            .child(div().flex_1().child(Select::new(&q.select).menu_width(px(420.)))),
+                            .child(div().flex_1().child(nav::field(Select::new(&q.select).menu_width(px(420.))))),
                     )
                     .when(gamebryo, |d| {
                         let slug = install.slug.clone();
@@ -295,12 +297,12 @@ impl MainView {
                                 .flex_col()
                                 .gap_1()
                                 .child(
-                                    Switch::new("skip-plugin-rules").label("Skip plugin rules").checked(install.skip_plugin_rules).on_click(
+                                    nav::control(Switch::new("skip-plugin-rules").label("Skip plugin rules").checked(install.skip_plugin_rules).on_click(
                                         cx.listener(move |this, checked: &bool, _, cx| {
                                             this.engine.set_skip_plugin_rules(&slug, *checked);
                                             cx.notify();
                                         }),
-                                    ),
+                                    )),
                                 )
                                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child(
                                     "If enabled, custom LOOT plugin rules and groups included in this collection will not be \
@@ -310,13 +312,13 @@ impl MainView {
                     })
                     .child(
                         footer()
-                            .child(Button::new("collection-later").ghost().label("Later").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("collection-later").ghost().label("Later").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 // The collection stays added; its page has an Install button.
                                 this.collection_query = None;
                                 cx.notify();
                             })))
                             .child(
-                                Button::new("collection-install-now")
+                                nav::button("collection-install-now")
                                     .primary()
                                     .label("Install Now")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.collection_install_now(window, cx))),
@@ -347,11 +349,11 @@ impl MainView {
                     ))
                     .child(
                         footer()
-                            .child(Button::new("collection-version-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("collection-version-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.collection_query = None;
                                 cx.notify();
                             })))
-                            .child(Button::new("collection-version-continue").primary().label("Continue").on_click(cx.listener(
+                            .child(nav::button("collection-version-continue").primary().label("Continue").on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| this.collection_profile_chosen(profile.clone(), window, cx),
                             ))),
                     )
@@ -370,10 +372,10 @@ impl MainView {
                     })
                     .child(
                         footer()
-                            .child(Button::new("collection-switch-no").ghost().label("No").on_click(cx.listener(
+                            .child(nav::button("collection-switch-no").ghost().label("No").on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| this.start_added_collection(slug.clone(), profile.clone(), false, window, cx),
                             )))
-                            .child(Button::new("collection-switch-yes").primary().label("Yes").on_click(cx.listener(
+                            .child(nav::button("collection-switch-yes").primary().label("Yes").on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| this.start_added_collection(yes_slug.clone(), yes_profile.clone(), true, window, cx),
                             ))),
                     )
@@ -398,14 +400,14 @@ impl MainView {
         let optionals = install.optional_available();
 
         let close = |label: &'static str, id: &'static str| {
-            Button::new(id).label(label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            nav::button(id).label(label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.finished_dialog = None;
                 cx.notify();
             }))
         };
         let view = |label: &'static str, id: &'static str, filter: MemberFilter| {
             let slug = slug.clone();
-            Button::new(id).label(label).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            nav::button(id).label(label).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.finished_dialog = None;
                 this.show_collection(slug.clone(), filter, window, cx);
             }))
@@ -468,7 +470,7 @@ impl MainView {
                 .when(failed_optional > 0, |d| d.child(view("View failed mods", "finished-view-failed", MemberFilter::Failed)))
                 .child(close("No Thanks", "finished-no-thanks"))
                 .child(view("View optional mods", "finished-view-optional", MemberFilter::Optional))
-                .child(Button::new("finished-install-optional").primary().label("Install optional mods").on_click(cx.listener(
+                .child(nav::button("finished-install-optional").primary().label("Install optional mods").on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         let profile = profile.clone().unwrap_or_else(|| this.engine.snapshot().game_state.active_profile.clone());
                         this.engine.begin_collection_install(install_slug.clone(), profile, false, true);

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +15,7 @@ use vortex_core::engine::Level;
 use vortex_core::updater::{CURRENT_VERSION, Offer, TAG_PREFIX, UpdateChannel, UpdateState, UpdateStatus};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::settings::section;
 use crate::theme::palette;
@@ -99,13 +100,13 @@ impl MainView {
         };
         let whats_new = |offer: &Arc<Offer>| {
             let offer = offer.clone();
-            Button::new("update-whats-new").small().ghost().label("What's New").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            nav::button("update-whats-new").small().ghost().label("What's New").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.whats_new = Some(offer.clone());
                 cx.notify();
             }))
         };
         let download = || {
-            Button::new("update-download").small().primary().label("Download").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            nav::button("update-download").small().primary().label("Download").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.engine.download_update();
                 cx.notify();
             }))
@@ -118,7 +119,7 @@ impl MainView {
             Notice::Downloading(_, f) => body = Some(progress_bar(*f, p.legacy_orange).into_any_element()),
             Notice::Ready(o) => {
                 buttons = buttons.child(whats_new(o)).child(
-                    Button::new("update-restart")
+                    nav::button("update-restart")
                         .small()
                         .primary()
                         .label("Restart Now")
@@ -132,7 +133,7 @@ impl MainView {
                 }
             }
             Notice::Updated => {
-                buttons = buttons.child(Button::new("update-view-changes").small().ghost().label("View changes").on_click(cx.listener(
+                buttons = buttons.child(nav::button("update-view-changes").small().ghost().label("View changes").on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         cx.open_url(&own_release_page());
                         this.engine.dismiss_updated_notice();
@@ -146,7 +147,7 @@ impl MainView {
         // Closing a running download cancels it (upstream: the one control while it runs).
         let close = icon_button("update-close", "x", 22.)
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if is_download { "Cancel the download" } else { "Close" }).build(window, cx))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if is_download {
                     this.engine.cancel_update_download();
                 } else if is_updated {
@@ -229,7 +230,7 @@ impl MainView {
                     .flex_1()
                     .min_h(px(120.))
                     .max_h(px(480.))
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .pr_2()
                     .text_size(px(13.))
                     .child(TextView::markdown("whats-new-markdown", offer.notes_markdown()).selectable(true)),
@@ -240,16 +241,16 @@ impl MainView {
                     .flex_row()
                     .gap_2()
                     .child(
-                        Button::new("whats-new-page")
+                        nav::button("whats-new-page")
                             .ghost()
                             .icon(IconName::ExternalLink)
                             .label("Release page")
                             .on_click(move |_, _, cx| cx.open_url(&page)),
                     )
                     .child(div().flex_1())
-                    .child(Button::new("whats-new-close").map(|b| if action.is_some() { b.ghost() } else { b.outline() }).label("Close").on_click(cx.listener(close)))
+                    .child(nav::button("whats-new-close").map(|b| if action.is_some() { b.ghost() } else { b.outline() }).label("Close").on_click(cx.listener(close)))
                     .when_some(action, |d, label| {
-                        d.child(Button::new("whats-new-confirm").primary().label(label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        d.child(nav::button("whats-new-confirm").primary().label(label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.whats_new = None;
                             if label == "Restart Now" {
                                 this.restart_and_install(cx);
@@ -308,11 +309,11 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(Button::new("confirm-channel-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("confirm-channel-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm_channel = None;
                         cx.notify();
                     })))
-                    .child(Button::new("confirm-channel-ok").primary().label(confirm).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("confirm-channel-ok").primary().label(confirm).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.confirm_channel = None;
                         this.set_update_channel(channel, cx);
                     }))),
@@ -370,7 +371,7 @@ impl MainView {
             ))
         });
         let choice = |id: &'static str, value: UpdateChannel| {
-            Button::new(id).small().map(|b| if channel == value { b.primary() } else { b.outline() }).label(value.label()).on_click(cx.listener(
+            nav::button(id).small().map(|b| if channel == value { b.primary() } else { b.outline() }).label(value.label()).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     if this.engine.snapshot().settings.update_channel == value {
                         return;
@@ -419,7 +420,7 @@ impl MainView {
                     .child(choice("channel-none", UpdateChannel::Off))
                     .child(div().w(px(12.)))
                     .child(
-                        Button::new("check-now")
+                        nav::button("check-now")
                             .small()
                             .outline()
                             .icon(IconName::RefreshCw)
@@ -441,13 +442,13 @@ impl MainView {
                     .child(div().w(px(120.)).text_size(px(12.)).text_color(p.text_subdued).child("Status"))
                     .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(p.text_strong).child(state_text))
                     .when_some(offer_buttons, |d, (offer, label)| {
-                        d.child(Button::new("settings-whats-new").xsmall().ghost().label("What's New").on_click(cx.listener(
+                        d.child(nav::button("settings-whats-new").xsmall().ghost().label("What's New").on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.whats_new = Some(offer.clone());
                                 cx.notify();
                             },
                         )))
-                        .child(Button::new("settings-update-action").xsmall().primary().label(label).on_click(cx.listener(
+                        .child(nav::button("settings-update-action").xsmall().primary().label(label).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 if label == "Restart Now" {
                                     this.restart_and_install(cx);

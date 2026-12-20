@@ -23,6 +23,7 @@ use crate::gamestore::StoreIds;
 use crate::install::{Installer, Instruction};
 use crate::load_order::LoadOrderProvider;
 
+use super::generic::UserDirs;
 use super::{GameSupport, ModType, ToolDef};
 
 pub const GAME_ID: &str = "witcher3";
@@ -64,12 +65,12 @@ const TOOLS: &[ToolDef] = &[
 /// `Documents\My Games`, for trying things on a fake game) it is
 /// `<VORTEX_RS_MY_GAMES>\The Witcher 3` instead, so the real one is never
 /// touched.
-pub fn documents_dir() -> Option<PathBuf> {
+pub fn documents_dir(game_dir: &Path) -> PathBuf {
     std::env::var_os("VORTEX_RS_MY_GAMES")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(dirs::document_dir)
-        .map(|d| d.join("The Witcher 3"))
+        .unwrap_or_else(|| UserDirs::of(game_dir).documents)
+        .join("The Witcher 3")
 }
 
 pub struct Witcher3;
@@ -80,10 +81,6 @@ fn game_root(game_dir: &Path) -> PathBuf {
 
 fn dlc_dir(game_dir: &Path) -> PathBuf {
     game_dir.join("DLC")
-}
-
-fn documents_target(game_dir: &Path) -> PathBuf {
-    documents_dir().unwrap_or_else(|| game_dir.to_path_buf())
 }
 
 fn lower_slashes(p: &str) -> String {
@@ -173,7 +170,7 @@ impl GameSupport for Witcher3 {
             ModType { id: MOD_TYPE_TL, priority: 25, target: game_root, test: Some(is_tl) },
             ModType { id: MOD_TYPE_DLC, priority: 25, target: dlc_dir, test: Some(is_dlc) },
             ModType { id: MOD_TYPE_MOD_LIMIT_PATCHER, priority: 25, target: game_root, test: None },
-            ModType { id: MOD_TYPE_MENU_MOD_DOCUMENTS, priority: 60, target: documents_target, test: None },
+            ModType { id: MOD_TYPE_MENU_MOD_DOCUMENTS, priority: 60, target: documents_dir, test: None },
         ]
     }
     fn load_orders(&self) -> Vec<Arc<dyn LoadOrderProvider>> {

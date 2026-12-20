@@ -27,6 +27,8 @@ pub struct ToolDef {
     pub parameters: &'static [&'static str],
     /// Run through the shell (upstream `shell`).
     pub shell: bool,
+    /// Its program in the game's Linux build, and that one's arguments.
+    pub linux: Option<(&'static str, &'static [&'static str])>,
 }
 
 impl ToolDef {
@@ -42,6 +44,7 @@ impl ToolDef {
             default_primary: false,
             parameters: &[],
             shell: false,
+            linux: None,
         }
     }
 

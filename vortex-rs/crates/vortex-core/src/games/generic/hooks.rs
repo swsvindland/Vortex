@@ -230,7 +230,7 @@ pub fn thesims4_setup(_: &Path, dirs: &UserDirs) -> Result<Vec<Notice>> {
 
 /// The mixed type (tray items and mods) deploys to the Sims 4 folder.
 pub fn thesims4_types() -> Vec<ModType> {
-    vec![ModType { id: "sims4mixed", priority: 25, target: |_| sims4_base(&UserDirs::current()), test: None }]
+    vec![ModType { id: "sims4mixed", priority: 25, target: |dir| sims4_base(&UserDirs::of(dir)), test: None }]
 }
 
 /// War Thunder: mods in `UserSkins`, sound mods enabled in `config.blk`.
@@ -326,7 +326,8 @@ pub fn galciv3_types() -> Vec<ModType> {
     vec![ModType {
         id: "galciv3crusade",
         priority: 25,
-        target: |_| UserDirs::current().my_games.join("GC3Crusade"),
+        target: |dir| UserDirs::of(dir).my_games.join("GC3Crusade"),
+        // In Proton this is never so, and needn't be: `galciv3_mod_dir` finds the folder.
         test: Some(|_| UserDirs::current().my_games.join("GC3Crusade").is_dir()),
     }]
 }
@@ -542,7 +543,7 @@ pub fn dragonage_after_deploy(ctx: &DeployContext) -> Result<PostDeploy> {
                 .collect::<Vec<_>>()
         })
         .collect();
-    sync_addins(&addins_file(&UserDirs::current()), &ctx.game_data.join("AddIns.base.xml"), &manifests)?;
+    sync_addins(&addins_file(&UserDirs::of(ctx.game_dir)), &ctx.game_data.join("AddIns.base.xml"), &manifests)?;
     Ok(PostDeploy::default())
 }
 
@@ -567,7 +568,7 @@ pub fn sync_addins(live: &Path, base_copy: &Path, manifests: &[String]) -> Resul
 }
 
 pub fn dragonage_after_purge(ctx: &PurgeContext) -> Result<PostDeploy> {
-    restore_addins(&addins_file(&UserDirs::current()), &ctx.game_data.join("AddIns.base.xml"))?;
+    restore_addins(&addins_file(&UserDirs::of(ctx.game_dir)), &ctx.game_data.join("AddIns.base.xml"))?;
     Ok(PostDeploy::default())
 }
 

@@ -148,7 +148,7 @@ pub fn dawnofman_types() -> Vec<crate::games::ModType> {
     vec![crate::games::ModType {
         id: "dom-scene-modtype",
         priority: 25,
-        target: |_| super::documents("DawnOfMan/Scenarios"),
+        target: |dir| super::documents(dir, "DawnOfMan/Scenarios"),
         test: Some(|ins| ins.iter().any(|i| matches!(i, Instruction::Copy { destination, .. } if destination.ends_with(".scn.xml")))),
     }]
 }
@@ -506,7 +506,7 @@ pub fn neverwinter2() -> Vec<Arc<dyn Installer>> {
 }
 
 pub fn neverwinter2_types() -> Vec<crate::games::ModType> {
-    vec![crate::games::ModType { id: "nwn2-override-mod", priority: 25, target: |_| super::documents("Neverwinter Nights 2/override"), test: None }]
+    vec![crate::games::ModType { id: "nwn2-override-mod", priority: 25, target: |dir| super::documents(dir, "Neverwinter Nights 2/override"), test: None }]
 }
 
 // ---------------------------------------------------------------------------
@@ -806,7 +806,7 @@ pub fn x4foundations() -> Vec<Arc<dyn Installer>> {
 pub fn x4foundations_types() -> Vec<crate::games::ModType> {
     // Upstream adds the Steam user's id to this path; it is only used when
     // set by hand.
-    vec![crate::games::ModType { id: "x4-documents-modtype", priority: 15, target: |_| super::documents("Egosoft/X4/extensions"), test: None }]
+    vec![crate::games::ModType { id: "x4-documents-modtype", priority: 15, target: |dir| super::documents(dir, "Egosoft/X4/extensions"), test: None }]
 }
 
 /// X Rebirth: the extension's folder is its id.

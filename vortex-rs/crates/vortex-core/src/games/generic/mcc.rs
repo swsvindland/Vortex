@@ -278,12 +278,12 @@ fn staging_folder(game_data: &Path) -> PathBuf {
 
 /// Upstream's `did-deploy` handler, with the real `LocalLow`.
 pub fn after_deploy(ctx: &DeployContext) -> Result<PostDeploy> {
-    after_deploy_with(ctx, &manifest_path(&UserDirs::current()))
+    after_deploy_with(ctx, &manifest_path(&UserDirs::of(ctx.game_dir)))
 }
 
 /// Upstream's `did-purge` handler, with the real `LocalLow`.
 pub fn after_purge(ctx: &PurgeContext) -> Result<PostDeploy> {
-    after_purge_with(ctx, &manifest_path(&UserDirs::current()))
+    after_purge_with(ctx, &manifest_path(&UserDirs::of(ctx.game_dir)))
 }
 
 /// The deploy hook with the manifest given: the staging folder is listed in

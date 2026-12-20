@@ -95,7 +95,19 @@ cargo run --release -p vortex-cli -- --help
 ```
 
 Linux needs the usual GPUI dependencies (Vulkan, Wayland or X11 and xkbcommon
-development packages).
+development packages) and libudev for controllers. On Debian 12:
+
+```sh
+sudo apt install build-essential clang cmake lld pkg-config libasound2-dev libfontconfig-dev \
+  libfreetype-dev libudev-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev
+```
+
+### Steam Deck
+
+SteamOS has no compilers and its system partition is read-only, so build in a Debian 12
+container (Podman is installed) and run the result outside it. A program built there runs
+on SteamOS as it is. Settings → Interface → "Add to Steam" shows it in Gaming Mode.
 
 `vortex-rs --page mods` (or `collections`, `profiles`, `downloads`, `dashboard`,
 `games`, `settings`, `plugins`, `tools`) opens on that page. To try things without
@@ -115,7 +127,11 @@ touching a real install, point these at scratch folders:
 Debug builds also take `--demo added|mismatch|optional|failed|done`, which shows a
 made-up collection install so its dialogs can be looked at without Nexus Mods, and
 `--install <archive>`, which installs a local archive as Install From File does (for
-example a FOMOD, to see its installer dialog).
+example a FOMOD, to see its installer dialog). With `VORTEX_RS_PAD_STDIN=1` they take
+controller input by name from the standard input, one per line: `up`, `down`, `left`,
+`right`, `a`, `b`, `x`, `y`, `l1`, `r1`, `l2`, `r2`, `menu`, `scroll`. With
+`VORTEX_RS_OWN_FILE_DIALOG=1` they show the app's own file dialog, the one Gaming Mode
+gets, instead of the system's.
 
 ## Layout
 

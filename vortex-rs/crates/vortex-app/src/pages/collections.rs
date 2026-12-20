@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,6 +12,7 @@ use vortex_core::engine::{CollectionInstall, InstallStage, MemberStatus, MemberV
 use vortex_core::progress::{RemovalProgress, RemovalStep};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::MemberFilter;
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
@@ -132,9 +133,9 @@ impl MainView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.collection_url).cleanable(true)))
+                    .child(div().flex_1().child(nav::text_field(Input::new(&self.collection_url).cleanable(true))))
                     .child(
-                        Button::new("add-collection")
+                        nav::button("add-collection")
                             .primary()
                             .icon(IconName::Plus)
                             .label("Add")
@@ -163,7 +164,7 @@ impl MainView {
                 "library",
                 "Collections",
                 "Curated mod lists from Nexus Mods, installed in one go.",
-                Button::new("browse-collections")
+                nav::button("browse-collections")
                     .ghost()
                     .small()
                     .icon(IconName::ExternalLink)
@@ -236,7 +237,7 @@ impl MainView {
             .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.border_2().border_color(p.legacy_orange))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected_collection = Some(slug.clone());
                 this.member_filter = MemberFilter::All;
                 cx.notify();
@@ -356,12 +357,14 @@ impl MainView {
         let actions = div()
             .flex()
             .flex_row()
+            .flex_wrap()
+            .justify_end()
             .gap_1()
-            .child(Button::new("collection-web").ghost().small().icon(IconName::ExternalLink).label("View on Nexus Mods").on_click(move |_, _, cx| cx.open_url(&page_url)))
+            .child(nav::button("collection-web").ghost().small().icon(IconName::ExternalLink).label("View on Nexus Mods").on_click(move |_, _, cx| cx.open_url(&page_url)))
             .child(manage)
             .when(running, |d| {
                 let label = if cancelling { "Cancelling…" } else { "Cancel" };
-                d.child(Button::new("collection-cancel").ghost().small().icon(IconName::Close).label(label).disabled(cancelling).on_click(cx.listener({
+                d.child(nav::button("collection-cancel").ghost().small().icon(IconName::Close).label(label).disabled(cancelling).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, _, cx| {
                         this.engine.cancel_collection_install(&slug);
@@ -370,14 +373,14 @@ impl MainView {
                 })))
             })
             .when(stage == Some(InstallStage::Added), |d| {
-                d.child(Button::new("collection-install").primary().small().icon(IconName::ArrowDown).label("Install").on_click(cx.listener({
+                d.child(nav::button("collection-install").primary().small().icon(IconName::ArrowDown).label("Install").on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, window, cx| this.open_collection_query(&slug, window, cx)
                 })))
             })
             .when(resumable, |d| {
                 let label = if retry { "Retry failed mods" } else { "Resume install" };
-                d.child(Button::new("collection-resume").primary().small().icon(IconName::RefreshCw).label(label).on_click(cx.listener({
+                d.child(nav::button("collection-resume").primary().small().icon(IconName::RefreshCw).label(label).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, _, cx| {
                         // Back into the profile it was going into, without switching.
@@ -402,7 +405,7 @@ impl MainView {
             .hover(|s| s.text_color(p.primary_hover))
             .child(icon("chevron-left").with_size(px(14.)))
             .child("View all collections")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.selected_collection = None;
                 cx.notify();
             }));
@@ -443,7 +446,7 @@ impl MainView {
                         .cursor_pointer()
                         .hover(|s| s.text_color(p.primary_hover))
                         .child("Show all")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.member_filter = MemberFilter::All;
                             cx.notify();
                         })),
@@ -469,7 +472,7 @@ impl MainView {
                     .when(active, |d| d.border_b_2().border_color(p.primary))
                     .hover(|s| s.text_color(p.text_strong))
                     .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.collection_tab = t;
                         cx.notify();
                     }))
@@ -480,7 +483,7 @@ impl MainView {
                 .id("instructions")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_y_scroll().nav_scroll()
                 .p_6()
                 .text_size(px(13.))
                 .text_color(p.text_moderate)
@@ -517,13 +520,13 @@ impl MainView {
                 )
                 .child(
                     div().flex_1().min_h_0().child(
-                        uniform_list(
+                        nav::list(uniform_list(
                             "members",
                             self.detail_members.len(),
                             cx.processor(|this, range: Range<usize>, _window, cx| this.render_member_rows(range, cx)),
                         )
                         .track_scroll(&self.members_scroll)
-                        .size_full(),
+                        .size_full()),
                     ),
                 )
                 .into_any_element(),
@@ -563,7 +566,7 @@ impl MainView {
                         .underline()
                         .hover(|s| s.text_color(p.text_strong))
                         .child(icon("chevron-right").with_size(px(14.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.member_filter = MemberFilter::Failed;
                             this.collection_tab = Tab::Mods;
                             cx.notify();
@@ -617,7 +620,7 @@ impl MainView {
             .id("failed-members")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_y_scroll().nav_scroll()
             .children(rows)
             .when(self.detail_members.is_empty(), |d| d.child(empty_state("circle-check", "No mods failed", "Every mod of this collection is in order.")))
     }
@@ -713,7 +716,7 @@ impl MainView {
                 .child(div().flex_1().min_w_0().text_size(px(13.)).child(format!(
                     "There is not enough space on {volume}. Free up some space, then click Resume: the install goes on where it stopped."
                 )))
-                .child(Button::new("collection-continue").primary().small().label("Resume").on_click(cx.listener(
+                .child(nav::button("collection-continue").primary().small().label("Resume").on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.engine.continue_collection_install(&slug);
                         cx.notify();
@@ -881,7 +884,7 @@ impl MainView {
                                 d.child(
                                     crate::widgets::icon_button(("member-instructions", ix), "book-open", 20.)
                                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Instructions").build(window, cx))
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reopen_instructions(&slug, &name, &text, cx))),
+                                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reopen_instructions(&slug, &name, &text, cx))),
                                 )
                             }),
                     )

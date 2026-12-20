@@ -3,10 +3,11 @@
 //! on a click), and the third-party libraries with their licenses.
 //!
 //! Upstream lists the npm packages from a CycloneDX bill of materials made
-//! at build time. Here the list is the Rust crates `vortex-rs.exe` is built
-//! from on Windows: `assets/third-party-licenses.json`, made from
-//! `cargo metadata` and checked in. The `third_party_list_is_current` test
-//! fails when `Cargo.lock` changes without it; to make it again:
+//! at build time. Here the list is the Rust crates Vortex RS is built from on
+//! Windows and Linux, both together: `assets/third-party-licenses.json`, made
+//! from `cargo metadata` and checked in. The `third_party_list_is_current`
+//! test fails when `Cargo.lock` changes without it (and needs the crates of
+//! both systems downloaded: `cargo fetch`); to make it again:
 //!
 //! ```text
 //! VORTEX_RS_UPDATE_LICENSES=1 cargo test -p vortex-app third_party_list_is_current
@@ -15,11 +16,11 @@
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use gpui_kit::component::button::Button;
 use gpui_kit::*;
 
 use crate::app::MainView;
 use crate::i18n::t;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim};
 use crate::theme::palette;
 
@@ -129,7 +130,7 @@ impl MainView {
                             .cursor_pointer()
                             .hover(|s| s.underline())
                             .child(label)
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
+                            .nav().on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
                             .into_any_element(),
                         None => div().text_size(px(11.)).text_color(p.text_subdued).child(label).into_any_element(),
                     })
@@ -181,7 +182,7 @@ impl MainView {
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
                                     .child("GPL-3")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if let Some(a) = this.extras.about.as_mut() {
                                             a.own_license = !a.own_license;
                                         }
@@ -202,7 +203,7 @@ impl MainView {
             div()
                 .id("about-license-text")
                 .h(px(360.))
-                .overflow_y_scroll()
+                .overflow_y_scroll().nav_scroll()
                 .p_3()
                 .rounded(px(4.))
                 .bg(p.surface_low)
@@ -222,15 +223,15 @@ impl MainView {
                 .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(t("Third-party libraries")))
                 .child(
                     div().h(px(320.)).p_2().rounded(px(4.)).bg(p.surface_low).child(
-                        uniform_list("about-libraries", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_library_rows(range, cx)))
+                        nav::list(uniform_list("about-libraries", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_library_rows(range, cx)))
                             .track_scroll(&about.libraries)
-                            .size_full(),
+                            .size_full()),
                     ),
                 )
                 .into_any_element()
         };
         let dialog = modal("about-dialog", 760., t("About")).child(heading).child(facts).child(license_box).child(footer().child(
-            Button::new("about-close").label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            nav::button("about-close").label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.extras.about = None;
                 cx.notify();
             })),
@@ -246,14 +247,27 @@ mod tests {
     // Not `super::*`: GPUI's glob brings its own `test` attribute.
     use super::{LIBRARIES, Library, OWN_LICENSE, THIRD_PARTY_JSON};
 
-    /// The crates `vortex-rs.exe` is built from on Windows, from `cargo metadata`:
+    /// The crates Vortex RS is built from on Windows and Linux, from `cargo metadata`:
     /// normal dependencies of `vortex-app`, followed through, without the
     /// workspace's own crates.
     fn from_cargo_metadata() -> String {
+        // One system at a time: together, a crate only Linux uses would bring
+        // in what it uses on Windows.
+        let list: BTreeSet<(String, String, String)> =
+            ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"].into_iter().flat_map(crates_for).collect();
+        let lines: Vec<String> = list
+            .iter()
+            .map(|(name, version, license)| format!("  {}", serde_json::json!({ "name": name, "version": version, "license": license })))
+            .collect();
+        format!("[\n{}\n]\n", lines.join(",\n"))
+    }
+
+    /// Name, version and license of each crate in the build for `target`.
+    fn crates_for(target: &str) -> Vec<(String, String, String)> {
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = std::process::Command::new(cargo)
-            .args(["metadata", "--format-version", "1", "--offline", "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", manifest])
+            .args(["metadata", "--format-version", "1", "--offline", "--filter-platform", target, "--manifest-path", manifest])
             .output()
             .expect("running cargo metadata");
         assert!(out.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -274,7 +288,7 @@ mod tests {
                 }
             }
         }
-        let mut list: Vec<(String, String, String)> = seen
+        seen
             .iter()
             .map(|id| packages[id])
             .filter(|p| !p["source"].is_null())
@@ -282,13 +296,7 @@ mod tests {
                 let license = p["license"].as_str().unwrap_or_default().to_string();
                 (p["name"].as_str().unwrap().to_string(), p["version"].as_str().unwrap().to_string(), license)
             })
-            .collect();
-        list.sort();
-        let lines: Vec<String> = list
-            .iter()
-            .map(|(name, version, license)| format!("  {}", serde_json::json!({ "name": name, "version": version, "license": license })))
-            .collect();
-        format!("[\n{}\n]\n", lines.join(",\n"))
+            .collect()
     }
 
     #[test]

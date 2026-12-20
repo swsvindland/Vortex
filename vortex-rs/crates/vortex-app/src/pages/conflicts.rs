@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,6 +20,7 @@ use vortex_core::engine::Level;
 use vortex_core::state::{ModEntry, RuleKind};
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim, text};
 use crate::theme::palette;
 use crate::widgets::icon;
@@ -532,9 +533,9 @@ impl MainView {
             div()
                 .h(px((count as f32 * ROW_H).clamp(ROW_H * 3., 460.)))
                 .child(
-                    uniform_list("conflict-rows", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_conflict_rows(range, cx)))
+                    nav::list(uniform_list("conflict-rows", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_conflict_rows(range, cx)))
                         .track_scroll(&ed.scroll)
-                        .size_full(),
+                        .size_full()),
                 )
                 .into_any_element()
         };
@@ -546,7 +547,7 @@ impl MainView {
                     .flex_row()
                     .gap_2()
                     .child(
-                        Button::new("ce-clear")
+                        nav::button("ce-clear")
                             .ghost()
                             .label("Clear Rules")
                             .disabled(!has || hide)
@@ -557,7 +558,7 @@ impl MainView {
                             })),
                     )
                     .child(
-                        Button::new("ce-suggest")
+                        nav::button("ce-suggest")
                             .ghost()
                             .label("Use Suggestions")
                             .disabled(!has || hide)
@@ -567,7 +568,7 @@ impl MainView {
                             })),
                     )
                     .child(
-                        Button::new("ce-hide")
+                        nav::button("ce-hide")
                             .ghost()
                             .label(if hide { "Show Resolved" } else { "Hide Resolved" })
                             .disabled(!has)
@@ -580,11 +581,11 @@ impl MainView {
                             })),
                     )
                     .child(div().flex_1())
-                    .child(Button::new("ce-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("ce-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.editor = None;
                         cx.notify();
                     })))
-                    .child(Button::new("ce-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("ce-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(ed) = this.conflicts_ui.editor.take() {
                             if ed.clear_overrides {
                                 this.engine.clear_file_overrides(&ed.mod_ids());
@@ -633,9 +634,9 @@ impl MainView {
                         .border_b_1()
                         .border_color(p.stroke_weak)
                         .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).truncate().child(g.name.clone()))
-                        .child(link(("ce-before-all", ix), "Before All").on_click(cx.listener(all(RuleKind::Before))))
+                        .child(link(("ce-before-all", ix), "Before All").nav().on_click(cx.listener(all(RuleKind::Before))))
                         .child(div().text_size(px(12.)).text_color(p.text_subdued).child("|"))
-                        .child(link(("ce-after-all", ix), "After All").on_click(cx.listener(all(RuleKind::After))))
+                        .child(link(("ce-after-all", ix), "After All").nav().on_click(cx.listener(all(RuleKind::After))))
                         .into_any_element(),
                 );
                 continue;
@@ -666,7 +667,7 @@ impl MainView {
                     .child(div().w(px(200.)).flex_none().truncate().child(g.name.clone()))
                     .child(div().flex().flex_row().gap_1().flex_none().children(choices.into_iter().enumerate().map(|(ci, (kind, label))| {
                         chip(SharedString::from(format!("ce-choice-{ix}-{ci}")), label, shown == kind, !locked).when(!locked, |d| {
-                            d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            d.nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Some(ed) = this.conflicts_ui.editor.as_mut() {
                                     ed.groups[gi].rows[ri].chosen = kind;
                                     ed.rebuild();
@@ -682,7 +683,7 @@ impl MainView {
                             .truncate()
                             .child(if r.other_version.is_empty() { r.other_name.clone() } else { format!("{} ({})", r.other_name, r.other_version) }),
                     )
-                    .child(link(("ce-files", ix), plural(n_files, "conflicting file", "conflicting files")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(link(("ce-files", ix), plural(n_files, "conflicting file", "conflicting files")).nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(ed) = this.conflicts_ui.editor.as_mut() {
                             ed.files_of = Some((gi, ri));
                         }
@@ -693,7 +694,7 @@ impl MainView {
                         d.child(
                             crate::widgets::icon_button(("ce-lock", ix), "lock", 22.)
                                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.conflicts_ui.confirm = Some(Confirm::Unlock { group: gi, row: ri });
                                     cx.notify();
                                 })),
@@ -720,7 +721,7 @@ impl MainView {
                 div()
                     .id("conflict-files-list")
                     .max_h(px(360.))
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .flex()
                     .flex_col()
                     .text_size(px(12.))
@@ -729,7 +730,7 @@ impl MainView {
             )
             .child(
                 footer()
-                    .child(Button::new("cf-overrides").ghost().label("Edit individual files").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("cf-overrides").ghost().label("Edit individual files").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         // The override editor works from saved rules: save
                         // this mod's first (upstream does the same).
                         if let Some(ed) = this.conflicts_ui.editor.as_mut() {
@@ -747,7 +748,7 @@ impl MainView {
                         this.open_override_editor(&mod_id, cx);
                         cx.notify();
                     })))
-                    .child(Button::new("cf-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("cf-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(ed) = this.conflicts_ui.editor.as_mut() {
                             ed.files_of = None;
                         }
@@ -797,14 +798,14 @@ impl MainView {
             Confirm::Unlock { .. } => ("This will remove the existing rule so you can set a new one on this mod.".into(), "Remove Rule"),
         };
         let dialog = modal("conflict-confirm", 520., "Confirm")
-            .child(div().id("conflict-confirm-body").max_h(px(360.)).overflow_y_scroll().child(text(&p, body)))
+            .child(div().id("conflict-confirm-body").max_h(px(360.)).overflow_y_scroll().nav_scroll().child(text(&p, body)))
             .child(
                 footer()
-                    .child(Button::new("cc-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("cc-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.confirm = None;
                         cx.notify();
                     })))
-                    .child(Button::new("cc-ok").primary().label(action).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("cc-ok").primary().label(action).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.confirm = None;
                         if let Some(ed) = this.conflicts_ui.editor.as_mut() {
                             match &confirm {
@@ -864,18 +865,18 @@ impl MainView {
             })
             .child(
                 div().h(px((count as f32 * ROW_H).clamp(ROW_H * 2., 420.))).child(
-                    uniform_list("override-rows", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_override_rows(range, cx)))
+                    nav::list(uniform_list("override-rows", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_override_rows(range, cx)))
                         .track_scroll(&ed.scroll)
-                        .size_full(),
+                        .size_full()),
                 ),
             )
             .child(
                 footer()
-                    .child(Button::new("oe-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("oe-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.overrides = None;
                         cx.notify();
                     })))
-                    .child(Button::new("oe-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("oe-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(ed) = this.conflicts_ui.overrides.take() {
                             let choices: Vec<ProviderChoice> = ed
                                 .rows
@@ -912,7 +913,7 @@ impl MainView {
                     .hover(|s| s.bg(p.tint_low))
                     .child(div().flex_1().min_w_0().truncate().when(changed, |d| d.text_color(p.primary)).child(r.file.path.clone()))
                     // Upstream's "Preview" (`file_preview`): the mods' versions of the file.
-                    .child(Button::new(("oe-preview", ix)).ghost().xsmall().label("Preview").on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                    .child(nav::button(("oe-preview", ix)).ghost().xsmall().label("Preview").on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                         this.preview_override_file(ix);
                     })))
                     .child(div().flex().flex_row().gap_1().flex_none().max_w(px(560.)).overflow_hidden().children(r.file.providers.iter().enumerate().map(
@@ -920,7 +921,7 @@ impl MainView {
                             let name = ed.names.get(id).cloned().unwrap_or_else(|| id.clone());
                             let label = if *id == r.default { format!("{name} (Default)") } else { name };
                             let id = id.clone();
-                            chip(SharedString::from(format!("oe-choice-{ix}-{pi}")), label, r.chosen == id, true).max_w(px(260.)).truncate().on_click(cx.listener(
+                            chip(SharedString::from(format!("oe-choice-{ix}-{pi}")), label, r.chosen == id, true).max_w(px(260.)).truncate().nav().on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     if let Some(ed) = this.conflicts_ui.overrides.as_mut()
                                         && let Some(r) = ed.rows.get_mut(ix)
@@ -984,7 +985,7 @@ impl MainView {
             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(ed.mod_name.clone()))
             .child(div().flex().flex_row().flex_wrap().gap_1().children(EDITOR_KINDS.iter().enumerate().map(|(i, (kind, label))| {
                 let kind = *kind;
-                chip(("re-kind", i), *label, ed.kind == kind, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                chip(("re-kind", i), *label, ed.kind == kind, true).nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(ed) = this.conflicts_ui.rule_editor.as_mut() {
                         ed.kind = kind;
                     }
@@ -997,21 +998,21 @@ impl MainView {
                     .text_color(if target_name.is_some() { p.text_strong } else { p.text_subdued })
                     .child(target_name.unwrap_or_else(|| "Pick a mod below".into())),
             )
-            .child(Input::new(&ed.search).small().cleanable(true))
+            .child(nav::text_field(Input::new(&ed.search).small().cleanable(true)))
             .child(
                 div().h(px(260.)).border_1().border_color(p.stroke_weak).rounded(px(4.)).child(
-                    uniform_list("rule-targets", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_rule_targets(range, cx)))
+                    nav::list(uniform_list("rule-targets", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_rule_targets(range, cx)))
                         .track_scroll(&ed.scroll)
-                        .size_full(),
+                        .size_full()),
                 ),
             )
             .child(
                 footer()
-                    .child(Button::new("re-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("re-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.rule_editor = None;
                         cx.notify();
                     })))
-                    .child(Button::new("re-save").primary().label("Save").disabled(!can_save).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("re-save").primary().label("Save").disabled(!can_save).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(ed) = this.conflicts_ui.rule_editor.take()
                             && let Some(target) = ed.target
                         {
@@ -1044,7 +1045,7 @@ impl MainView {
                         .when(selected, |d| d.bg(p.tint_mid))
                         .hover(|s| s.bg(p.tint_low))
                         .child(name)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(ed) = this.conflicts_ui.rule_editor.as_mut() {
                                 ed.target = Some(id.clone());
                             }
@@ -1071,16 +1072,16 @@ impl MainView {
                     "Dependency rules between your mods contain cycles, like \"A after B\" and \"B after A\". You need to remove one of the rules causing the cycle, otherwise your mods can't be applied in the right order.",
                 ))
                 .when(s.rule_cycles.is_empty(), |d| d.child(text(&p, "There are no cycles left.")))
-                .child(div().id("cycle-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col().gap_1().children(s.rule_cycles.iter().enumerate().map(
+                .child(div().id("cycle-list").max_h(px(320.)).overflow_y_scroll().nav_scroll().flex().flex_col().gap_1().children(s.rule_cycles.iter().enumerate().map(
                     |(i, cycle)| {
                         let label = cycle.iter().map(|id| format!("[{}]", name(id))).collect::<Vec<_>>().join(" --> ");
-                        link(("cycle", i), label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        link(("cycle", i), label).nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.conflicts_ui.cycles = Some(Some(i));
                             cx.notify();
                         }))
                     },
                 )))
-                .child(footer().child(Button::new("cycles-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(footer().child(nav::button("cycles-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.conflicts_ui.cycles = None;
                     cx.notify();
                 })))),
@@ -1096,7 +1097,7 @@ impl MainView {
                 }
                 modal("cycles", 720., "Cycles")
                     .child(text(&p, "Remove one of the rules causing the cycle:"))
-                    .child(div().id("cycle-rules").max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap_1().children(rules.into_iter().enumerate().map(
+                    .child(div().id("cycle-rules").max_h(px(360.)).overflow_y_scroll().nav_scroll().flex().flex_col().gap_1().children(rules.into_iter().enumerate().map(
                         |(ri, (owner, kind, target))| {
                             let label = format!("{} {} {}", name(&owner), if kind == RuleKind::Before { "loads before" } else { "loads after" }, name(&target));
                             div()
@@ -1106,7 +1107,7 @@ impl MainView {
                                 .gap_2()
                                 .text_size(px(13.))
                                 .child(div().flex_1().min_w_0().truncate().child(label))
-                                .child(Button::new(("cycle-remove", ri)).small().ghost().label("Remove").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .child(nav::button(("cycle-remove", ri)).small().ghost().label("Remove").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.engine.remove_mod_rule(&owner, kind, &target);
                                     // The cycles are found again; back to the list.
                                     this.conflicts_ui.cycles = Some(None);
@@ -1116,11 +1117,11 @@ impl MainView {
                     )))
                     .child(
                         footer()
-                            .child(Button::new("cycles-back").ghost().label("Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("cycles-back").ghost().label("Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.conflicts_ui.cycles = Some(None);
                                 cx.notify();
                             })))
-                            .child(Button::new("cycles-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("cycles-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.conflicts_ui.cycles = None;
                                 cx.notify();
                             }))),
@@ -1159,7 +1160,7 @@ impl MainView {
                 &p,
                 "There are unresolved file conflicts. This just means that two or more mods contain the same files and you need to decide which of them loads last and thus provides the files.",
             ))
-            .child(div().id("unresolved-list").max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap_1().children(lines.into_iter().map(|(m, others)| {
+            .child(div().id("unresolved-list").max_h(px(360.)).overflow_y_scroll().nav_scroll().flex().flex_col().gap_1().children(lines.into_iter().map(|(m, others)| {
                 div()
                     .flex()
                     .flex_row()
@@ -1171,11 +1172,11 @@ impl MainView {
             })))
             .child(
                 footer()
-                    .child(Button::new("unresolved-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("unresolved-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.unresolved = false;
                         cx.notify();
                     })))
-                    .child(Button::new("unresolved-show").primary().label("Show").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("unresolved-show").primary().label("Show").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.unresolved = false;
                         this.show_unresolved_conflicts(false, cx);
                     }))),
@@ -1193,11 +1194,11 @@ impl MainView {
             ))
             .child(
                 footer()
-                    .child(Button::new("launch-check-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("launch-check-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.launch_check = false;
                         cx.notify();
                     })))
-                    .child(Button::new("launch-check-show").primary().label("Show").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("launch-check-show").primary().label("Show").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.conflicts_ui.launch_check = false;
                         this.show_unresolved_conflicts(false, cx);
                     }))),
@@ -1246,15 +1247,15 @@ impl MainView {
                             p.warning,
                             format!("There are unresolved file conflicts ({})", plural(unresolved, "pair of mods", "pairs of mods")),
                         )
-                        .child(link("conflicts-more", "More").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(link("conflicts-more", "More").nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.conflicts_ui.unresolved = true;
                             cx.notify();
                         })))
-                        .child(link("conflicts-show", "Show").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_unresolved_conflicts(false, cx)))),
+                        .child(link("conflicts-show", "Show").nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_unresolved_conflicts(false, cx)))),
                     )
                 })
                 .when(cycles > 0, |d| {
-                    d.child(notice("cycles-notice", p.danger, "Mod rules contain cycles".into()).child(link("cycles-show", "Show").on_click(cx.listener(
+                    d.child(notice("cycles-notice", p.danger, "Mod rules contain cycles".into()).child(link("cycles-show", "Show").nav().on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.conflicts_ui.cycles = Some(None);
                             cx.notify();
@@ -1271,7 +1272,7 @@ impl MainView {
             let s = self.engine.snapshot();
             s.conflicts.as_ref().map_or(0, |c| c.unresolved_pairs(&s.game_state.mods))
         };
-        Button::new("manage-rules")
+        nav::button("manage-rules")
             .ghost()
             .small()
             .icon(icon("list-checks"))
@@ -1307,7 +1308,7 @@ impl MainView {
                         .cursor_pointer()
                         .child(icon("zap").with_size(px(14.)))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.open_conflict_editor(vec![id.clone()], cx);
                         })),
@@ -1330,7 +1331,7 @@ impl MainView {
                         .cursor_pointer()
                         .child(icon("repeat").with_size(px(14.)))
                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Mod rules contain cycles").build(window, cx))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.conflicts_ui.cycles = Some(None);
                             cx.notify();
@@ -1375,7 +1376,7 @@ impl MainView {
                     .gap_1()
                     .text_size(px(12.))
                     .child(div().flex_1().min_w_0().truncate().child(format!("{} {target_name}", rule_label(kind))))
-                    .child(crate::widgets::icon_button(("rule-remove", ri), "x", 20.).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(crate::widgets::icon_button(("rule-remove", ri), "x", 20.).nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.engine.remove_mod_rule(&owner, kind, &target);
                         cx.notify();
                     }))),
@@ -1402,14 +1403,14 @@ impl MainView {
                     .flex_row()
                     .flex_wrap()
                     .gap_1()
-                    .child(Button::new("details-add-rule").small().ghost().icon(icon("plus")).label("Add Rule").on_click(cx.listener(
+                    .child(nav::button("details-add-rule").small().ghost().icon(icon("plus")).label("Add Rule").on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| this.open_rule_editor(&id, window, cx),
                     )))
                     .when(conflicts > 0, |d| {
-                        d.child(Button::new("details-manage-rules").small().ghost().icon(icon("zap")).label("Manage Rules").on_click(cx.listener(
+                        d.child(nav::button("details-manage-rules").small().ghost().icon(icon("zap")).label("Manage Rules").on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.open_conflict_editor(vec![id2.clone()], cx),
                         )))
-                        .child(Button::new("details-file-conflicts").small().ghost().icon(icon("layers")).label("Manage File Conflicts").on_click(
+                        .child(nav::button("details-file-conflicts").small().ghost().icon(icon("layers")).label("Manage File Conflicts").on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| this.open_override_editor(&id3, cx)),
                         ))
                     }),

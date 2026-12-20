@@ -83,11 +83,10 @@ fn check(_engine: &Arc<Engine>) -> Result<Option<TestResult>> {
     Ok(entry_problem(uninstall_string(), &dir).map(|(short, extra)| result_for(short, extra)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn the_entry_must_point_here() {
         let here = Path::new(r"C:\Users\me\AppData\Local\Programs\Vortex RS");

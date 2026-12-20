@@ -261,16 +261,14 @@ impl crate::engine::Engine {
             out.push(OpenFolder { label: "Open Game Folder", path: dir.clone(), fallback: None });
             let mods = game.mod_path().split(['/', '\\']).filter(|s| !s.is_empty()).fold(dir.clone(), |p, part| p.join(part));
             out.push(OpenFolder { label: "Open Game Mods Folder", path: mods, fallback: Some(dir.clone()) });
-            if let Some(settings) = game.game_settings(store.as_ref())
-                && let Some(root) = crate::game_settings::my_games_root()
-            {
-                out.push(OpenFolder { label: "Open Game Settings Folder", path: root.join(settings.my_games), fallback: None });
+            let settings = game.game_settings(store.as_ref()).map(|s| crate::game_settings::my_games_root(&dir).join(s.my_games));
+            if let Some(path) = settings.clone() {
+                out.push(OpenFolder { label: "Open Game Settings Folder", path, fallback: None });
             }
             // Upstream's savegames "Open Save Games" (the active profile's;
             // the game's settings folder until the game made it).
             if let Some(saves) = self.saves_dir_of(&crate::saves::SaveSource::Active) {
-                let fallback = game.game_settings(store.as_ref()).zip(crate::game_settings::my_games_root()).map(|(s, root)| root.join(s.my_games));
-                out.push(OpenFolder { label: "Open Save Games", path: saves, fallback });
+                out.push(OpenFolder { label: "Open Save Games", path: saves, fallback: settings });
             }
             if let Some(lg) = game.loot()
                 && let Some(list) = crate::games::gamebryo::plugins::plugin_list_file(lg.load_order_id, &dir)

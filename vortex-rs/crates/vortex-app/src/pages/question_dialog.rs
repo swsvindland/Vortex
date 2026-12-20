@@ -3,7 +3,7 @@
 //! descriptions, checkboxes, a text field and buttons, the last one the
 //! default. Escape answers with the first button (upstream's Cancel).
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::radio::Radio;
@@ -13,6 +13,7 @@ use gpui_kit::*;
 use vortex_core::question::Question;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::theme::palette;
 
@@ -58,7 +59,7 @@ impl MainView {
                     .id("question-body")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .px_6()
                     .flex()
                     .flex_col()
@@ -85,25 +86,25 @@ impl MainView {
                             .flex_col()
                             .gap_1()
                             .child(
-                                Radio::new(SharedString::from(format!("question-{id}-{}", c.id)))
+                                nav::control(Radio::new(SharedString::from(format!("question-{id}-{}", c.id)))
                                     .label(c.text.clone())
                                     .checked(q.selected.as_deref() == Some(c.id.as_str()))
                                     .on_click(cx.listener(move |this, _: &bool, _, cx| {
                                         this.engine.question_select(id, &choice);
                                         cx.notify();
-                                    })),
+                                    }))),
                             )
                             .when_some(c.sub_text.clone(), |d, t| d.child(div().pl_6().text_size(px(12.)).text_color(p.text_subdued).child(t)))
                     }))
                     .children(q.checkboxes.iter().map(|c| {
                         let checkbox = c.id.clone();
-                        Checkbox::new(SharedString::from(format!("question-{id}-{}", c.id)))
+                        nav::control(Checkbox::new(SharedString::from(format!("question-{id}-{}", c.id)))
                             .label(c.text.clone())
                             .checked(c.value)
                             .on_click(cx.listener(move |this, _: &bool, _, cx| {
                                 this.engine.question_toggle(id, &checkbox);
                                 cx.notify();
-                            }))
+                            })))
                     }))
                     .when_some(q.input.clone(), |d, (label, _)| {
                         d.child(
@@ -112,14 +113,14 @@ impl MainView {
                                 .flex_col()
                                 .gap_1()
                                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child(label))
-                                .child(Input::new(&self.question_input)),
+                                .child(nav::text_field(Input::new(&self.question_input))),
                         )
                     }),
             )
             .child(
                 div().flex().flex_row().justify_end().gap_2().px_6().pt_4().pb_6().children(q.buttons.iter().enumerate().map(|(i, b)| {
                     let button = b.clone();
-                    Button::new(SharedString::from(format!("question-{id}-button-{i}")))
+                    nav::button(SharedString::from(format!("question-{id}-button-{i}")))
                         .label(b.clone())
                         .map(|btn| if i == last { btn.primary() } else { btn.ghost() })
                         .disabled(!q.enabled(b))

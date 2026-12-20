@@ -5,11 +5,14 @@
 //! rules: an unknown `{NAME}` becomes nothing, `{{NAME}}` stays `{NAME}`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::engine::Engine;
+use crate::games::generic::UserDirs;
+use crate::tools::Launch;
 
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([0-9a-zA-Z_]+)\}").unwrap());
 
@@ -27,22 +30,22 @@ pub fn apply(arg: &str, vars: &BTreeMap<String, String>) -> String {
 }
 
 impl Engine {
-    /// The variables for a tool started with `tool_env` added to the environment.
-    pub fn tool_variables(&self, tool_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    /// The variables for a tool of the game in `game_dir`, with the tool's
+    /// environment. A Windows tool on Linux gets its game's folders, as it
+    /// sees them.
+    pub fn tool_variables(&self, launch: &Launch, game_dir: &Path) -> BTreeMap<String, String> {
         let mut vars: BTreeMap<String, String> = std::env::vars().map(|(k, v)| (k.to_uppercase(), v)).collect();
-        vars.extend(tool_env.iter().map(|(k, v)| (k.to_uppercase(), v.clone())));
+        vars.extend(launch.env.iter().map(|(k, v)| (k.to_uppercase(), v.clone())));
         // Upstream `getVortexPath("appData")`: the roaming application data folder.
-        if let Some(d) = dirs::config_dir() {
-            vars.insert("APPDATA".into(), d.display().to_string());
-        }
-        if let Some(d) = dirs::home_dir() {
-            vars.insert("HOME".into(), d.display().to_string());
-        }
+        let dirs = UserDirs::of(game_dir);
+        let shown = |path: &Path| crate::runtime::shown_to(game_dir, path);
+        vars.insert("APPDATA".into(), shown(&dirs.app_data));
+        vars.insert("HOME".into(), shown(&dirs.home));
         let s = self.snapshot();
         if let (Some(game), Some(profile)) = (&s.game, s.game_state.active_profile()) {
             vars.insert("PROFILE_ID".into(), profile.id.clone());
             vars.insert("PROFILE_NAME".into(), profile.name.clone());
-            vars.insert("PROFILE_PATH".into(), self.paths.profile_dir(&game.id, &profile.id).display().to_string());
+            vars.insert("PROFILE_PATH".into(), shown(&self.paths.profile_dir(&game.id, &profile.id)));
         } else {
             tracing::warn!("starting a tool with no active profile");
         }

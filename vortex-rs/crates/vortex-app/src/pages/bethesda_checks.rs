@@ -5,7 +5,7 @@
 //! Invalidation" ToDo item). The work is the engine's (`fnis.rs`,
 //! `games/gamebryo/bsa_redirection.rs`).
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
@@ -14,6 +14,7 @@ use vortex_core::games::gamebryo::bsa_redirection;
 
 use crate::app::MainView;
 use crate::i18n::t;
+use crate::nav;
 use crate::pages::dashboard::Todo;
 use crate::pages::settings::section;
 use crate::theme::palette;
@@ -64,12 +65,12 @@ impl MainView {
         let p = palette();
         Some(
             section("Running FNIS automatically", "")
-                .child(Switch::new("fnis-auto-run").label(t("Run FNIS when applying changes (if necessary)")).checked(on).on_click(cx.listener(
+                .child(nav::control(Switch::new("fnis-auto-run").label(t("Run FNIS when applying changes (if necessary)")).checked(on).on_click(cx.listener(
                     |this, checked: &bool, _, cx| {
                         this.engine.set_fnis_auto_run(*checked);
                         cx.notify();
                     },
-                )))
+                ))))
                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t(
                     "Whenever you apply changes, Vortex RS checks whether any mods containing animations have changed. If \
                      necessary, it will run FNIS and create or update a mod named \"FNIS Data\". This mod contains the animations \
@@ -88,10 +89,10 @@ impl MainView {
         let p = palette();
         Some(
             section("Archive Invalidation", "")
-                .child(Switch::new("bsa-redirection").label(t("BSA redirection")).checked(on).on_click(cx.listener(|this, _: &bool, _, cx| {
+                .child(nav::control(Switch::new("bsa-redirection").label(t("BSA redirection")).checked(on).on_click(cx.listener(|this, _: &bool, _, cx| {
                     this.engine.toggle_bsa_redirection();
                     cx.notify();
-                })))
+                }))))
                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t(
                     "This adds a mod to vortex that provides Archive Invalidation similar to mods like \"Archive Invalidation Invalidated\".",
                 ))),
@@ -108,7 +109,7 @@ impl MainView {
             return None;
         }
         Some(
-            Button::new("configure-fnis")
+            nav::button("configure-fnis")
                 .ghost()
                 .small()
                 .icon(crate::widgets::icon("settings"))

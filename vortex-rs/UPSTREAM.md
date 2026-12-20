@@ -15,7 +15,7 @@ cd vortex-rs
 ./scripts/upstream-diff.ps1 -Full    # diff stat
 ```
 
-1. Merge `upstream/master` into the fork's `master` (and into `rust-rewrite`), as usual.
+1. Merge `upstream/master` into the fork's `master`, as usual.
 2. Run `upstream-diff.ps1`. For every changed area that has a row below, port the
    change to the Rust module in the same row. Areas marked *not ported* are listed
    so you can decide whether the change is a reason to port them now.
@@ -71,6 +71,7 @@ are under `vortex-rs/crates/`.
 | `modtype-bepinex`, `modtype-umm`, `modtype-dazip`, `modtype-gedosato` | `vortex-core/src/games/modtypes.rs`, `generic/installers.rs` | ported. `mtframework-arc-support`, `quickbms-support`: not ported (external tools) |
 | `installer_fomod_shared/utils/gameSupport.ts` stop patterns | `generic::StopPatternInstaller`, `gamebryo` installers | ported |
 | `src/util/GameStoreHelper.ts`, `gamestore-*` | `vortex-core/src/gamestore.rs` | Steam (Windows, Linux, macOS, Flatpak), GOG, Epic, Xbox (`util/xbox/*`, `gamestore-xbox`: the `xbox` module) |
+| `src/renderer/src/util/linux/proton.ts`, Proton parts of `util/Steam.ts` and `util/StarterInfo.ts` | `vortex-core/src/runtime.rs` | Which Proton and prefix a game uses, running Windows tools in it. Vortex RS also reads the Proton a game last ran with (`config_info`) before Steam's setting |
 | `profile_management/` | `vortex-core/src/profiles.rs`, `state.rs` (`Profile`), Profiles page | ported, with the "Game Settings" and "Save Games" features and per-profile LOOT rules |
 | `gamemode_management/` (game picker, discovery, `setup`) | Games page, `engine.rs::locate_game`, `managed_games.rs`, `GameSupport::{discover, setup, after_purge}` | ported; several games can be managed, a game while it has saved state (upstream: a profile). Not ported: "Stop Managing"; the drive scan (`searchDiscovery`) is `vortex-core/src/discovery.rs` with `vortex-app/src/pages/scan.rs` |
 | `gamebryo-plugin-management` (`onModEnabled`, `PluginPersistor`, `autosort.ts`, `PluginList.tsx`, `UserlistEditor.tsx`, `GroupEditor.tsx`, `profileUserlist.ts`, `pluginFileConflict.ts`, `util/masterlist.ts`) | `vortex-core/src/games/gamebryo/{plugins,loot}.rs` (LOOT's `libloadorder`, `esplugin`, `libloot` crates), `plugin_list.rs`, `vortex-app/src/pages/plugins.rs` | ported: LOOT sort with the masterlist, messages and dirty info, the cycle-fix dialog, rules and groups editors, per-profile userlists, "Enable all", the "changed outside" Keep/Revert prompt, `autoEnable`, ghosting (`makeSetPluginGhost`, `util/ghost.ts`; `deploy.rs` renames a mod's plugin in staging with the deployed one). Not ported: `PluginHistory` |

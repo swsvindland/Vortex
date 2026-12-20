@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vortex_core::engine::{Engine, Level, NoteCommand};
 
+use crate::gamepad::{Button as PadButton, Command};
+use crate::nav::{self, Ask, Dir, Nav as _};
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button};
 
@@ -61,7 +63,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-d", ApplyChanges, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
         KeyBinding::new("ctrl-b", ToggleMenu, None),
-        KeyBinding::new("escape", CloseOverlay, None),
+        // Not everywhere: an open menu or list closes first, with its own Escape.
+        KeyBinding::new("escape", CloseOverlay, Some("VortexMain")),
         KeyBinding::new("down", SelectNext, Some("VortexList")),
         KeyBinding::new("up", SelectPrev, Some("VortexList")),
         KeyBinding::new("space", ToggleSelected, Some("VortexList")),
@@ -88,8 +91,11 @@ pub enum Page {
 }
 
 impl Page {
+    /// As the rail and its menus list them: L1 and R1 go round in this order.
     pub const ORDER: [Page; 12] = [
         Page::Dashboard,
+        Page::Games,
+        Page::Settings,
         Page::Mods,
         Page::Plugins,
         Page::Saves,
@@ -99,8 +105,6 @@ impl Page {
         Page::Tools,
         Page::HealthCheck,
         Page::Downloads,
-        Page::Games,
-        Page::Settings,
     ];
 
     /// For `--page <name>` on the command line.
@@ -130,6 +134,9 @@ pub enum Spine {
 /// Redraws continue this long after a notification (its pop-up timing is
 /// `vortex_core::notifications::popup_time`).
 pub(crate) const TOAST_TIME_ERROR: Duration = Duration::from_secs(12);
+
+/// The button hints of a controller.
+const HINTS_HEIGHT: f32 = 28.;
 
 pub struct MainView {
     pub engine: Arc<Engine>,
@@ -187,6 +194,10 @@ pub struct MainView {
     // Updates and support (`pages/updates.rs`, `pages/support.rs`)
     /// What's New for this update is open.
     pub whats_new: Option<Arc<vortex_core::updater::Offer>>,
+    /// Our own file dialog, where the system has none (`pages/file_picker.rs`).
+    pub file_picker: Option<crate::pages::file_picker::FilePicker>,
+    /// The folder chosen in it last.
+    pub file_picker_dir: Option<std::path::PathBuf>,
     /// Beta or "No automatic updates" waiting for its confirmation.
     pub confirm_channel: Option<vortex_core::updater::UpdateChannel>,
     /// Crash reports the last run left, shown once.
@@ -343,6 +354,7 @@ impl MainView {
             }
         }));
 
+        crate::gamepad::start(window, cx);
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
@@ -396,6 +408,8 @@ impl MainView {
             confirm_delete_profile: None,
             deleted_profile_saves: None,
             whats_new: None,
+            file_picker: None,
+            file_picker_dir: None,
             confirm_channel: None,
             crash_reports,
             support_bundle: Default::default(),
@@ -506,6 +520,9 @@ impl MainView {
     }
 
     pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page != self.page {
+            nav::restart();
+        }
         self.page = page;
         self.tray_open = false;
         self.account_menu_open = false;
@@ -692,7 +709,7 @@ impl MainView {
                     .hover(|s| s.border_2().border_color(p.text_strong))
                     .child(picture)
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id, true, window, cx)))
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id, true, window, cx)))
                     .into_any_element()
             })
             .collect();
@@ -724,7 +741,7 @@ impl MainView {
                     d.child(icon("download").with_size(px(24.)))
                 }
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Downloads, window, cx)));
+            .nav().on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Downloads, window, cx)));
 
         div()
             .w(px(SPINE_WIDTH))
@@ -743,21 +760,21 @@ impl MainView {
                     .id("spine-games-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_3()
                     .child(
                         spine_button("spine-home", "house", spine == Spine::Home, false)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Dashboard, window, cx))),
+                            .nav().on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Dashboard, window, cx))),
                     )
                     .child(div().h(px(1.)).w(px(32.)).flex_none().bg(p.stroke_weak))
                     .children(game_tiles)
                     .child(
                         spine_button("spine-games", "plus", false, false)
                             .border_color(hsla(0., 0., 0., 0.))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Games, window, cx))),
+                            .nav().on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Games, window, cx))),
                     ),
             )
             .child(
@@ -773,7 +790,7 @@ impl MainView {
                                 spine_button("spine-bell", "bell", self.tray_open, true)
                                     .border_color(hsla(0., 0., 0., 0.))
                                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t("Notifications")).build(window, cx))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.tray_open = !this.tray_open;
                                         cx.notify();
                                     })),
@@ -815,7 +832,7 @@ impl MainView {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(if collapsed { "Open menu" } else { "Collapse menu" }).build(window, cx)
                     })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_menu(cx))),
+                    .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_menu(cx))),
             )
             .child(div().ml_2().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).truncate().child(title))
             .when_some(profile, |d, name| {
@@ -840,7 +857,7 @@ impl MainView {
                         .child(icon("users").with_size(px(14.)))
                         .child(div().max_w(px(240.)).truncate().child(name))
                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Active profile").build(window, cx))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Profiles, window, cx))),
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Profiles, window, cx))),
                 )
             });
 
@@ -849,7 +866,7 @@ impl MainView {
                 .id("login-wrap")
                 .occlude()
                 .child(
-                    Button::new("login")
+                    nav::button("login")
                         .primary()
                         .small()
                         .label(crate::i18n::t(if logging_in { "Logging in…" } else { "Log in" }))
@@ -901,7 +918,7 @@ impl MainView {
                         .child(icon("circle-user-round").with_size(px(20.)))
                         .child(u.name.clone())
                         .child(icon("chevron-down").with_size(px(14.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.account_menu_open = !this.account_menu_open;
                             this.tray_open = false;
                             cx.notify();
@@ -931,11 +948,9 @@ impl MainView {
         cx.notify();
     }
 
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette();
-        let collapsed = self.menu_collapsed;
-        let spine = self.page.spine();
-        let items: Vec<(Page, &'static str, &'static str, Option<String>)> = match spine {
+    /// The pages in the menu of `spine`: page, icon, label, badge.
+    fn menu_items(&self, spine: Spine) -> Vec<(Page, &'static str, &'static str, Option<String>)> {
+        match spine {
             Spine::Home => vec![
                 (Page::Dashboard, "layout-dashboard", "Dashboard", None),
                 (Page::Games, "gamepad-2", "Games", None),
@@ -971,7 +986,124 @@ impl MainView {
                 let n = self.engine.snapshot().active_downloads.len();
                 vec![(Page::Downloads, "download", "All downloads", Some(n.to_string()).filter(|_| n > 0))]
             }
-        };
+        }
+    }
+
+    /// To the next or previous page, among those the menus show.
+    fn turn_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A game's pages only while one is managed, as the rail shows them.
+        let game = self.engine.snapshot().game.is_some();
+        let spines = [Spine::Home, Spine::Game, Spine::Downloads].into_iter().filter(|s| game || *s != Spine::Game);
+        let shown: Vec<Page> = spines.flat_map(|s| self.menu_items(s)).map(|i| i.0).collect();
+        let pages: Vec<Page> = Page::ORDER.into_iter().filter(|p| shown.contains(p)).collect();
+        let i = pages.iter().position(|p| *p == self.page).unwrap_or(0);
+        let to = pages[(i + if forward { 1 } else { pages.len() - 1 }) % pages.len()];
+        self.go(to, window, cx);
+    }
+
+    /// What a controller asks for (`gamepad.rs`).
+    pub fn controller(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::gamepad::is_for(window) {
+            return;
+        }
+        let contexts = window.context_stack();
+        let inside = |name: &str| contexts.iter().any(|c| c.contains(name));
+        // An open menu has the keyboard's focus and its own keys.
+        if nav::menu_is_open(window) {
+            let key = match command {
+                Command::Move(Dir::Up) => "up",
+                Command::Move(Dir::Down) => "down",
+                Command::Move(Dir::Left) => "left",
+                Command::Move(Dir::Right) => "right",
+                Command::Press(PadButton::A) => "enter",
+                Command::Press(PadButton::B | PadButton::Menu) => "escape",
+                _ => return,
+            };
+            if let Ok(key) = Keystroke::parse(key) {
+                // It draws the window, which can't happen while this view is updated.
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_keystroke(key, cx);
+                });
+            }
+            return;
+        }
+        // Done with a text field.
+        if inside("Input") && !matches!(command, Command::Press(PadButton::A) | Command::Scroll(_)) {
+            window.focus(&self.focus, cx);
+            if command == Command::Press(PadButton::B) {
+                return nav::wake(window);
+            }
+        }
+        let page = !nav::in_dialog();
+        match command {
+            Command::Move(dir) => nav::ask(Ask::Move(dir), window),
+            Command::Scroll(by) => nav::ask(Ask::Scroll(-by * 24.), window),
+            Command::Press(PadButton::A) => nav::ask(Ask::Press, window),
+            Command::Press(PadButton::Menu) => nav::ask(Ask::Menu, window),
+            Command::Press(PadButton::L2) => nav::ask(Ask::ScrollPage(0.8), window),
+            Command::Press(PadButton::R2) => nav::ask(Ask::ScrollPage(-0.8), window),
+            Command::Press(PadButton::B) => {
+                window.focus(&self.focus, cx);
+                window.dispatch_action(Box::new(CloseOverlay), cx);
+                nav::wake(window);
+            }
+            Command::Press(PadButton::X | PadButton::Y) if page && self.engine.snapshot().game.is_none() => nav::wake(window),
+            Command::Press(PadButton::X) if page => {
+                self.engine.deploy();
+                nav::wake(window);
+            }
+            Command::Press(PadButton::Y) if page => {
+                self.go(Page::Mods, window, cx);
+                self.mod_search.update(cx, |s, cx| s.focus(window, cx));
+                crate::gamepad::show_keyboard();
+                nav::ask(Ask::Field, window);
+            }
+            Command::Press(button @ (PadButton::L1 | PadButton::R1)) if page => {
+                self.turn_page(button == PadButton::R1, window, cx);
+                nav::wake(window);
+            }
+            Command::Press(_) => nav::wake(window),
+        }
+        cx.notify();
+    }
+
+    /// What the buttons do, along the bottom while a controller is used.
+    fn render_hints(&self) -> impl IntoElement {
+        let p = palette();
+        let deck = cfg!(target_os = "linux");
+        let mut hints = vec![("A", "Select"), ("B", "Back"), (if deck { "☰" } else { "Menu" }, "Options")];
+        if !nav::in_dialog() {
+            if self.engine.snapshot().game.is_some() {
+                hints.extend([("X", "Apply"), ("Y", "Search mods")]);
+            }
+            hints.push((if deck { "L1 R1" } else { "LB RB" }, "Switch page"));
+        }
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(HINTS_HEIGHT))
+            .px_4()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap_4()
+            .bg(p.surface_base)
+            .text_size(px(12.))
+            .text_color(p.text_subdued)
+            .children(hints.into_iter().map(|(button, does)| {
+                let cap = div().px(px(6.)).rounded_full().bg(p.surface_high).text_color(p.text_strong).font_weight(FontWeight::SEMIBOLD).child(button);
+                div().flex().flex_row().items_center().gap(px(6.)).child(cap).child(crate::i18n::t(does))
+            }))
+    }
+
+    fn render_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let collapsed = self.menu_collapsed;
+        let spine = self.page.spine();
+        let items = self.menu_items(spine);
 
         let mut column = div().flex().flex_col().gap(px(2.)).pt_1().w(if collapsed { px(40.) } else { px(196.) });
         for (page, icon_name, label, badge) in items {
@@ -998,7 +1130,7 @@ impl MainView {
                             d.child(div().text_size(px(10.)).px(px(6.)).rounded_full().bg(p.surface_high).text_color(p.text_moderate).child(b))
                         })
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.go(page, window, cx))),
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.go(page, window, cx))),
             );
         }
 
@@ -1062,7 +1194,7 @@ impl MainView {
                                     .tooltip(|window, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new("Apply your mod changes to the game").build(window, cx)
                                     })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
+                                    .nav().on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
                             )
                         })
                         .child(
@@ -1095,7 +1227,7 @@ impl MainView {
                                     gpui_kit::component::tooltip::Tooltip::new(lines.join("\n")).build(window, cx)
                                 })
                                 .when(!play_disabled, |d| {
-                                    d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    d.nav().on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.launch(crate::pages::tools::LaunchTarget::Play, window, cx)
                                     }))
                                 }),
@@ -1162,6 +1294,7 @@ impl MainView {
             .absolute()
             .inset_0()
             .occlude()
+            .nav_layer()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.account_menu_open = false;
                 cx.notify();
@@ -1201,17 +1334,17 @@ impl MainView {
                                 "Free account"
                             })),
                     )
-                    .child(item("account-profile", "external-link", "View profile on Nexus Mods").on_click(cx.listener(
+                    .child(item("account-profile", "external-link", "View profile on Nexus Mods").nav().on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             cx.open_url(&profile);
                             this.account_menu_open = false;
                             cx.notify();
                         },
                     )))
-                    .child(item("account-settings", "settings", "Account settings").on_click(cx.listener(
+                    .child(item("account-settings", "settings", "Account settings").nav().on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.go(Page::Settings, window, cx),
                     )))
-                    .child(item("account-logout", "log-out", "Log out").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(item("account-logout", "log-out", "Log out").nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Err(e) = this.engine.logout() {
                             this.engine.notify(Level::Error, format!("Could not log out: {e:#}"));
                         }
@@ -1240,6 +1373,7 @@ impl MainView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.8))
+            .nav_layer()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.login_open = false;
                 cx.notify();
@@ -1263,14 +1397,14 @@ impl MainView {
                         "Vortex RS logs in with your personal API key. Open the API keys page, copy the key from \"Personal API Key\" at the bottom, and paste it here. It is stored on this computer only.",
                     ))
                     .child(
-                        Button::new("open-api-keys")
+                        nav::button("open-api-keys")
                             .outline()
                             .small()
                             .icon(gpui_kit::component::IconName::ExternalLink)
                             .label("Open the API keys page")
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(vortex_core::nexus::API_KEYS_PAGE))),
                     )
-                    .child(gpui_kit::component::input::Input::new(&self.api_key).mask_toggle())
+                    .child(nav::text_field(gpui_kit::component::input::Input::new(&self.api_key).mask_toggle()))
                     .when_some(error, |d, e| d.child(div().text_size(px(12.)).text_color(p.danger).child(e)))
                     .child(
                         div()
@@ -1278,12 +1412,12 @@ impl MainView {
                             .flex_row()
                             .justify_end()
                             .gap_2()
-                            .child(Button::new("login-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("login-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.login_open = false;
                                 cx.notify();
                             })))
                             .child(
-                                Button::new("login-save")
+                                nav::button("login-save")
                                     .primary()
                                     .label(if busy { "Checking…" } else { "Log in" })
                                     .loading(busy)
@@ -1297,6 +1431,7 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        nav::begin_frame();
         self.apply_on_start(window, cx);
         let content = self.render_content(window, cx);
         let has_installer_dialog = self.engine.snapshot().installer_dialog.is_some();
@@ -1310,6 +1445,7 @@ impl Render for MainView {
             .relative()
             .flex()
             .flex_row()
+            .when(nav::active(), |d| d.pb(px(HINTS_HEIGHT)))
             .bg(p.surface_base)
             .text_color(p.text_strong)
             .text_size(px(14.))
@@ -1319,14 +1455,8 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &ShowCollections, window, cx| this.go(Page::Collections, window, cx)))
             .on_action(cx.listener(|this, _: &ShowDownloads, window, cx| this.go(Page::Downloads, window, cx)))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| this.go(Page::Settings, window, cx)))
-            .on_action(cx.listener(|this, _: &NextPage, window, cx| {
-                let i = Page::ORDER.iter().position(|p| *p == this.page).unwrap_or(0);
-                this.go(Page::ORDER[(i + 1) % Page::ORDER.len()], window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &PrevPage, window, cx| {
-                let i = Page::ORDER.iter().position(|p| *p == this.page).unwrap_or(0);
-                this.go(Page::ORDER[(i + Page::ORDER.len() - 1) % Page::ORDER.len()], window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &NextPage, window, cx| this.turn_page(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevPage, window, cx| this.turn_page(false, window, cx)))
             .on_action(cx.listener(|this, _: &ApplyChanges, _, _| this.engine.deploy()))
             .on_action(cx.listener(|this, _: &ToggleMenu, _, cx| this.toggle_menu(cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
@@ -1357,6 +1487,7 @@ impl Render for MainView {
                 if this.engine.snapshot().question.is_none() && this.engine.snapshot().import.is_some() {
                     this.engine.import_cancel();
                 }
+                this.fomod_zoomed = None;
                 this.login_open = false;
                 this.tray_open = false;
                 this.account_menu_open = false;
@@ -1369,6 +1500,7 @@ impl Render for MainView {
                 this.pending_launch = None;
                 this.whats_new = None;
                 this.confirm_channel = None;
+                this.file_picker = None;
                 this.crash_reports.clear();
                 this.download_url_open = false;
                 // Upstream dialogs answer Escape with their first button (Cancel).
@@ -1379,6 +1511,11 @@ impl Render for MainView {
                 this.collection_ui.changelog = None;
                 if this.collection_ui.removal.take().is_some() {
                     this.engine.cancel_collection_removal();
+                }
+                // "Later" and "Cancel"; the question whether to switch profiles waits for an answer.
+                use crate::pages::collection_dialogs::QueryStep;
+                if this.collection_query.as_ref().is_some_and(|q| matches!(q.step, QueryStep::Choose | QueryStep::VersionMismatch { .. })) {
+                    this.collection_query = None;
                 }
                 this.load_order_confirm = None;
                 this.load_order_editing = None;
@@ -1421,6 +1558,7 @@ impl Render for MainView {
                                             .rounded(px(8.))
                                             .overflow_hidden()
                                             .bg(p.surface_low)
+                                            .nav_start()
                                             .child(content),
                                     ),
                             ),
@@ -1459,6 +1597,10 @@ impl Render for MainView {
             // Last: an install is waiting on it, whatever else is open.
             .when(has_installer_dialog, |d| d.child(self.render_installer_dialog(cx)))
             .when(has_install_question, |d| d.child(self.render_install_question(window, cx)))
+            // Over everything: any dialog may have asked for a file.
+            .when(self.file_picker.is_some(), |d| d.child(self.render_file_picker(cx)))
+            .when(nav::active(), |d| d.child(self.render_hints()))
+            .child(nav::highlight())
     }
 }
 

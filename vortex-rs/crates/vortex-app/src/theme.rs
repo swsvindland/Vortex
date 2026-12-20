@@ -158,7 +158,8 @@ pub fn apply(cx: &mut App) {
         t.link_hover = p.primary_hover;
         t.popover = p.surface_mid;
         t.popover_foreground = p.text_strong;
-        t.accent = p.surface_mid;
+        // On popovers too, where the surface colour would not be seen.
+        t.accent = p.tint_mid;
         t.accent_foreground = p.text_strong;
         t.list_hover = p.tint_low;
         t.list_active = p.tint_mid;

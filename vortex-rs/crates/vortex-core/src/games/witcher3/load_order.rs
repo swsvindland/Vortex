@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 
 use super::{LOCKED_PREFIX, MOD_TYPE_MENU_MOD_DOCUMENTS, MOD_TYPE_MOD_LIMIT_PATCHER, UNI_PATCH, documents_dir};
 use crate::load_order::{ActionInput, ActionOutcome, LoadOrderAction, LoadOrderContext, LoadOrderEntry, LoadOrderProvider, Locked};
@@ -218,12 +218,8 @@ pub struct W3LoadOrder {
 }
 
 impl W3LoadOrder {
-    fn settings_path(&self) -> Result<PathBuf> {
-        self.docs
-            .clone()
-            .or_else(documents_dir)
-            .map(|d| d.join(LOAD_ORDER_FILENAME))
-            .ok_or_else(|| anyhow!("The Documents folder could not be found"))
+    fn settings_path(&self, game_dir: &Path) -> PathBuf {
+        self.docs.clone().unwrap_or_else(|| documents_dir(game_dir)).join(LOAD_ORDER_FILENAME)
     }
 }
 
@@ -246,7 +242,7 @@ impl LoadOrderProvider for W3LoadOrder {
     /// `deserializeLoadOrder`: every mod folder, in mods.settings' order (or
     /// the profile's when there is no file yet), new folders at the bottom.
     fn deserialize(&self, ctx: &LoadOrderContext) -> Result<Vec<LoadOrderEntry>> {
-        let settings = read(&self.settings_path()?)?;
+        let settings = read(&self.settings_path(ctx.game_dir))?;
         let stored = ctx.stored.unwrap_or_default();
         let base: Vec<String> = match &settings {
             Some(sections) => settings_order(sections),
@@ -283,7 +279,7 @@ impl LoadOrderProvider for W3LoadOrder {
     /// `setINIStruct`: mods.settings rewritten with every mod folder, in
     /// this order.
     fn serialize(&self, ctx: &LoadOrderContext, order: &[LoadOrderEntry], _prev: &[LoadOrderEntry]) -> Result<()> {
-        let path = self.settings_path()?;
+        let path = self.settings_path(ctx.game_dir);
         let settings = read(&path)?;
         let mods = gather(ctx, settings.as_deref());
         let locked = locked_names(&mods);

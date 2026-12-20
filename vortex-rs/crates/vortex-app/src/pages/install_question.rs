@@ -9,7 +9,6 @@
 //! clicks the last button (upstream's default).
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,6 +17,7 @@ use vortex_core::install::{Question, QuestionInput, QuestionKind};
 use vortex_core::installer_dialog::InstallQuestion;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::theme::palette;
 use crate::widgets::icon;
@@ -55,7 +55,7 @@ impl MainView {
             .into_iter()
             .enumerate()
             .map(|(i, label)| {
-                Button::new(SharedString::from(format!("install-question-{i}")))
+                nav::button(SharedString::from(format!("install-question-{i}")))
                     .label(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.answer_install_question(i, window, cx);
@@ -92,7 +92,7 @@ impl MainView {
                     .id("install-question-body")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .px_6()
                     .pb_4()
                     .flex()
@@ -108,7 +108,7 @@ impl MainView {
                                 .flex_col()
                                 .gap_1()
                                 .child(label)
-                                .child(Input::new(&self.install_question_input).mask_toggle()),
+                                .child(nav::text_field(Input::new(&self.install_question_input).mask_toggle())),
                         )
                     })
                     .when_some(message, |d, message| {
@@ -116,7 +116,7 @@ impl MainView {
                             div()
                                 .id("install-question-message")
                                 .max_h(px(200.))
-                                .overflow_y_scroll()
+                                .overflow_y_scroll().nav_scroll()
                                 .p_2()
                                 .rounded(px(4.))
                                 .bg(p.panel_dark)

@@ -22,6 +22,7 @@ use vortex_core::games::gamebryo::plugins::PluginRow;
 
 use crate::app::{MainView, Page};
 use crate::i18n::t;
+use crate::nav::{self, Nav as _};
 use crate::pages::page_header;
 use crate::theme::palette;
 use crate::widgets::{empty_state, icon, icon_button, label_value, pill, section_title, status_chip, th};
@@ -141,10 +142,12 @@ impl MainView {
             let game_sorts = self.engine.game().and_then(|g| g.loot()).is_none_or(|lg| lg.autosort);
             (s.plugins.clone(), s.plugins_error.clone(), s.sorting_plugins, s.settings.plugins_auto_sort.then_some(game_sorts))
         };
-        let tool = |id: &'static str, ic: &'static str, label: &'static str| Button::new(id).ghost().small().icon(icon(ic)).label(label);
+        let tool = |id: &'static str, ic: &'static str, label: &'static str| nav::button(id).ghost().small().icon(icon(ic)).label(label);
         let actions = div()
             .flex()
             .flex_row()
+            .flex_wrap()
+            .justify_end()
             .gap_1()
             .child(
                 tool("sort-plugins", "arrow-down-up", if sorting { "Sorting…" } else { "Sort now" })
@@ -232,7 +235,7 @@ impl MainView {
                         .cursor_pointer()
                         .child(format!("Mod: {m}"))
                         .child(icon("x").with_size(px(12.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.plugins_ui.filter_mod = None;
                             cx.notify();
                         })),
@@ -259,9 +262,9 @@ impl MainView {
 
         let count = rows.len();
         self.plugin_rows = rows;
-        let list = uniform_list("plugins-list", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_plugin_rows(range, cx)))
+        let list = nav::list(uniform_list("plugins-list", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_plugin_rows(range, cx)))
             .track_scroll(&self.plugins_scroll)
-            .size_full();
+            .size_full());
         let details = self.plugins_ui.selected.clone().and_then(|name| self.render_plugin_details(&name, cx));
 
         div()
@@ -302,7 +305,7 @@ impl MainView {
             } else {
                 // A ghosted plugin's toggle unghosts and enables it (upstream).
                 let chip = if ghost { ghost_chip() } else { status_chip(enabled) };
-                div().w(px(104.)).flex_none().child(chip.id(("plugin-toggle", ix)).cursor_pointer().hover(|s| s.opacity(0.85)).on_click(
+                div().w(px(104.)).flex_none().child(chip.id(("plugin-toggle", ix)).cursor_pointer().hover(|s| s.opacity(0.85)).nav().on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.engine.set_plugins_enabled(vec![toggle_name.clone()], ghost || !enabled);
@@ -347,7 +350,7 @@ impl MainView {
                 .text_color(if custom { p.text_strong } else { p.text_moderate })
                 .hover(|s| s.text_color(p.text_strong))
                 .child(if custom { format!("{group} *") } else { group })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.engine.refresh_loot_lists();
                     this.plugins_ui.dialog = Some(PluginDialog::PickGroup(group_name.clone()));
@@ -371,7 +374,7 @@ impl MainView {
                     .when(is_selected, |d| d.bg(p.tint_mid))
                     .hover(|s| s.bg(p.tint_low))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.plugins_ui.selected = Some(select_name.clone());
                         cx.notify();
                     }))
@@ -414,7 +417,7 @@ impl MainView {
         // Upstream's plugin actions: "Enable", "Disable" and "Ghost" (which
         // the game's own plugins don't have).
         if !row.native {
-            let action = |id: &'static str, ic: &'static str, label: &str| Button::new(id).small().ghost().icon(icon(ic)).label(t(label));
+            let action = |id: &'static str, ic: &'static str, label: &str| nav::button(id).small().ghost().icon(icon(ic)).label(t(label));
             let (on, off, ghost, is_ghost) = (name.to_string(), name.to_string(), name.to_string(), row.ghost);
             body = body.child(
                 div()
@@ -453,13 +456,13 @@ impl MainView {
                     .flex()
                     .flex_row()
                     .gap_1()
-                    .child(Button::new("plugin-up").small().ghost().icon(icon("arrow-up")).label(t("Move up")).on_click(cx.listener(
+                    .child(nav::button("plugin-up").small().ghost().icon(icon("arrow-up")).label(t("Move up")).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             this.engine.move_plugin(up.clone(), -1);
                             cx.notify();
                         },
                     )))
-                    .child(Button::new("plugin-down").small().ghost().icon(icon("arrow-down")).label(t("Move down")).on_click(
+                    .child(nav::button("plugin-down").small().ghost().icon(icon("arrow-down")).label(t("Move down")).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.move_plugin(down.clone(), 1);
                             cx.notify();
@@ -495,7 +498,7 @@ impl MainView {
                         .text_color(p.info_strong)
                         .cursor_pointer()
                         .child("Read about mod cleaning")
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(CLEANING_GUIDE_LINK))),
+                        .nav().on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(CLEANING_GUIDE_LINK))),
                 );
             }
         }
@@ -535,12 +538,12 @@ impl MainView {
                         .border_b_1()
                         .border_color(p.stroke_weak)
                         .child(div().flex_1().min_w_0().text_size(px(14.)).font_weight(FontWeight::MEDIUM).truncate().child(name.to_string()))
-                        .child(icon_button("close-plugin-details", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(icon_button("close-plugin-details", "x", 24.).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.plugins_ui.selected = None;
                             cx.notify();
                         }))),
                 )
-                .child(div().id("plugin-details-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                .child(div().id("plugin-details-body").flex_1().min_h_0().overflow_y_scroll().nav_scroll().child(body))
                 .into_any_element(),
         )
     }
@@ -616,7 +619,7 @@ impl MainView {
         }
         let fixes = cycle.fixes.clone();
         let checks = fixes.iter().enumerate().map(|(i, fix)| {
-            Checkbox::new(SharedString::from(format!("cycle-fix-{i}")))
+            nav::control(Checkbox::new(SharedString::from(format!("cycle-fix-{i}")))
                 .label(fix.label())
                 .checked(self.plugins_ui.cycle_checked.get(i).copied().unwrap_or(false))
                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
@@ -624,23 +627,23 @@ impl MainView {
                         *c = *checked;
                     }
                     cx.notify();
-                }))
+                })))
         });
         let has_fixes = !fixes.is_empty();
         Some(
             dialog("cycle-dialog", 640., "Cyclic interaction")
                 .child(div().text_size(px(13.)).text_color(p.text_moderate).child(loot::CYCLE_INTRO))
-                .child(div().id("cycle-chain").max_h(px(320.)).overflow_y_scroll().child(chain))
+                .child(div().id("cycle-chain").max_h(px(320.)).overflow_y_scroll().nav_scroll().child(chain))
                 .child(div().flex().flex_col().gap_2().text_size(px(13.)).children(checks))
                 .child(
                     footer()
-                        .child(Button::new("cycle-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cycle-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.plugins_ui.dialog = None;
                             this.engine.close_cycle();
                             cx.notify();
                         })))
                         .when(has_fixes, |d| {
-                            d.child(Button::new("cycle-apply").primary().label("Apply Selected").on_click(cx.listener(
+                            d.child(nav::button("cycle-apply").primary().label("Apply Selected").on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     let chosen: Vec<CycleFix> = fixes
                                         .iter()
@@ -660,7 +663,7 @@ impl MainView {
     }
 
     fn picker_button(&self, id: &'static str, value: Option<String>, placeholder: &'static str, target: PickTarget, cx: &mut Context<Self>) -> Button {
-        Button::new(id).outline().small().label(value.unwrap_or_else(|| placeholder.into())).on_click(cx.listener(
+        nav::button(id).outline().small().label(value.unwrap_or_else(|| placeholder.into())).on_click(cx.listener(
             move |this, _: &ClickEvent, _, cx| {
                 this.plugins_ui.dialog = Some(PluginDialog::Pick(target));
                 cx.notify();
@@ -672,7 +675,7 @@ impl MainView {
     fn render_rules_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette();
         let rules = self.engine.snapshot().loot_lists.as_ref().map(|l| l.rules.clone());
-        let mut list = div().id("rules-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().text_size(px(12.));
+        let mut list = div().id("rules-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().nav_scroll().text_size(px(12.));
         match &rules {
             None => list = list.child(div().text_color(p.text_subdued).child("Reading the rules…")),
             Some(r) if r.is_empty() => list = list.child(div().text_color(p.text_subdued).child("No custom rules")),
@@ -688,7 +691,7 @@ impl MainView {
                             .py_1()
                             .border_b_1()
                             .border_color(p.stroke_weak)
-                            .child(icon_button(("remove-rule", i), "x", 20.).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .child(icon_button(("remove-rule", i), "x", 20.).nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.engine.remove_plugin_rule(remove.clone());
                                 cx.notify();
                             })))
@@ -704,7 +707,7 @@ impl MainView {
         let (plugin, reference) = (ui.rule_plugin.clone(), ui.rule_reference.clone());
         let can_add = plugin.is_some() && reference.is_some() && plugin != reference;
         let kinds = div().flex().flex_row().gap_1().children(RuleKind::ALL.iter().enumerate().map(|(i, k)| {
-            let b = Button::new(("rule-kind", i)).small().label(k.label());
+            let b = nav::button(("rule-kind", i)).small().label(k.label());
             let b = if *k == kind { b.primary() } else { b.ghost() };
             b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.plugins_ui.rule_kind = i;
@@ -731,14 +734,14 @@ impl MainView {
                     .gap_2()
                     .items_center()
                     .child(self.picker_button("rule-reference", reference.clone(), "Select Plugin...", PickTarget::RuleReference, cx))
-                    .child(Button::new("rule-swap").ghost().small().icon(icon("arrow-left-right")).label("Swap").on_click(cx.listener(
+                    .child(nav::button("rule-swap").ghost().small().icon(icon("arrow-left-right")).label("Swap").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             let ui = &mut this.plugins_ui;
                             std::mem::swap(&mut ui.rule_plugin, &mut ui.rule_reference);
                             cx.notify();
                         },
                     )))
-                    .child(Button::new("rule-add").primary().small().label("Add").disabled(!can_add).on_click(cx.listener(
+                    .child(nav::button("rule-add").primary().small().label("Add").disabled(!can_add).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             if let (Some(plugin), Some(reference)) = (plugin.clone(), reference.clone()) {
                                 this.engine.add_plugin_rule(UserRule { plugin, kind, reference });
@@ -752,7 +755,7 @@ impl MainView {
             dialog("rules-dialog", 720., "Set Rules")
                 .child(list)
                 .child(add_controls)
-                .child(footer().child(Button::new("rules-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(footer().child(nav::button("rules-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.plugins_ui.dialog = None;
                     cx.notify();
                 }))))
@@ -764,7 +767,7 @@ impl MainView {
     fn render_groups_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette();
         let groups = self.engine.snapshot().loot_lists.as_ref().map(|l| l.groups.clone());
-        let mut list = div().id("groups-list").flex().flex_col().max_h(px(380.)).overflow_y_scroll().text_size(px(12.));
+        let mut list = div().id("groups-list").flex().flex_col().max_h(px(380.)).overflow_y_scroll().nav_scroll().text_size(px(12.));
         match &groups {
             None => list = list.child(div().text_color(p.text_subdued).child("Reading the groups…")),
             Some(groups) => {
@@ -784,7 +787,7 @@ impl MainView {
                                 .bg(if mine { p.tint_mid } else { p.surface_mid })
                                 .child(a.clone())
                                 .when(mine, |d| {
-                                    d.child(icon_button(SharedString::from(format!("group-rule-{i}-{j}")), "x", 16.).on_click(cx.listener(
+                                    d.child(icon_button(SharedString::from(format!("group-rule-{i}-{j}")), "x", 16.).nav().on_click(cx.listener(
                                         move |this, _: &ClickEvent, _, cx| {
                                             this.engine.remove_group_rule(group.clone(), rule.clone());
                                             cx.notify();
@@ -817,7 +820,7 @@ impl MainView {
                             .child(div().w(px(70.)).flex_none().text_color(p.text_subdued).child(if g.after.is_empty() { "" } else { "loads after" }))
                             .child(div().flex_1().min_w_0().child(after))
                             .when(g.custom, |d| {
-                                d.child(icon_button(("remove-group", i), "trash", 20.).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                d.child(icon_button(("remove-group", i), "trash", 20.).nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.engine.remove_plugin_group(remove.clone());
                                     cx.notify();
                                 })))
@@ -839,7 +842,7 @@ impl MainView {
             .child(self.picker_button("group-from", from.clone(), "Select Group...", PickTarget::GroupFrom, cx))
             .child(div().text_color(p.text_subdued).child("loads after"))
             .child(self.picker_button("group-after", after.clone(), "Select Group...", PickTarget::GroupAfter, cx))
-            .child(Button::new("group-rule-add").primary().small().label("Add").disabled(!can_add).on_click(cx.listener(
+            .child(nav::button("group-rule-add").primary().small().label("Add").disabled(!can_add).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     if let (Some(group), Some(after)) = (from.clone(), after.clone()) {
                         this.engine.add_group_rule(group, after);
@@ -850,8 +853,8 @@ impl MainView {
             )));
         let new_group = input.map(|input| {
             let read = input.clone();
-            div().flex().flex_row().gap_2().items_center().child(div().w(px(260.)).child(Input::new(&input))).child(
-                Button::new("group-add").small().ghost().icon(icon("plus")).label("Add Group").on_click(cx.listener(
+            div().flex().flex_row().gap_2().items_center().child(div().w(px(260.)).child(nav::text_field(Input::new(&input)))).child(
+                nav::button("group-add").small().ghost().icon(icon("plus")).label("Add Group").on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         let name = read.read(cx).value().trim().to_string();
                         if !name.is_empty() {
@@ -868,7 +871,7 @@ impl MainView {
                 .child(list)
                 .child(rule_row)
                 .children(new_group)
-                .child(footer().child(Button::new("groups-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(footer().child(nav::button("groups-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.plugins_ui.dialog = None;
                     cx.notify();
                 }))))
@@ -886,11 +889,11 @@ impl MainView {
             ))
             .child(
                 footer()
-                    .child(Button::new("plugin-list-revert").ghost().label("Revert").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("plugin-list-revert").ghost().label("Revert").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.engine.revert_plugin_list();
                         cx.notify();
                     })))
-                    .child(Button::new("plugin-list-keep").primary().label("Keep").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("plugin-list-keep").primary().label("Keep").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.engine.keep_plugin_list();
                         cx.notify();
                     }))),
@@ -910,11 +913,11 @@ impl MainView {
                 .child(div().text_size(px(13.)).text_color(p.text_moderate).child("This cannot be undone."))
                 .child(
                     footer()
-                        .child(Button::new("reset-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("reset-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.plugins_ui.dialog = None;
                             cx.notify();
                         })))
-                        .child(Button::new("reset-confirm").danger().label("Reset").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("reset-confirm").danger().label("Reset").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.plugins_ui.dialog = None;
                             this.engine.reset_plugin_rules();
                             cx.notify();
@@ -926,7 +929,7 @@ impl MainView {
 
     fn option_list(&self, id: &'static str, options: Vec<String>, pick: impl Fn(&mut MainView, String) + Clone + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette();
-        div().id(id).flex().flex_col().max_h(px(420.)).overflow_y_scroll().text_size(px(12.)).children(options.into_iter().enumerate().map(
+        div().id(id).flex().flex_col().max_h(px(420.)).overflow_y_scroll().nav_scroll().text_size(px(12.)).children(options.into_iter().enumerate().map(
             |(i, o)| {
                 let pick = pick.clone();
                 let value = o.clone();
@@ -939,7 +942,7 @@ impl MainView {
                     .text_color(p.text_strong)
                     .hover(|s| s.bg(p.tint_low))
                     .child(o)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         pick(this, value.clone());
                         cx.notify();
                     }))
@@ -967,14 +970,14 @@ impl MainView {
                 .child(list)
                 .child(
                     footer()
-                        .child(Button::new("group-reset").ghost().label("Use the masterlist's group").on_click(cx.listener(
+                        .child(nav::button("group-reset").ghost().label("Use the masterlist's group").on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.engine.set_plugin_group(reset.clone(), None);
                                 this.plugins_ui.dialog = None;
                                 cx.notify();
                             },
                         )))
-                        .child(Button::new("group-picker-close").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("group-picker-close").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.plugins_ui.dialog = None;
                             cx.notify();
                         }))),
@@ -1019,7 +1022,7 @@ impl MainView {
         Some(
             dialog("picker", 420., title)
                 .child(list)
-                .child(footer().child(Button::new("picker-cancel").ghost().label("Cancel").on_click(cx.listener(
+                .child(footer().child(nav::button("picker-cancel").ghost().label("Cancel").on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.plugins_ui.dialog = Some(back.clone());
                         cx.notify();

@@ -219,8 +219,8 @@ pub struct Bg3LoadOrder {
 }
 
 impl Bg3LoadOrder {
-    fn dirs(&self) -> Bg3Dirs {
-        Bg3Dirs { local: self.local.clone().unwrap_or_else(super::local_dir) }
+    fn dirs(&self, game_dir: &Path) -> Bg3Dirs {
+        Bg3Dirs { local: self.local.clone().unwrap_or_else(|| super::local_dir(game_dir)) }
     }
 }
 
@@ -233,7 +233,7 @@ impl LoadOrderProvider for Bg3LoadOrder {
     }
 
     fn deserialize(&self, ctx: &LoadOrderContext) -> Result<Vec<LoadOrderEntry>> {
-        let dirs = self.dirs();
+        let dirs = self.dirs(ctx.game_dir);
         let paks = read_paks(&dirs.mods(), ctx);
         Ok(order_from(&paks, ctx.stored.unwrap_or_default()))
     }
@@ -241,7 +241,7 @@ impl LoadOrderProvider for Bg3LoadOrder {
     /// The profile's order is stored by the engine; the game gets it at once
     /// (upstream's "Auto export load order", on by default).
     fn serialize(&self, ctx: &LoadOrderContext, order: &[LoadOrderEntry], _prev: &[LoadOrderEntry]) -> Result<()> {
-        let dirs = self.dirs();
+        let dirs = self.dirs(ctx.game_dir);
         let target = dirs.mod_settings();
         export(order, format_for(ctx.game_dir), &target, &target)
             .context("Failed to write load order. Please run the game at least once and create a profile in-game")
@@ -277,7 +277,7 @@ impl LoadOrderProvider for Bg3LoadOrder {
     }
 
     fn run_action(&self, ctx: &LoadOrderContext, id: &str, order: &[LoadOrderEntry], path: Option<&Path>) -> Result<ActionOutcome> {
-        let dirs = self.dirs();
+        let dirs = self.dirs(ctx.game_dir);
         let format = format_for(ctx.game_dir);
         let game_file = dirs.mod_settings();
         let mut outcome = ActionOutcome::default();

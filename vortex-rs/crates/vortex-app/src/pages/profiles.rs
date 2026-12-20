@@ -1,6 +1,6 @@
 //! Profiles: the game's profiles, switching, and the new/rename dialog.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -9,6 +9,7 @@ use gpui_kit::*;
 use vortex_core::engine::Level;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::fmt::ago;
 use crate::i18n::t;
 use crate::pages::{page_body, page_header};
@@ -124,7 +125,7 @@ impl MainView {
                 "users",
                 "Profiles",
                 "Each profile has its own enabled mods and load order. Mods are installed once and shared, so switching is quick.",
-                Button::new("profile-new").primary().small().icon(icon("plus")).label("New profile").on_click(cx.listener(
+                nav::button("profile-new").primary().small().icon(icon("plus")).label("New profile").on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| this.open_profile_dialog(ProfileDialog::Create { copy_from: None }, window, cx),
                 )),
             ))
@@ -163,7 +164,7 @@ impl MainView {
             .when(!row.active, |d| {
                 let id = id.clone();
                 d.child(
-                    Button::new(SharedString::from(format!("profile-switch-{id}")))
+                    nav::button(SharedString::from(format!("profile-switch-{id}")))
                         .primary()
                         .small()
                         .label("Switch to")
@@ -176,7 +177,7 @@ impl MainView {
             })
             .child({
                 let id = id.clone();
-                Button::new(SharedString::from(format!("profile-copy-{id}")))
+                nav::button(SharedString::from(format!("profile-copy-{id}")))
                     .ghost()
                     .small()
                     .icon(icon("copy"))
@@ -187,7 +188,7 @@ impl MainView {
             })
             .child({
                 let id = id.clone();
-                Button::new(SharedString::from(format!("profile-rename-{id}")))
+                nav::button(SharedString::from(format!("profile-rename-{id}")))
                     .ghost()
                     .small()
                     .icon(icon("pencil"))
@@ -201,7 +202,7 @@ impl MainView {
             .when(row.open_saves, |d| {
                 let id = id.clone();
                 d.child(
-                    Button::new(SharedString::from(format!("profile-saves-{id}")))
+                    nav::button(SharedString::from(format!("profile-saves-{id}")))
                         .ghost()
                         .small()
                         .icon(icon("folder-open"))
@@ -216,7 +217,7 @@ impl MainView {
             .when(!row.active, |d| {
                 let id = id.clone();
                 d.child(
-                    Button::new(SharedString::from(format!("profile-delete-{id}")))
+                    nav::button(SharedString::from(format!("profile-delete-{id}")))
                         .ghost()
                         .small()
                         .icon(icon("trash"))
@@ -286,7 +287,7 @@ impl MainView {
                                 .pt_1()
                                 .text_size(px(12.))
                                 .child(
-                                    Checkbox::new(SharedString::from(format!("profile-settings-{}", row.id)))
+                                    nav::control(Checkbox::new(SharedString::from(format!("profile-settings-{}", row.id)))
                                         .label("Game Settings")
                                         .tooltip("This profile has its own game settings")
                                         .checked(settings)
@@ -295,10 +296,10 @@ impl MainView {
                                                 this.engine.notify(Level::Error, format!("{e:#}"));
                                             }
                                             cx.notify();
-                                        })),
+                                        }))),
                                 )
                                 .when(row.saves_feature, |d| d.child(
-                                    Checkbox::new(SharedString::from(format!("profile-saves-{}", row.id)))
+                                    nav::control(Checkbox::new(SharedString::from(format!("profile-saves-{}", row.id)))
                                         .label("Save Games")
                                         .tooltip("This profile has its own save games")
                                         .checked(saves)
@@ -307,7 +308,7 @@ impl MainView {
                                                 this.engine.notify(Level::Error, format!("{e:#}"));
                                             }
                                             cx.notify();
-                                        })),
+                                        }))),
                                 )),
                         )
                     })
@@ -316,7 +317,7 @@ impl MainView {
                         let id = row.id.clone();
                         d.child(
                             div().flex().flex_row().pt_1().text_size(px(12.)).child(
-                                Checkbox::new(SharedString::from(format!("profile-loot-rules-{}", row.id)))
+                                nav::control(Checkbox::new(SharedString::from(format!("profile-loot-rules-{}", row.id)))
                                     .label("LOOT Rules")
                                     .tooltip("This profile has its own plugin rules and groups")
                                     .checked(on)
@@ -325,7 +326,7 @@ impl MainView {
                                             this.engine.notify(Level::Error, format!("{e:#}"));
                                         }
                                         cx.notify();
-                                    })),
+                                    }))),
                             ),
                         )
                     }),
@@ -364,6 +365,7 @@ impl MainView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.8))
+            .nav_layer()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.profile_dialog = None;
                 cx.notify();
@@ -384,16 +386,16 @@ impl MainView {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(title))
                     .when(!text.is_empty(), |d| d.child(div().text_size(px(14.)).text_color(p.text_subdued).child(text)))
-                    .child(Input::new(&self.profile_name))
+                    .child(nav::text_field(Input::new(&self.profile_name)))
                     .when(is_plain_new, |d| {
                         d.child(
-                            Checkbox::new("profile-copy-active")
+                            nav::control(Checkbox::new("profile-copy-active")
                                 .label("Start with the mods enabled in the active profile")
                                 .checked(self.profile_copy_active)
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     this.profile_copy_active = *checked;
                                     cx.notify();
-                                })),
+                                }))),
                         )
                     })
                     .child(
@@ -402,12 +404,12 @@ impl MainView {
                             .flex_row()
                             .justify_end()
                             .gap_2()
-                            .child(Button::new("profile-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("profile-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.profile_dialog = None;
                                 cx.notify();
                             })))
                             .child(
-                                Button::new("profile-save")
+                                nav::button("profile-save")
                                     .primary()
                                     .label(confirm)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_profile_dialog(cx))),
@@ -434,6 +436,7 @@ impl MainView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.8))
+            .nav_layer()
             .child(
                 div()
                     .id("saves-dialog")
@@ -460,7 +463,7 @@ impl MainView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("saves-open")
+                                nav::button("saves-open")
                                     .ghost()
                                     .small()
                                     .icon(icon("folder-open"))
@@ -468,10 +471,10 @@ impl MainView {
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&open, cx))),
                             )
                             .child(div().flex_1())
-                            .child(Button::new("saves-cancel").ghost().label("Cancel").on_click(cx.listener(
+                            .child(nav::button("saves-cancel").ghost().label("Cancel").on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| close(this, cx),
                             )))
-                            .child(Button::new("saves-remove").danger().label("Remove").on_click(cx.listener(
+                            .child(nav::button("saves-remove").danger().label("Remove").on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     if let Err(e) = this.engine.remove_profile_saves(&dir) {
                                         this.engine.notify(Level::Error, format!("{e:#}"));

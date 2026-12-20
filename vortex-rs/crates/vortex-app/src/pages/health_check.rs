@@ -2,7 +2,7 @@
 //! suggestions for mods that installed Nexus Mods mods list as
 //! requirements and that aren't installed.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -10,6 +10,7 @@ use gpui_kit::*;
 use vortex_core::health_check::MissingRequirement;
 
 use crate::app::MainView;
+use crate::nav::{self, Nav as _};
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
 use crate::widgets::{empty_state, icon, panel, pill};
@@ -26,6 +27,8 @@ impl MainView {
         let actions = div()
             .flex()
             .flex_row()
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap_2()
             .child(pill("Beta", p.info_weak, p.text_strong))
@@ -33,7 +36,7 @@ impl MainView {
                 d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("Last updated: {}", crate::fmt::ago(t))))
             })
             .child(
-                Button::new("health-refresh")
+                nav::button("health-refresh")
                     .ghost()
                     .small()
                     .icon(icon("refresh-cw"))
@@ -41,7 +44,7 @@ impl MainView {
                     .loading(view.running)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.request_health_check(true))),
             )
-            .child(Button::new("health-settings").ghost().small().icon(icon("settings")).label("Settings").dropdown_menu(move |menu, _, _| {
+            .child(nav::button("health-settings").ghost().small().icon(icon("settings")).label("Settings").dropdown_menu(move |menu, _, _| {
                 let engine = engine.clone();
                 menu.item(PopupMenuItem::label("Health Check (Beta)")).item(
                     PopupMenuItem::new("Missing mod requirements suggestions").checked(enabled).on_click(move |_, _, _| {
@@ -58,7 +61,7 @@ impl MainView {
                 "Additional checks available",
                 "Health Check found no issues in the checks it could run. Log in to also check for missing Nexus Mods requirements.",
             )
-            .child(Button::new("health-login").primary().label("Log in to complete Health Check").on_click(cx.listener(
+            .child(nav::button("health-login").primary().label("Log in to complete Health Check").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.login_open = true;
                     cx.notify();
@@ -98,11 +101,11 @@ impl MainView {
             .flex()
             .flex_row()
             .gap_2()
-            .child(tab("health-tab-active", format!("Active ({})", active.len()), !hidden_tab).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(tab("health-tab-active", format!("Active ({})", active.len()), !hidden_tab).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.mods_ui.health_hidden_tab = false;
                 cx.notify();
             })))
-            .child(tab("health-tab-hidden", format!("Hidden ({})", hidden.len()), hidden_tab).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(tab("health-tab-hidden", format!("Hidden ({})", hidden.len()), hidden_tab).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.mods_ui.health_hidden_tab = true;
                 cx.notify();
             })));
@@ -123,7 +126,7 @@ impl MainView {
                     .child(div().text_size(px(12.)).text_color(p.text_subdued).child("Changes that may improve your loadout or add optional extras.")),
             )
             .when(!shown.is_empty(), |d| {
-                d.child(Button::new("health-hide-all").small().ghost().label(if hidden_tab { "Unhide all" } else { "Hide all" }).on_click(cx.listener(
+                d.child(nav::button("health-hide-all").small().ghost().label(if hidden_tab { "Unhide all" } else { "Hide all" }).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.engine.set_requirement_hidden(&all, !hidden_tab);
                         cx.notify();
@@ -132,7 +135,7 @@ impl MainView {
             })
             .when(premium && !hidden_tab && installable.len() > 1, |d| {
                 let n = installable.len();
-                d.child(Button::new("health-install-all").small().primary().label(format!("1-click install all ({n})")).on_click(cx.listener(
+                d.child(nav::button("health-install-all").small().primary().label(format!("1-click install all ({n})")).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, _| {
                         for r in &installable {
                             this.engine.install_requirement(r);
@@ -187,7 +190,7 @@ impl MainView {
                             .text_color(p.info)
                             .cursor_pointer()
                             .child(r.required_by_name.clone())
-                            .on_click(move |_, _, cx| cx.open_url(&by_url)),
+                            .nav().on_click(move |_, _, cx| cx.open_url(&by_url)),
                     ),
             )
             .child(div().text_size(px(12.)).text_color(p.text_moderate).child(match &r.notes {
@@ -202,7 +205,7 @@ impl MainView {
                     .gap_1()
                     .text_size(px(12.))
                     .child("Missing mod:")
-                    .child(div().id(("health-mod", k)).text_color(p.info).cursor_pointer().child(r.mod_name.clone()).on_click(move |_, _, cx| cx.open_url(&mod_url)))
+                    .child(div().id(("health-mod", k)).text_color(p.info).cursor_pointer().child(r.mod_name.clone()).nav().on_click(move |_, _, cx| cx.open_url(&mod_url)))
                     .child(div().text_color(p.text_subdued).child(format!("· {file}"))),
             )
             .child(
@@ -212,14 +215,14 @@ impl MainView {
                     .gap_2()
                     .when(!hidden, |d| {
                         d.child(
-                            Button::new(("health-install", k))
+                            nav::button(("health-install", k))
                                 .small()
                                 .primary()
                                 .label(if premium { "1-click install" } else { "Install via mod page" })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, _| this.engine.install_requirement(&install))),
                         )
                     })
-                    .child(Button::new(("health-hide", k)).small().ghost().label(if hidden { "Unhide" } else { "Hide" }).on_click(cx.listener(
+                    .child(nav::button(("health-hide", k)).small().ghost().label(if hidden { "Unhide" } else { "Hide" }).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             this.engine.set_requirement_hidden(std::slice::from_ref(&hide), !hidden);
                             cx.notify();

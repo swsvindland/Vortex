@@ -79,7 +79,11 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+        // Steam's links go to Steam itself: no desktop has to know them (Gaming Mode).
+        let program = if url.starts_with("steam://") { "steam" } else { "xdg-open" };
+        let mut command = std::process::Command::new(program);
+        crate::runtime::leave_steam(&mut command);
+        command.arg(url).spawn().map(|_| ())
     }
 }
 

@@ -26,8 +26,9 @@ use regex::{Regex, RegexBuilder};
 
 use crate::engine::Level;
 use crate::games::{DeployContext, GameSupport, ModType, PostDeploy, PurgeContext, ToolDef};
-use crate::gamestore::{GameInstall, Store, StoreIds};
+use crate::gamestore::{GameInstall, Store, StoreIds, has_required_files};
 use crate::install::{InstallContext, Installer, Instruction, Supported, paths};
+use crate::runtime::Runtime;
 
 /// Something to tell the user (a notification).
 pub type Notice = (Level, String);
@@ -41,6 +42,7 @@ pub type SetupFn = fn(&Path, &UserDirs) -> Result<Vec<Notice>>;
 /// The user's folders games keep mods and settings in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserDirs {
+    pub home: PathBuf,
     pub documents: PathBuf,
     /// `%APPDATA%` (Roaming).
     pub app_data: PathBuf,
@@ -54,11 +56,28 @@ pub struct UserDirs {
 }
 
 impl UserDirs {
-    /// The real folders, or the ones under `VORTEX_RS_USER_HOME` (a fake user
-    /// folder with `Documents` and `AppData\{Roaming,Local,LocalLow}`).
+    /// The folders the game in `game_dir` uses: a Windows game on Linux has
+    /// its own, in its Proton folder.
+    pub fn of(game_dir: &Path) -> Self {
+        let proton = match crate::runtime::of(game_dir) {
+            Runtime::Windows(game) => game.user_home(),
+            Runtime::Native => None,
+        };
+        Self::from_home(proton)
+    }
+
+    /// The user's own folders.
     pub fn current() -> Self {
-        let mut dirs = match std::env::var_os("VORTEX_RS_USER_HOME").filter(|v| !v.is_empty()) {
-            Some(home) => Self::under(Path::new(&home)),
+        Self::from_home(None)
+    }
+
+    /// The folders below `windows_home`, else the user's own. The ones under
+    /// `VORTEX_RS_USER_HOME` (a fake user folder with `Documents` and
+    /// `AppData\{Roaming,Local,LocalLow}`) come before both.
+    fn from_home(windows_home: Option<PathBuf>) -> Self {
+        let home = std::env::var_os("VORTEX_RS_USER_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or(windows_home);
+        let mut dirs = match home {
+            Some(home) => Self::under(&home),
             None => {
                 let home = dirs::home_dir().unwrap_or_default();
                 let local = dirs::data_local_dir().unwrap_or_else(|| home.join("AppData/Local"));
@@ -66,7 +85,9 @@ impl UserDirs {
                 UserDirs {
                     my_games: documents.join("My Games"),
                     documents,
-                    app_data: dirs::data_dir().unwrap_or_else(|| home.join("AppData/Roaming")),
+                    home: home.clone(),
+                    // `%APPDATA%`, and `~/.config` on Linux as upstream's `appData`.
+                    app_data: dirs::config_dir().unwrap_or_else(|| home.join("AppData/Roaming")),
                     local_low: local.parent().map(|p| p.join("LocalLow")).unwrap_or_else(|| home.join("AppData/LocalLow")),
                     local_app_data: local,
                 }
@@ -82,6 +103,7 @@ impl UserDirs {
     pub fn under(home: &Path) -> Self {
         let documents = home.join("Documents");
         UserDirs {
+            home: home.to_path_buf(),
             my_games: documents.join("My Games"),
             documents,
             app_data: home.join("AppData").join("Roaming"),
@@ -99,6 +121,8 @@ pub enum Base {
     AppData,
     LocalAppData,
     LocalLow,
+    /// The home folder (Linux builds).
+    Home,
 }
 
 /// A folder given relative to the game folder or to one of the user's folders.
@@ -126,8 +150,12 @@ impl Loc {
         Loc { base: Base::LocalLow, rel }
     }
 
+    pub const fn home(rel: &'static str) -> Self {
+        Loc { base: Base::Home, rel }
+    }
+
     pub fn resolve(&self, game_dir: &Path) -> PathBuf {
-        self.resolve_in(game_dir, &UserDirs::current())
+        self.resolve_in(game_dir, &UserDirs::of(game_dir))
     }
 
     pub fn resolve_in(&self, game_dir: &Path, dirs: &UserDirs) -> PathBuf {
@@ -140,34 +168,21 @@ impl Loc {
             Base::AppData => (dirs.app_data.as_path(), self.rel),
             Base::LocalAppData => (dirs.local_app_data.as_path(), self.rel),
             Base::LocalLow => (dirs.local_low.as_path(), self.rel),
+            Base::Home => (dirs.home.as_path(), self.rel),
         };
         join_rel(base, rel)
     }
 }
 
 /// `base` joined with a `/`-separated relative path, one component at a time
-/// (so the result has the platform's separators throughout).
+/// (so the result has the platform's separators throughout), spelled as on disk.
 pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
-    let mut out = base.to_path_buf();
-    for part in rel.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
-        out.push(part);
-    }
-    out
+    crate::spelling::on_disk(base, rel)
 }
 
-/// `Documents\<rel>` (for mod type targets).
-pub fn documents(rel: &str) -> PathBuf {
-    join_rel(&UserDirs::current().documents, rel)
-}
-
-/// `%APPDATA%\<rel>`.
-pub fn app_data(rel: &str) -> PathBuf {
-    join_rel(&UserDirs::current().app_data, rel)
-}
-
-/// `AppData\LocalLow\<rel>`.
-pub fn local_low(rel: &str) -> PathBuf {
-    join_rel(&UserDirs::current().local_low, rel)
+/// `Documents\<rel>` of the game in `game_dir` (for mod type targets).
+pub fn documents(game_dir: &Path, rel: &str) -> PathBuf {
+    join_rel(&UserDirs::of(game_dir).documents, rel)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,8 +259,25 @@ pub struct GameDef {
     /// Each mod's own folder for games that don't merge mods
     /// (`mergeMods`), from the mod type and the mod's id.
     pub subdir: Option<fn(&str, &str) -> Option<String>>,
+    /// The game's own Linux build, when upstream supports it.
+    pub linux: Option<LinuxBuild>,
     /// How much of the upstream extension is ported (for the docs and tests).
     pub support: Support,
+}
+
+/// What is different in a game's Linux build.
+#[derive(Debug, Clone, Copy)]
+pub struct LinuxBuild {
+    pub required_files: &'static [&'static str],
+    pub executable: &'static str,
+    /// Where mods go, when that is somewhere else.
+    pub mod_path: Option<Loc>,
+}
+
+impl LinuxBuild {
+    pub const fn new(executable: &'static str, required_files: &'static [&'static str]) -> Self {
+        LinuxBuild { required_files, executable, mod_path: None }
+    }
 }
 
 /// How much of a game's upstream extension the port covers.
@@ -293,6 +325,7 @@ impl GameDef {
         version: None,
         mod_dir: None,
         subdir: None,
+        linux: None,
         support: Support::Full,
     };
 }
@@ -306,9 +339,23 @@ pub fn all() -> Vec<Arc<dyn GameSupport>> {
 }
 
 impl GenericGame {
+    /// The Linux build, when that is what `game_dir` holds.
+    pub fn linux_build(&self, game_dir: &Path) -> Option<&'static LinuxBuild> {
+        let there = |exe: &&str| join_rel(game_dir, exe).is_file();
+        self.0.linux.as_ref().filter(|l| there(&l.executable) && !self.0.executables.iter().any(there))
+    }
+
+    /// Folders `setup` creates: the Linux build's mod folder instead of the table's.
+    fn folders(&self, game_dir: &Path) -> Vec<Loc> {
+        match self.linux_build(game_dir).and_then(|l| l.mod_path) {
+            Some(mods) => vec![mods],
+            None => self.0.ensure_dirs.to_vec(),
+        }
+    }
+
     /// `setup` with the user's folders given (tests use fake ones).
     pub fn setup_in(&self, game_dir: &Path, dirs: &UserDirs) -> Result<Vec<Notice>> {
-        for dir in self.0.ensure_dirs {
+        for dir in self.folders(game_dir) {
             let path = dir.resolve_in(game_dir, dirs);
             std::fs::create_dir_all(&path).map_err(|e| anyhow::anyhow!("creating {}: {e}", path.display()))?;
         }
@@ -339,10 +386,21 @@ impl GameSupport for GenericGame {
     fn required_files(&self) -> &'static [&'static str] {
         self.0.required_files
     }
+    fn is_installed_in(&self, dir: &Path) -> bool {
+        has_required_files(dir, self.0.required_files)
+            || cfg!(target_os = "linux") && self.0.linux.is_some_and(|l| has_required_files(dir, l.required_files))
+    }
+    fn files_to_search(&self) -> Vec<&'static str> {
+        let linux = self.0.linux.as_ref().filter(|_| cfg!(target_os = "linux")).map_or(&[][..], |l| l.required_files);
+        [self.0.required_files, linux].concat()
+    }
     fn executable(&self) -> &'static str {
         self.0.executables.first().copied().unwrap_or("")
     }
     fn executable_in(&self, game_dir: &Path) -> PathBuf {
+        if let Some(linux) = self.linux_build(game_dir) {
+            return join_rel(game_dir, linux.executable);
+        }
         let exes = self.0.executables;
         let exe = exes.iter().find(|e| join_rel(game_dir, e).is_file()).or(exes.first()).copied().unwrap_or("");
         join_rel(game_dir, exe)
@@ -354,8 +412,11 @@ impl GameSupport for GenericGame {
         }
     }
     fn mod_dir(&self, game_dir: &Path) -> PathBuf {
+        if let Some(mods) = self.linux_build(game_dir).and_then(|l| l.mod_path) {
+            return mods.resolve(game_dir);
+        }
         match self.0.mod_dir {
-            Some(f) => f(game_dir, &UserDirs::current()),
+            Some(f) => f(game_dir, &UserDirs::of(game_dir)),
             None => self.0.mod_path.resolve(game_dir),
         }
     }
@@ -415,7 +476,7 @@ impl GameSupport for GenericGame {
             .or_else(|| d.find.and_then(|f| f()).map(|path| GameInstall { path, store: Store::Manual }))
     }
     fn setup(&self, game_dir: &Path) -> Result<Vec<Notice>> {
-        self.setup_in(game_dir, &UserDirs::current())
+        self.setup_in(game_dir, &UserDirs::of(game_dir))
     }
     fn deploys(&self, mod_type: &str) -> bool {
         !self.0.undeployed.contains(&mod_type)

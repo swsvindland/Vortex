@@ -3,7 +3,6 @@
 //! and its revert button.
 
 use chrono::{DateTime, Utc};
-use gpui_kit::component::button::Button;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,6 +11,7 @@ use vortex_core::history::{HistoryEvent, Revertability, Text};
 
 use crate::app::MainView;
 use crate::i18n::{t, tr};
+use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim};
 use crate::theme::palette;
 
@@ -83,7 +83,7 @@ impl MainView {
             .child(div().flex_1().min_w_0().text_color(p.text_strong).child(text(&ev.event.describe())))
             .child(div().w(px(170.)).flex_none().when_some(ev.event.describe_revert(), |d, label| {
                 d.child(
-                    Button::new(SharedString::from(format!("history-revert-{id}")))
+                    nav::button(SharedString::from(format!("history-revert-{id}")))
                         .outline()
                         .small()
                         .w_full()
@@ -109,7 +109,7 @@ impl MainView {
                 div()
                     .id("history-list")
                     .max_h(px(520.))
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().nav_scroll()
                     .flex()
                     .flex_col()
                     .children(rows)
@@ -118,7 +118,7 @@ impl MainView {
             .child(div().p_2().rounded(px(4.)).bg(p.surface_low).text_size(px(12.)).text_color(p.text_moderate).child(t(
                 "Please note that this is not \"Undo\"! This screen allows you to revert specific actions but we make no promises that this actually returns Vortex or your game to the state before that action. Not every Action can be undone.",
             )))
-            .child(footer().child(Button::new("history-close").label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(footer().child(nav::button("history-close").label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.extras.history = None;
                 cx.notify();
             }))));

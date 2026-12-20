@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::games::{GameSupport, ToolDef};
+use crate::runtime::Runtime;
 
 /// What happens to Vortex RS when a tool starts (upstream `onStart`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +123,7 @@ fn view(id: &str, def: Option<&ToolDef>, entry: &ToolEntry, primary: Option<&str
         parameters: entry
             .parameters
             .clone()
-            .unwrap_or_else(|| def.map(|d| d.parameters.iter().map(|p| p.to_string()).collect()).unwrap_or_default()),
+            .unwrap_or_else(|| def.map(|d| own_parameters(d, entry).iter().map(|p| p.to_string()).collect()).unwrap_or_default()),
         working_directory: entry.working_directory.clone(),
         environment: entry.environment.clone(),
         custom: entry.custom,
@@ -131,6 +133,14 @@ fn view(id: &str, def: Option<&ToolDef>, entry: &ToolEntry, primary: Option<&str
         on_start: entry.on_start,
         primary: primary == Some(id),
         running: false,
+    }
+}
+
+/// The tool's own arguments: those of the program that was found.
+fn own_parameters(def: &ToolDef, entry: &ToolEntry) -> &'static [&'static str] {
+    match def.linux {
+        Some((program, parameters)) if entry.path.as_ref().is_some_and(|p| p.ends_with(program)) => parameters,
+        _ => def.parameters,
     }
 }
 
@@ -217,7 +227,10 @@ pub fn discover(game: &dyn GameSupport, game_dir: &Path, entries: &GameTools) ->
 
 /// The tool's executable if all its required files are under `root`.
 fn tool_at(def: &ToolDef, root: &Path) -> Option<PathBuf> {
-    let under = |rel: &str| rel.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+    let under = |rel: &str| crate::spelling::on_disk(root, rel);
+    if let Some(program) = def.linux.filter(|_| cfg!(target_os = "linux")).map(|(program, _)| under(program)).filter(|p| p.is_file()) {
+        return Some(program);
+    }
     if !def.required_files.iter().all(|f| under(f).exists()) {
         return None;
     }
@@ -247,7 +260,7 @@ impl Launch {
     }
 
     pub fn command(&self) -> std::process::Command {
-        let mut command = if self.shell {
+        let mut command = if self.shell && cfg!(windows) {
             // Upstream's `shell: true`: the command line goes through cmd.exe.
             let mut c = std::process::Command::new("cmd");
             c.arg("/C").arg(&self.exe);
@@ -257,6 +270,37 @@ impl Launch {
         };
         command.args(&self.args).current_dir(&self.cwd).envs(&self.env);
         command
+    }
+}
+
+/// The command that starts a tool of the game in `game_dir`, and the program
+/// to watch for: a script with its interpreter, a Windows program on Linux in
+/// the game's Proton.
+pub fn command(launch: &Launch, game_dir: &Path) -> Result<(std::process::Command, PathBuf)> {
+    if !cfg!(windows)
+        && let Some((program, args)) = windows_program(launch)
+    {
+        let command = crate::runtime::windows_command(game_dir, &program, &args, &launch.cwd, &launch.env)?;
+        return Ok((command, launch.exe.clone()));
+    }
+    let (mut command, program) = crate::interpreters::command(launch)?;
+    if let Runtime::Native = crate::runtime::of(game_dir) {
+        crate::runtime::prepare_native(&mut command, game_dir, &launch.exe, &launch.env);
+    }
+    Ok((command, program))
+}
+
+/// What to run in Wine for a Windows tool: itself, or its interpreter.
+fn windows_program(launch: &Launch) -> Option<(PathBuf, Vec<String>)> {
+    let script = |program: &str, first: &[&str]| {
+        let args = first.iter().map(|a| a.to_string()).chain([crate::runtime::windows_path(&launch.exe)]).chain(launch.args.iter().cloned());
+        Some((PathBuf::from(program), args.collect()))
+    };
+    match launch.exe.extension()?.to_string_lossy().to_lowercase().as_str() {
+        "exe" => Some((launch.exe.clone(), launch.args.clone())),
+        "bat" | "cmd" => script("cmd.exe", &["/C"]),
+        "vbs" => script("cscript.exe", &[]),
+        _ => None,
     }
 }
 
@@ -372,6 +416,18 @@ mod tests {
         let launch = Launch::of(&view).unwrap();
         assert_eq!(launch.cwd, PathBuf::from("G").join("bin").join("x64"));
         assert_eq!(launch.args, ["-modded"]);
+    }
+
+    #[test]
+    fn windows_tools_and_scripts_run_in_wine() {
+        let launch = |exe: &str| Launch { exe: exe.into(), args: vec!["-x".into()], cwd: "/g".into(), env: Default::default(), shell: false };
+        assert_eq!(windows_program(&launch("/g/Tool.EXE")).unwrap(), ("/g/Tool.EXE".into(), vec!["-x".to_string()]));
+        assert_eq!(
+            windows_program(&launch("/g/run it.bat")).unwrap(),
+            ("cmd.exe".into(), ["/C", "Z:\\g\\run it.bat", "-x"].map(String::from).to_vec())
+        );
+        assert_eq!(windows_program(&launch("/g/a.vbs")).unwrap().0, Path::new("cscript.exe"));
+        assert!(windows_program(&launch("/g/StardewModdingAPI")).is_none() && windows_program(&launch("/g/a.py")).is_none());
     }
 
     #[test]

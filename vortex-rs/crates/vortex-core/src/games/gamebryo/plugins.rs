@@ -224,7 +224,7 @@ pub fn profile_files(lg: &LootGame, game_dir: &Path) -> Vec<(String, PathBuf)> {
 /// `%LOCALAPPDATA%` (the store variant's folder for GOG and Epic installs),
 /// or in `local` when given.
 pub fn settings(game: loadorder::GameId, game_dir: &Path, local: Option<&Path>) -> Result<GameSettings> {
-    let fallback = super::local_override();
+    let fallback = super::local_dir(game, game_dir);
     match local.or(fallback.as_deref()) {
         Some(local) => GameSettings::with_local_path(game, game_dir, local),
         None => GameSettings::new(game, game_dir),
@@ -685,6 +685,19 @@ pub(crate) mod tests {
         let txt = tmp.path().join("plugins.txt");
         keeping_ini_tail(loadorder::GameId::Oblivion, &txt, || Ok(fs::write(&txt, "[Game Files]\n")?)).unwrap();
         assert_eq!(fs::read_to_string(&txt).unwrap(), "[Game Files]\n");
+    }
+
+    /// On Linux a Windows game's plugin list is in its Proton folder, and its
+    /// profiles keep it from there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proton_game_keeps_its_plugin_list_in_its_windows_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = crate::runtime::tests::library(tmp.path(), "489830", "Skyrim Special Edition");
+        fs::write(dir.join("SkyrimSE.exe"), "MZ").unwrap();
+        let local = tmp.path().join("steamapps/compatdata/489830/pfx/drive_c/users/steamuser/AppData/Local/Skyrim Special Edition");
+        fs::create_dir_all(&local).unwrap();
+        assert_eq!(profile_files(&SKYRIM, &dir), [("plugins.txt".to_string(), local.join("Plugins.txt"))]);
     }
 
     /// A plugin with a valid header for `game`: Morrowind's TES3 record and
