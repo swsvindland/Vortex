@@ -70,7 +70,7 @@ fn run(archive: &Path, dest: &Path, answer: Option<&str>) -> (Result<Extraction>
         asked.set(asked.get() + 1);
         answer.map(String::from).ok_or_else(|| anyhow!("cancelled"))
     };
-    let out = extract_using(archive, dest, &mut prompt, None);
+    let out = extract_using(archive, dest, &mut prompt, &|| false, None);
     (out, asked.get())
 }
 
@@ -109,7 +109,7 @@ fn plain_archives_ask_for_no_password() {
     for archive in [&zip_path, &sz_path] {
         let dest = dir.path().join(format!("out-{}", archive.file_name().unwrap().to_string_lossy()));
         let (out, asked) = run(archive, &dest, None);
-        assert_eq!(out.unwrap(), Extraction { files: 2, errors: Vec::new() });
+        assert_eq!(out.unwrap(), Extraction { files: 2, errors: Vec::new(), ..Default::default() });
         assert_eq!(asked, 0);
         assert_eq!(read(&dest.join("sub/b.txt")), B);
     }
@@ -122,7 +122,7 @@ fn zip_passwords_are_asked_once() {
     write_zip(&archive, &[("a.txt", A), ("b.txt", B)], Some("SECRET"), false);
 
     let (out, asked) = run(&archive, &dir.path().join("right"), Some("SECRET"));
-    assert_eq!(out.unwrap(), Extraction { files: 2, errors: Vec::new() });
+    assert_eq!(out.unwrap(), Extraction { files: 2, errors: Vec::new(), ..Default::default() });
     assert_eq!(asked, 1, "asked once for the whole archive");
     assert_eq!(read(&dir.path().join("right/a.txt")), A);
 
@@ -152,7 +152,7 @@ fn sevenz_passwords_are_asked_once() {
 
         let dest = dir.path().join(format!("right-{encrypt_header}"));
         let (out, asked) = run(&archive, &dest, Some("SECRET"));
-        assert_eq!(out.unwrap(), Extraction { files: 2, errors: Vec::new() }, "header encrypted: {encrypt_header}");
+        assert_eq!(out.unwrap(), Extraction { files: 2, errors: Vec::new(), ..Default::default() }, "header encrypted: {encrypt_header}");
         assert_eq!(asked, 1);
         assert_eq!(read(&dest.join("b.txt")), B);
 
@@ -176,7 +176,7 @@ fn rar_passwords_are_asked_once() {
         fs::write(&archive, hex::decode(hex_bytes).unwrap()).unwrap();
         let dest = dir.path().join(format!("right-{file}"));
         let (out, asked) = run(&archive, &dest, Some(password));
-        assert_eq!(out.unwrap(), Extraction { files: 1, errors: Vec::new() }, "{file}");
+        assert_eq!(out.unwrap(), Extraction { files: 1, errors: Vec::new(), ..Default::default() }, "{file}");
         assert_eq!(asked, 1);
         assert_eq!(fs::read_to_string(dest.join(".gitignore")).unwrap(), GITIGNORE);
 
@@ -202,7 +202,7 @@ fn damaged_entries_are_reported_and_the_rest_extracted() {
     fs::write(&archive, &bytes).unwrap();
     let dest = dir.path().join("crc");
     let (out, _) = run(&archive, &dest, None);
-    assert_eq!(out.unwrap(), Extraction { files: 1, errors: vec!["ERROR: CRC Failed : a.txt".into()] });
+    assert_eq!(out.unwrap(), Extraction { files: 1, errors: vec!["ERROR: CRC Failed : a.txt".into()], ..Default::default() });
     assert_eq!(read(&dest.join("b.txt")), B);
 
     // A damaged 7z block: the other block still comes out.
@@ -276,7 +276,7 @@ fn installed_seven_zip_asks_for_the_password() {
             asked.set(asked.get() + 1);
             Ok(answer.to_string())
         };
-        let mut passwords = Passwords { prompt: &mut prompt, value: None };
+        let mut passwords = Passwords { prompt: &mut prompt, value: None, stop: &|| false };
         let out = extract_with_7z_exe(&seven_zip, &archive, &dest, &mut passwords).unwrap().unwrap();
         assert_eq!(asked.get(), 1);
         assert_eq!((out.files, out.errors.len()), (files, errors), "{out:?}");
@@ -286,4 +286,42 @@ fn installed_seven_zip_asks_for_the_password() {
             assert_eq!(read(&dest.join("a.txt")), A);
         }
     }
+}
+
+/// Cancelling an install doesn't wait for the rest of a large archive.
+#[test]
+fn unpacking_stops_when_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (zip, sz) = (dir.path().join("a.zip"), dir.path().join("a.7z"));
+    write_zip(&zip, &[("a.txt", A), ("b.txt", B)], None, false);
+    write_7z(&sz, &[("a.txt", A), ("b.txt", B)], None, false);
+    for archive in [&zip, &sz] {
+        let looked = Cell::new(0);
+        // Says so while the second file is unpacked.
+        let stop = || {
+            looked.set(looked.get() + 1);
+            looked.get() > 2
+        };
+        let dest = dir.path().join(format!("out-{}", archive.extension().unwrap().to_string_lossy()));
+        let e = extract_using(archive, &dest, &mut || bail!("no password"), &stop, None).unwrap_err();
+        assert!(Cancelled::caused(&e), "{e:#}");
+        assert_eq!(read(&dest.join("a.txt")), A);
+    }
+}
+
+/// UnRAR gives no reason when it can't write a file: with no room for it on
+/// the drive it is the disk, not the archive.
+#[test]
+fn a_file_unrar_could_not_write_for_lack_of_space() {
+    assert!(is_out_of_room(1 << 30, Some(1 << 20)));
+    assert!(is_out_of_room(0, Some(0)));
+    assert!(!is_out_of_room(1 << 20, Some(1 << 30)));
+    assert!(!is_out_of_room(1 << 20, None), "unknown: not blamed on the disk");
+    let line = write_error_line(true, &"Could not create file", "a.esp");
+    let mut out = Extraction::default();
+    out.write_failed(line);
+    assert!(out.disk_full);
+    out = Extraction::default();
+    out.write_failed(write_error_line(false, &"Could not create file", "a.esp"));
+    assert!(!out.disk_full);
 }

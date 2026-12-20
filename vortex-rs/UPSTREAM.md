@@ -72,7 +72,7 @@ are under `vortex-rs/crates/`.
 | `installer_fomod_shared/utils/gameSupport.ts` stop patterns | `generic::StopPatternInstaller`, `gamebryo` installers | ported |
 | `src/util/GameStoreHelper.ts`, `gamestore-*` | `vortex-core/src/gamestore.rs` | Steam (Windows, Linux, macOS, Flatpak), GOG, Epic, Xbox (`util/xbox/*`, `gamestore-xbox`: the `xbox` module) |
 | `profile_management/` | `vortex-core/src/profiles.rs`, `state.rs` (`Profile`), Profiles page | ported, with the "Game Settings" and "Save Games" features and per-profile LOOT rules |
-| `gamemode_management/` (game picker, discovery, `setup`) | Games page, `engine.rs::locate_game`, `GameSupport::{discover, setup, after_purge}` | ported; the drive scan (`searchDiscovery`) is `vortex-core/src/discovery.rs` with `vortex-app/src/pages/scan.rs` |
+| `gamemode_management/` (game picker, discovery, `setup`) | Games page, `engine.rs::locate_game`, `managed_games.rs`, `GameSupport::{discover, setup, after_purge}` | ported; several games can be managed, a game while it has saved state (upstream: a profile). Not ported: "Stop Managing"; the drive scan (`searchDiscovery`) is `vortex-core/src/discovery.rs` with `vortex-app/src/pages/scan.rs` |
 | `gamebryo-plugin-management` (`onModEnabled`, `PluginPersistor`, `autosort.ts`, `PluginList.tsx`, `UserlistEditor.tsx`, `GroupEditor.tsx`, `profileUserlist.ts`, `pluginFileConflict.ts`, `util/masterlist.ts`) | `vortex-core/src/games/gamebryo/{plugins,loot}.rs` (LOOT's `libloadorder`, `esplugin`, `libloot` crates), `plugin_list.rs`, `vortex-app/src/pages/plugins.rs` | ported: LOOT sort with the masterlist, messages and dirty info, the cycle-fix dialog, rules and groups editors, per-profile userlists, "Enable all", the "changed outside" Keep/Revert prompt, `autoEnable`, ghosting (`makeSetPluginGhost`, `util/ghost.ts`; `deploy.rs` renames a mod's plugin in staging with the deployed one). Not ported: `PluginHistory` |
 | `collections/util/gameSupport/gamebryo.tsx` `parser`, "Skip plugin rules" | `CollectionJson::plugin_setup`, `Profile::pending_plugin_setup`, `gamebryo::plugins::after_deploy` | ported. Generating `plugins`/`pluginRules` (curation) is not |
 | `load_order` (`registerLoadOrder`, `LoadOrderPage`) | `vortex-core/src/load_order/`, `vortex-app/src/pages/load_order.rs` | ported |
@@ -122,6 +122,15 @@ deploy hooks). A game with more of its own (a load order, a file format) impleme
   collection folder without the site (`vortex-cli install-local`, for tests).
 - **Staging folder names** are cut to 100 characters of the mod's name (some
   collection mods have names of several hundred, past Windows' 255-character limit).
+- **A full disk pauses a collection install** until you click Resume or Cancel.
+  Upstream goes on, and every mod that doesn't fit fails. Without a window (the CLI)
+  the install ends.
+- **Leftovers are deleted when a game is opened** (`leftovers.rs`): unpacking folders,
+  collections that were added but never installed, partial downloads and half-written
+  state files. Only names Vortex RS gives itself; an unknown folder with files in it
+  stays. Upstream removes only the mods it was installing when it closed.
+- **Removing a collection** shows its steps with a progress bar, and waits for the
+  collection's install to stop first.
 - **Upstream Vortex downloads are reused** (read-only) when they match by size and MD5,
   so switching does not mean downloading everything again.
 - **REDmod deploy** (`redMod.exe`) runs after a deploy, not at game launch, so REDmods

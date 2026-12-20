@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -22,16 +23,100 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         path.extension().and_then(|e| e.to_str()).unwrap_or("json"),
         std::process::id()
     ));
-    {
+    let written = (|| -> Result<()> {
         let mut f = std::io::BufWriter::new(fs::File::create(&tmp)?);
         serde_json::to_writer_pretty(&mut f, value)?;
         f.flush()?;
         f.get_ref().sync_all()?;
-    }
-    fs::rename(&tmp, path).inspect_err(|_| {
+        drop(f);
+        fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    })();
+    // A full disk stops it halfway: the half-written file would stay.
+    written.inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
-    }).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    })
+}
+
+/// Is `name` a file [`write_json_atomic`] was writing when it was stopped
+/// (the app was killed), and not one of this run's?
+pub fn is_stale_temp(name: &str) -> bool {
+    let Some((stem, id)) = name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.')) else { return false };
+    let Some((pid, n)) = id.split_once('-') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    stem.ends_with(".json") && digits(pid) && digits(n) && pid != std::process::id().to_string()
+}
+
+/// There is no room left on a drive.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("The partition \"{volume}\" has insufficient space.")]
+pub struct DiskFull {
+    /// The drive, as Windows names it (`C:\`).
+    pub volume: String,
+}
+
+impl DiskFull {
+    /// The drive `path` is on has no room left.
+    pub fn at(path: &Path) -> Self {
+        Self { volume: crate::interface::volume_of(path).unwrap_or_else(|| path.display().to_string()) }
+    }
+
+    /// Does `error` come from a full disk?
+    pub fn caused(error: &anyhow::Error) -> bool {
+        // `downcast_ref` also finds it as a context; `chain` the causes.
+        error.downcast_ref::<DiskFull>().is_some()
+            || error.chain().any(|c| c.is::<DiskFull>() || c.downcast_ref::<std::io::Error>().is_some_and(is_disk_full))
+    }
+}
+
+/// The operating system says the disk is full.
+pub fn is_disk_full(error: &std::io::Error) -> bool {
+    // ENOSPC; ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+    let codes: &[i32] = if cfg!(windows) { &[39, 112] } else { &[28] };
+    error.kind() == std::io::ErrorKind::StorageFull || error.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
+/// Delete a folder with everything in it. Virus scanners and the search
+/// index open files that were just written, and Windows then refuses to
+/// delete them for a moment: tried again a few times. No folder is fine.
+pub fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    let mut wait = Duration::from_millis(50);
+    loop {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if wait > Duration::from_millis(1600) => return Err(e),
+            Err(_) => std::thread::sleep(wait),
+        }
+        wait *= 2;
+    }
+}
+
+/// [`remove_tree`] for a folder that isn't needed any more: a failure is only
+/// logged. What stays is cleaned up the next time the game is opened.
+pub fn discard_tree(dir: &Path) {
+    if let Err(e) = remove_tree(dir) {
+        tracing::warn!("removing {}: {e}", dir.display());
+    }
+}
+
+/// The end of the name of a folder that is on its way out.
+pub const LEFTOVER: &str = ".leftover";
+
+/// Give a leftover folder another name, to delete it in the background: an
+/// install that starts meanwhile may use the old one.
+pub fn set_aside(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_string_lossy().to_string();
+    if name.ends_with(LEFTOVER) {
+        return Some(dir.to_path_buf());
+    }
+    let aside = dir.with_file_name(format!("{name}.{}{LEFTOVER}", uuid::Uuid::new_v4().simple()));
+    match fs::rename(dir, &aside) {
+        Ok(()) => Some(aside),
+        Err(e) => {
+            tracing::warn!("setting {} aside: {e}", dir.display());
+            None
+        }
+    }
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -305,6 +390,62 @@ pub fn stat_by_name(_path: &Path) -> Option<std::io::Result<PathStat>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value that can't be written to the end, as on a full disk.
+    struct Unwritable;
+    impl Serialize for Unwritable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("no room"))
+        }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_json_atomic(&path, &1).unwrap();
+        write_json_atomic(&path, &Unwritable).unwrap_err();
+        assert_eq!(read_json::<i32>(&path).unwrap(), Some(1));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "the half-written file is gone");
+    }
+
+    #[test]
+    fn stale_temp_files() {
+        let mine = std::process::id();
+        assert!(is_stale_temp("state.json.0-12.tmp"));
+        assert!(!is_stale_temp(&format!("state.json.{mine}-12.tmp")), "being written");
+        for other in ["state.json", "state.json.tmp", "notes.tmp", "a.json.x-1.tmp", "a.txt.0-1.tmp", "a.json.0-.tmp"] {
+            assert!(!is_stale_temp(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn full_disks_are_recognised() {
+        let full = || std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert!(DiskFull::caused(&anyhow::Error::from(full()).context("writing a.esp").context("m1")));
+        assert!(DiskFull::caused(&anyhow::anyhow!("unrar").context(DiskFull { volume: "C:\\".into() }).context("m1")));
+        assert!(!DiskFull::caused(&anyhow::Error::from(std::io::Error::from_raw_os_error(5)).context("m1")));
+    }
+
+    /// A virus scanner has a new file open for a moment.
+    #[cfg(windows)]
+    #[test]
+    fn folders_are_removed_once_their_files_are_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("m.extract");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.esp"), b"a").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("sub/a.esp")).unwrap();
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        remove_tree(&dir).unwrap();
+        free.join().unwrap();
+        assert!(!dir.exists());
+        remove_tree(&dir).unwrap();
+    }
 
     #[test]
     fn stat_by_name_agrees_with_metadata() {

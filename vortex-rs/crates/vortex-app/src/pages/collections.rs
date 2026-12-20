@@ -5,10 +5,11 @@ use std::sync::atomic::Ordering;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{IconName, Sizable as _};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vortex_core::engine::{CollectionInstall, InstallStage, MemberStatus, MemberView};
+use vortex_core::progress::{RemovalProgress, RemovalStep};
 
 use crate::app::MainView;
 use crate::pages::collection_dialogs::MemberFilter;
@@ -35,6 +36,11 @@ struct TileInfo {
 }
 
 const MEMBER_ROW_H: f32 = 36.;
+
+/// It needs the user: installing it failed, or it has to be downloaded by hand.
+fn is_failed(m: &MemberView) -> bool {
+    matches!(m.status, MemberStatus::Failed | MemberStatus::Manual)
+}
 
 /// A collection's tile: colored by its slug, initials, status and revision
 /// pills, name and author. Size it with `.w()`/`.h()`.
@@ -104,6 +110,8 @@ impl MainView {
         }
         let p = palette();
         let tiles = self.collection_tiles();
+        let removal = self.engine.snapshot().removal.clone();
+        let removal = removal.map(|r| panel().p_4().child(self.render_removal_progress(&r)));
         let logged_in = self.engine.snapshot().user.is_some();
 
         // Upstream adds collections from the website only; pasting a link is
@@ -165,7 +173,7 @@ impl MainView {
                         cx.open_url(&format!("https://next.nexusmods.com/{domain}/collections"));
                     })),
             ))
-            .child(page_body("collections-body").child(add_panel).child(grid))
+            .child(page_body("collections-body").children(removal).child(add_panel).child(grid))
             .into_any_element()
     }
 
@@ -173,6 +181,7 @@ impl MainView {
         let p = palette();
         let s = self.engine.snapshot();
         let mut tiles: Vec<TileInfo> = Vec::new();
+        let removing = s.removal.as_ref().map(|r| r.slug.as_str());
         for i in s.installs.iter().rev() {
             let done = i.done_count();
             let total = i.members.len().max(1);
@@ -182,8 +191,11 @@ impl MainView {
                 InstallStage::Done => ("Enabled", p.success_weak),
                 InstallStage::Failed => ("Failed", p.danger_weak),
                 InstallStage::Cancelled => ("Cancelled", p.status_disabled),
+                _ if i.cancelling() => ("Cancelling", p.status_disabled),
+                _ if i.paused.is_some() => ("Paused", p.danger_weak),
                 _ => ("Installing", p.info_weak),
             };
+            let status = if removing == Some(i.slug.as_str()) { ("Removing", p.danger_weak) } else { status };
             tiles.push(TileInfo {
                 slug: i.slug.clone(),
                 name: i.name.clone(),
@@ -198,7 +210,11 @@ impl MainView {
             if tiles.iter().any(|t| t.slug == c.slug) {
                 continue;
             }
-            let status = if c.completed_at.is_none() || !c.failed.is_empty() { ("Incomplete", p.danger_weak) } else { ("Enabled", p.success_weak) };
+            let status = match () {
+                () if removing == Some(c.slug.as_str()) => ("Removing", p.danger_weak),
+                () if c.completed_at.is_none() || !c.failed.is_empty() => ("Incomplete", p.danger_weak),
+                () => ("Enabled", p.success_weak),
+            };
             tiles.push(TileInfo {
                 slug: c.slug.clone(),
                 name: c.name.clone(),
@@ -274,28 +290,49 @@ impl MainView {
                         instructions: instructions.iter().find(|(n, _)| n.eq_ignore_ascii_case(&m.name)).map(|(_, t)| t.clone()),
                     })
                     .collect();
+                // What could not be installed, and why.
+                v.extend(entry.iter().flat_map(|e| &e.failures).map(|f| MemberView {
+                    name: f.name.clone(),
+                    version: f.version.clone(),
+                    phase: 0,
+                    optional: f.optional,
+                    source: "",
+                    status: if f.manual { MemberStatus::Manual } else { MemberStatus::Failed },
+                    message: Some(f.reason.clone()),
+                    size: None,
+                    progress: None,
+                    mod_id: None,
+                    reused: None,
+                    instructions: None,
+                }));
                 v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 v
             }
         };
         let total_members = members.len();
+        let failed = members.iter().filter(|m| is_failed(m)).count();
         let filter = self.member_filter;
         self.detail_members = members
             .into_iter()
             .filter(|m| match filter {
                 MemberFilter::All => true,
-                MemberFilter::Failed => matches!(m.status, MemberStatus::Failed | MemberStatus::Manual),
+                MemberFilter::Failed => is_failed(m),
                 MemberFilter::Optional => m.optional,
             })
             .collect();
 
         let stage = install.as_ref().map(|i| i.stage);
         let running = stage.is_some_and(|s| s.is_running());
+        let cancelling = install.as_ref().is_some_and(|i| i.cancelling());
+        let removal = self.engine.snapshot().removal.clone().filter(|r| r.slug == slug);
         // Unfinished: stopped this session, or (after a restart) recorded as incomplete.
-        let resumable = match stage {
-            Some(s) => matches!(s, InstallStage::Failed | InstallStage::Cancelled),
-            None => entry.as_ref().is_some_and(|e| e.completed_at.is_none() || !e.failed.is_empty()),
-        };
+        let resumable = removal.is_none()
+            && match stage {
+                Some(s) => matches!(s, InstallStage::Failed | InstallStage::Cancelled) || (s == InstallStage::Done && failed > 0),
+                None => entry.as_ref().is_some_and(|e| e.completed_at.is_none() || !e.failed.is_empty() || !e.failures.is_empty()),
+            };
+        // It went through, and only mods that failed are left to do.
+        let retry = failed > 0 && entry.as_ref().is_some_and(|e| e.completed_at.is_some());
         let resume_profile = {
             let s = self.engine.snapshot();
             install
@@ -312,7 +349,10 @@ impl MainView {
                 })
                 .unwrap_or_else(|| s.game_state.active_profile.clone())
         };
-        let manage = self.collection_manage_actions(slug, running, cx);
+        let manage = match removal {
+            Some(_) => div(),
+            None => self.collection_manage_actions(slug, running, cx),
+        };
         let actions = div()
             .flex()
             .flex_row()
@@ -320,7 +360,8 @@ impl MainView {
             .child(Button::new("collection-web").ghost().small().icon(IconName::ExternalLink).label("View on Nexus Mods").on_click(move |_, _, cx| cx.open_url(&page_url)))
             .child(manage)
             .when(running, |d| {
-                d.child(Button::new("collection-cancel").ghost().small().icon(IconName::Close).label("Cancel").on_click(cx.listener({
+                let label = if cancelling { "Cancelling…" } else { "Cancel" };
+                d.child(Button::new("collection-cancel").ghost().small().icon(IconName::Close).label(label).disabled(cancelling).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, _, cx| {
                         this.engine.cancel_collection_install(&slug);
@@ -335,11 +376,13 @@ impl MainView {
                 })))
             })
             .when(resumable, |d| {
-                d.child(Button::new("collection-resume").primary().small().icon(IconName::RefreshCw).label("Resume install").on_click(cx.listener({
+                let label = if retry { "Retry failed mods" } else { "Resume install" };
+                d.child(Button::new("collection-resume").primary().small().icon(IconName::RefreshCw).label(label).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, _, cx| {
                         // Back into the profile it was going into, without switching.
                         this.engine.begin_collection_install(slug.clone(), resume_profile.clone(), false, false);
+                        this.member_filter = MemberFilter::All;
                         cx.notify();
                     }
                 })))
@@ -366,7 +409,18 @@ impl MainView {
 
         let mod_instructions = if self.collection_tab == Tab::Instructions { self.mod_instructions(slug) } else { Vec::new() };
         let mod_instructions = (!mod_instructions.is_empty()).then(|| self.render_mod_instructions(slug, mod_instructions, cx));
-        let progress = install.as_ref().filter(|i| i.stage != InstallStage::Added).map(|i| self.render_progress_strip(i));
+        let progress = match &removal {
+            Some(r) => Some(div().px_6().py_4().border_b_1().border_color(p.stroke_weak).child(self.render_removal_progress(r)).into_any_element()),
+            None => install
+                .as_ref()
+                .filter(|i| i.stage != InstallStage::Added)
+                .map(|i| self.render_progress_strip(i, cx).into_any_element())
+                // Not installed since the app started: only what failed then.
+                .or_else(|| {
+                    (failed > 0)
+                        .then(|| div().px_6().py_3().border_b_1().border_color(p.stroke_weak).child(self.render_failed_link(failed, cx)).into_any_element())
+                }),
+        };
         let filter_bar = (filter != MemberFilter::All).then(|| {
             div()
                 .flex()
@@ -436,6 +490,8 @@ impl MainView {
                 .child(instructions.unwrap_or_else(|| "This collection has no install instructions.".into()))
                 .children(mod_instructions)
                 .into_any_element(),
+            // The reasons are long: each gets the room it needs.
+            Tab::Mods if filter == MemberFilter::Failed => self.render_failed_members().into_any_element(),
             Tab::Mods => div()
                 .flex_1()
                 .min_h_0()
@@ -486,7 +542,135 @@ impl MainView {
             .into_any_element()
     }
 
-    fn render_progress_strip(&self, i: &CollectionInstall) -> impl IntoElement {
+    /// "N mods need attention": shows those mods, with what went wrong.
+    fn render_failed_link(&self, failed: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = palette();
+        let text = if failed == 1 { "1 mod needs attention".to_string() } else { format!("{failed} mods need attention") };
+        let showing = self.member_filter == MemberFilter::Failed && self.collection_tab == Tab::Mods;
+        div().flex().child(
+            div()
+                .id("collection-failed")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_size(px(13.))
+                .text_color(p.warning)
+                .child(icon("triangle-alert").with_size(px(14.)))
+                .child(text)
+                .when(!showing, |d| {
+                    d.cursor_pointer()
+                        .underline()
+                        .hover(|s| s.text_color(p.text_strong))
+                        .child(icon("chevron-right").with_size(px(14.)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.member_filter = MemberFilter::Failed;
+                            this.collection_tab = Tab::Mods;
+                            cx.notify();
+                        }))
+                }),
+        )
+    }
+
+    /// The mods that could not be installed, with the whole reason for each.
+    fn render_failed_members(&self) -> impl IntoElement + use<> {
+        let p = palette();
+        let rows = self.detail_members.iter().enumerate().map(|(ix, m)| {
+            let (ic, color) = if m.status == MemberStatus::Manual { ("hand", p.warning) } else { ("triangle-alert", p.danger) };
+            div()
+                .id(("failed-member", ix))
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap_3()
+                .px_6()
+                .py_3()
+                .border_b_1()
+                .border_color(p.stroke_weak)
+                .child(div().pt(px(1.)).text_color(color).child(icon(ic).with_size(px(16.))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(m.name.clone()))
+                                .child(div().flex_none().text_size(px(12.)).text_color(p.text_subdued).child(m.version.clone()))
+                                .when(m.optional, |d| d.child(pill("Optional", p.surface_high, p.text_moderate))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.text_moderate)
+                                .child(m.message.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "The reason is in the log.".into())),
+                        ),
+                )
+        });
+        div()
+            .id("failed-members")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(rows)
+            .when(self.detail_members.is_empty(), |d| d.child(empty_state("circle-check", "No mods failed", "Every mod of this collection is in order.")))
+    }
+
+    /// How far the removal of a collection is.
+    fn render_removal_progress(&self, r: &RemovalProgress) -> impl IntoElement + use<> {
+        let p = palette();
+        let work = match r.step {
+            RemovalStep::Undeploying => self.engine.snapshot().deploy_progress.clone(),
+            _ => Some(r.work.clone()),
+        };
+        let (done, total) = work.map(|w| w.counts()).unwrap_or_default();
+        let steps = RemovalStep::ALL.len();
+        let fraction = if total > 0 { done as f32 / total as f32 } else { 0. };
+        let doing = match r.step {
+            // The files are out; the load order and the game's own steps follow.
+            RemovalStep::Undeploying if total > 0 && done >= total => "Updating the load order",
+            step => step.label(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(p.info))
+                    .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(format!("Removing {}", r.name)))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(p.text_subdued)
+                            .child(format!("{} elapsed", crate::fmt::duration(r.started.elapsed()))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .child(div().text_color(p.text_moderate).child(format!("Step {} of {steps}: {doing}", r.step.number())))
+                    .child(div().text_color(p.text_subdued).child(if total > 0 { format!("{done} of {total}") } else { String::new() })),
+            )
+            .child(progress_bar(((r.step.number() - 1) as f32 + fraction.min(1.)) / steps as f32, p.legacy_orange))
+    }
+
+    fn render_progress_strip(&self, i: &CollectionInstall, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette();
         let s = self.engine.snapshot();
         let (mut received, mut total) = (0u64, 0u64);
@@ -510,8 +694,32 @@ impl MainView {
             InstallStage::Done if failed == 0 => p.success,
             InstallStage::Done | InstallStage::Failed => p.danger,
             InstallStage::Cancelled => p.text_subdued,
+            _ if i.paused.is_some() => p.warning,
             _ => p.info,
         };
+        let paused = i.paused.as_ref().filter(|_| !i.cancelling()).map(|volume| {
+            let slug = i.slug.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded(px(4.))
+                .bg(p.surface_low)
+                .border_1()
+                .border_color(p.warning)
+                .child(div().flex_none().text_color(p.warning).child(icon("triangle-alert").with_size(px(16.))))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).child(format!(
+                    "There is not enough space on {volume}. Free up some space, then click Resume: the install goes on where it stopped."
+                )))
+                .child(Button::new("collection-continue").primary().small().label("Resume").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.engine.continue_collection_install(&slug);
+                        cx.notify();
+                    },
+                )))
+        });
 
         div()
             .flex()
@@ -528,7 +736,7 @@ impl MainView {
                     .items_center()
                     .gap_3()
                     .child(div().size(px(8.)).rounded_full().bg(stage_color))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(i.stage.label()))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(i.status_label()))
                     .when_some(i.current_phase.filter(|_| i.stage.is_running()), |d, ph| {
                         d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("phase {ph}")))
                     })
@@ -539,6 +747,7 @@ impl MainView {
                         if reused > 0 { format!(" · {reused} reused, not downloaded") } else { String::new() }
                     ))),
             )
+            .children(paused)
             .when_some(i.error.clone(), |d, e| d.child(div().text_size(px(12.)).text_color(p.danger).child(e)))
             .child(
                 div()
@@ -584,9 +793,7 @@ impl MainView {
                             .child(progress_bar(installed as f32 / n as f32, p.success)),
                     ),
             )
-            .when(failed > 0, |d| {
-                d.child(div().text_size(px(12.)).text_color(p.warning).child(format!("{failed} mods need attention; see Details below.")))
-            })
+            .when(failed > 0, |d| d.child(self.render_failed_link(failed, cx)))
     }
 
     fn render_member_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -621,11 +828,19 @@ impl MainView {
                         }))
                         .into_any_element()
                 }
-                _ => div()
-                    .truncate()
-                    .text_color(if m.status == MemberStatus::Failed { p.danger } else { p.text_subdued })
-                    .child(m.message.clone().or(m.reused.map(|r| format!("Reused: {r}"))).unwrap_or_default())
-                    .into_any_element(),
+                _ => {
+                    let text = SharedString::from(m.message.clone().or(m.reused.map(|r| format!("Reused: {r}"))).unwrap_or_default());
+                    div()
+                        .id(("member-detail", ix))
+                        .truncate()
+                        .text_color(if m.status == MemberStatus::Failed { p.danger } else { p.text_subdued })
+                        .child(text.clone())
+                        // It rarely fits the column.
+                        .when(!text.is_empty(), |d| {
+                            d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx))
+                        })
+                        .into_any_element()
+                }
             };
             out.push(
                 div()

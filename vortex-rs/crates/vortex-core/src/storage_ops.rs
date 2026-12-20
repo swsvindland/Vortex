@@ -526,10 +526,11 @@ impl Engine {
                 s.settings = settings;
                 s.state_problems.clear();
             });
+            this.parked.lock().clear();
             this.restoring.store(false, Ordering::Release);
             let active = this.snapshot().settings.active_game.clone();
             if let Some(id) = active {
-                this.select_game(&id);
+                this.activate_game(&id);
             }
             this.mutate(|s| s.needs_deploy = true);
             tracing::info!("replaced state kept in {}", backups::backup_dir(&this.paths).join("before_restore").display());

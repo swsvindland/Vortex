@@ -489,7 +489,7 @@ impl Engine {
         // Deploy it (upstream `deploy-single-mod`).
         let mods = self.snapshot().game_state.mods.clone();
         let report = tokio::task::spawn_blocking(move || {
-            crate::deploy::deploy_full(game.as_ref(), &game_dir, &staging, &mods, &manifest_path, method, &HashMap::new())
+            crate::deploy::deploy_full(game.as_ref(), &game_dir, &staging, &mods, &manifest_path, method, &HashMap::new(), &Default::default())
         })
         .await??;
         Ok(Some(report))

@@ -89,6 +89,8 @@ pub enum NoteCommand {
     SaveBackupCopy(PathBuf),
     /// "Show": the Saves page, with the saves that couldn't be read (the app's).
     ShowSaves,
+    /// "Resume": go on with a collection install that waits for free space.
+    ResumeInstall(String),
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +215,9 @@ pub struct CollectionInstall {
     pub profile: Option<String>,
     /// Bethesda games: "Skip plugin rules" in the install dialog.
     pub skip_plugin_rules: bool,
+    /// The drive that is full, while the install waits for space on it
+    /// ([`Engine::continue_collection_install`]).
+    pub paused: Option<String>,
 }
 
 impl CollectionInstall {
@@ -237,6 +242,22 @@ impl CollectionInstall {
             installed_game_version: None,
             profile: None,
             skip_plugin_rules: false,
+            paused: None,
+        }
+    }
+
+    /// Cancelled, but what was going on hasn't stopped yet.
+    pub fn cancelling(&self) -> bool {
+        self.stage.is_running() && self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// What the install is doing, in a few words.
+    pub fn status_label(&self) -> &'static str {
+        match self.stage {
+            InstallStage::Deploying | InstallStage::Finalizing if self.cancelling() => "Cancelling when the deployment is done",
+            _ if self.cancelling() => "Cancelling",
+            _ if self.paused.is_some() => "Paused",
+            stage => stage.label(),
         }
     }
 
@@ -281,6 +302,8 @@ pub struct DeploySummary {
 pub struct Snapshot {
     pub settings: Settings,
     pub game: Option<GameInfo>,
+    /// Every managed game by name, the active one included (`managed_games.rs`).
+    pub managed_games: Vec<GameInfo>,
     pub game_state: GameState,
     pub downloads: DownloadIndex,
     pub active_downloads: Vec<ActiveDownload>,
@@ -295,6 +318,10 @@ pub struct Snapshot {
     /// Mods changed since the last deployment ("Apply" button).
     pub needs_deploy: bool,
     pub deploying: bool,
+    /// The files of the deployment that runs.
+    pub deploy_progress: Option<Arc<crate::progress::WorkProgress>>,
+    /// The collection that is being removed.
+    pub removal: Option<crate::progress::RemovalProgress>,
     /// Bethesda games: the installed plugins in load order (plugins page).
     pub plugins: Option<Vec<games::gamebryo::plugins::PluginRow>>,
     /// The plugins could not be read.
@@ -390,6 +417,8 @@ pub struct Engine {
     pub(crate) install_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) deploy_lock: tokio::sync::Mutex<()>,
     pub(crate) dirty: AtomicBool,
+    /// The last attempt to save failed (a full disk); see [`Engine::flush`].
+    save_failed: AtomicBool,
     /// A backup is being restored: nothing in memory is saved meanwhile.
     pub(crate) restoring: AtomicBool,
     /// Only one program changes the data folder at a time.
@@ -404,6 +433,8 @@ pub struct Engine {
     /// Where each game is installed, found once per run (store lookups read
     /// the registry and library files).
     discovered: Mutex<HashMap<String, GameLocation>>,
+    /// What is shown about the managed games that aren't active.
+    pub(crate) parked: Mutex<HashMap<String, crate::managed_games::Parked>>,
     /// When each game's LOOT masterlist was last fetched.
     masterlist_checked: Mutex<HashMap<String, Instant>>,
     /// The FOMOD installer dialog on screen.
@@ -489,6 +520,7 @@ impl Engine {
             revision: AtomicU64::new(1),
             deploy_lock: tokio::sync::Mutex::new(()),
             dirty: AtomicBool::new(false),
+            save_failed: AtomicBool::new(false),
             restoring: AtomicBool::new(false),
             _data_lock: data_lock,
             next_note: AtomicU64::new(1),
@@ -497,6 +529,7 @@ impl Engine {
             nxm_waiters: Mutex::new(HashMap::new()),
             manual_sem: Arc::new(tokio::sync::Semaphore::new(1)),
             discovered: Mutex::new(HashMap::new()),
+            parked: Default::default(),
             masterlist_checked: Mutex::new(HashMap::new()),
             dialog: Mutex::new(None),
             dialog_turn: Mutex::new(()),
@@ -531,8 +564,12 @@ impl Engine {
     }
 
     fn init(self: &Arc<Self>) {
-        let game_id = self.snapshot().settings.active_game.clone().unwrap_or_else(|| "cyberpunk2077".to_string());
-        self.select_game(&game_id);
+        // Without a game chosen before, none is managed: the Games page has them.
+        let active = self.snapshot().settings.active_game.clone();
+        let active = active.or_else(|| crate::interface::recently_managed(&self.paths, None).into_iter().next().map(|(id, _)| id));
+        if !active.is_some_and(|id| self.select_game(&id)) {
+            self.refresh_managed_games();
+        }
         if self.nexus.has_api_key() {
             let this = self.clone();
             self.spawn(async move { this.validate_login().await });
@@ -587,6 +624,7 @@ impl Engine {
             self.dirty.store(true, Ordering::Release);
         }
         if self.dirty.swap(false, Ordering::AcqRel) {
+            let mut failed = None;
             let (game, state, downloads) = {
                 let s = self.snapshot();
                 (s.game.as_ref().map(|g| g.id.clone()), s.game_state.clone(), s.downloads.clone())
@@ -595,16 +633,38 @@ impl Engine {
             // list on screen is not what the file holds).
             if let Some(game) = game.filter(|g| !self.game_state_broken(g)) {
                 if let Err(e) = state.save(&self.paths, &game) {
-                    tracing::error!(error = %e, "saving game state");
+                    failed = Some(e.context("The mod list could not be saved"));
                 }
                 if let Err(e) = downloads.save(&self.paths, &game) {
-                    tracing::error!(error = %e, "saving download index");
+                    failed = failed.or(Some(e.context("The download list could not be saved")));
                 }
             }
+            self.saved(failed);
         }
         if self.hash_cache_dirty.swap(false, Ordering::AcqRel) {
             let cache = self.hash_cache.lock().clone();
             let _ = crate::fsops::write_json_atomic(&self.paths.root.join("hash-cache.json"), &cache);
+        }
+    }
+
+    /// The state was saved, or not (a full disk): then it stays dirty, so the
+    /// background saver keeps trying, and the user is told once.
+    fn saved(&self, failed: Option<anyhow::Error>) {
+        const KEY: &str = "save-failed";
+        let Some(e) = failed else {
+            if self.save_failed.swap(false, Ordering::AcqRel) {
+                tracing::info!("the state could be saved again");
+                self.dismiss_note(KEY);
+            }
+            return;
+        };
+        self.dirty.store(true, Ordering::Release);
+        if !self.save_failed.swap(true, Ordering::AcqRel) {
+            tracing::error!("{e:#}");
+            let text = format!(
+                "{e:#}\nVortex RS keeps trying. Don't close it until this message is gone, or it forgets the latest changes."
+            );
+            self.send_note(crate::notifications::Note::new(Level::Error, text).id(KEY).no_dismiss());
         }
     }
 
@@ -678,6 +738,11 @@ impl Engine {
         Some(id)
     }
 
+    /// Take back the notification with the id `key` ([`crate::notifications::Note::id`]).
+    pub(crate) fn dismiss_note(&self, key: &str) {
+        self.mutate(|s| s.notifications.retain(|n| n.extra.key.as_deref() != Some(key)));
+    }
+
     /// A click on a notification's button: does it and dismisses the notification.
     pub fn run_note_action(self: &Arc<Self>, note: u64, index: usize) {
         let command = self
@@ -713,6 +778,7 @@ impl Engine {
                 }
             }
             Some(NoteCommand::EnablePlugins(names)) => self.set_plugins_enabled(names, true),
+            Some(NoteCommand::ResumeInstall(slug)) => self.continue_collection_install(&slug),
             Some(NoteCommand::OpenUrl(url)) => {
                 if let Err(e) = crate::ipc::open_url(&url) {
                     self.notify(Level::Error, format!("Failed to open {url}: {e}"));
@@ -766,9 +832,35 @@ impl Engine {
         found
     }
 
-    pub fn select_game(self: &Arc<Self>, id: &str) {
-        let Some(game) = games::by_id(id) else { return };
+    /// Make `id` the active game, managing it if it wasn't. The other managed
+    /// games stay managed (`managed_games.rs`). `false` when the active game
+    /// has to stay for now; the user is told why.
+    pub fn select_game(self: &Arc<Self>, id: &str) -> bool {
+        let Some(game) = games::by_id(id) else { return false };
+        let other = self.snapshot().game.as_ref().is_some_and(|g| g.id != id);
+        if other {
+            if !self.may_switch_to(game.name()) {
+                return false;
+            }
+            self.flush();
+            if self.save_failed.load(Ordering::Acquire) {
+                // Its latest changes are only in memory.
+                self.notify(Level::Warning, format!("This game's mod list has to be saved before switching to {}.", game.name()));
+                return false;
+            }
+        }
+        self.activate_game(id)
+    }
+
+    /// [`Engine::select_game`] for work that already made sure nothing else
+    /// uses the active game (restoring a backup, an import).
+    pub(crate) fn activate_game(self: &Arc<Self>, id: &str) -> bool {
+        let Some(game) = games::by_id(id) else { return false };
+        let previous = self.snapshot().game.as_ref().map(|g| g.id.clone()).filter(|p| p != id);
         self.flush();
+        if let Some(previous) = &previous {
+            self.swap_parked(previous, id);
+        }
         let GameLocation { dir, store } = self.locate_game(id);
         let state = self.load_game_state(id, dir.as_deref());
         let downloads = DownloadIndex::load(&self.paths, id);
@@ -784,6 +876,9 @@ impl Engine {
             s.load_orders = None;
         });
         let _ = self.snapshot().settings.save(&self.paths);
+        self.keep_managed(id);
+        self.remove_leftovers(id);
+        self.refresh_managed_games();
         self.refresh_deploy_methods();
         if game.loot().is_some() {
             self.refresh_plugins();
@@ -801,6 +896,7 @@ impl Engine {
         self.setup_game();
         self.trigger_checks(crate::test_runner::Event::GameActivated);
         self.check_extender_errors();
+        true
     }
 
     /// The game's `setup` (mod folders, config files, notices), off the UI thread.
@@ -837,6 +933,7 @@ impl Engine {
                 g.store = Some(Store::Manual);
             }
         });
+        self.refresh_managed_games();
         self.snapshot().settings.save(&self.paths)
     }
 
@@ -944,7 +1041,7 @@ impl Engine {
             // Undeploy its files first, then delete the staging folder.
             this.deploy_now().await?;
             let staging = this.paths.staging(game.id()).join(&id);
-            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await??;
+            tokio::task::spawn_blocking(move || crate::fsops::remove_tree(&staging)).await??;
             Ok(())
         });
     }
@@ -1008,7 +1105,11 @@ impl Engine {
         // Files added to deployed mods' folders since the last deployment (`new_file_monitor.rs`).
         self.check_added_files().await;
         self.set_activity(Some("Deploying mods…".into()));
-        self.mutate(|s| s.deploying = true);
+        let progress: Arc<crate::progress::WorkProgress> = Default::default();
+        self.mutate(|s| {
+            s.deploying = true;
+            s.deploy_progress = Some(progress.clone());
+        });
         self.add_history(crate::history::MODS, game.id(), crate::history::Event::WillDeploy);
         let staging = self.paths.staging(game.id());
         let (mods, load_order, setups, auto_sort) = {
@@ -1076,7 +1177,7 @@ impl Engine {
                 }
                 None => HashMap::new(),
             };
-            let report = deploy::deploy_full(g.as_ref(), &game_dir, &staging, &mods, &manifest, method, &folders)?;
+            let report = deploy::deploy_full(g.as_ref(), &game_dir, &staging, &mods, &manifest, method, &folders, &progress)?;
             if run_tools && !early {
                 synced = lo_inputs.as_ref().map(|i| i.sync(SyncMode::Deploy));
             }
@@ -1127,6 +1228,7 @@ impl Engine {
         let applied_ok = matches!(result, Ok(Ok((_, Some(_), _))));
         self.mutate(|s| {
             s.deploying = false;
+            s.deploy_progress = None;
             if ok {
                 s.needs_deploy = !run_tools;
             }

@@ -57,9 +57,10 @@ These could lose or damage user files, so they came before new features.
 | | Per-profile saves and INIs (Bethesda) | done for every Bethesda game | | |
 | Collections | Install: phases, bundled, replay, patches, overrides, rules, load order, INI tweaks, tools | done. Gate To Sovngarde (1,970 mods) installs in full into a test copy of Skyrim | | |
 | | Install dialogs: added, version mismatch, switch profile, finished | done | | |
-| | Install optional mods afterwards, view failed or optional mods | done | | |
+| | Install optional mods afterwards, view failed or optional mods | done. Failed mods keep their reason after a restart, and can be retried | | |
+| | Cancel, resume, a full disk | done: Cancel also ends what the install is asking or unpacking; a full disk pauses the install until there is room | | |
 | | New revision: changelog and removing mods the new revision dropped | done | | |
-| | Uninstall a collection; per-mod instruction overlays | done | | |
+| | Uninstall a collection; per-mod instruction overlays | done, with the steps and a progress bar while it is removed | | |
 | | Create and upload | missing | Later | L |
 | Load order | Generic load order API and page | done | | |
 | | Gamebryo plugins and LOOT | done: plugins page, LOOT sort with the masterlist, messages and dirty info, the cycle-fix dialog, rules and groups editors, per-profile LOOT rules, "Enable all" on the multiple-plugins notice, the "changed outside" prompt, auto-enable, plugin ghosting (Ghost and Unghost; a mod's plugin is renamed in staging too) | Must for Bethesda | S |

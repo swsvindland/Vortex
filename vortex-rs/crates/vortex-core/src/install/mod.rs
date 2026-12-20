@@ -124,6 +124,12 @@ pub trait FomodPrompt: Send + Sync {
     /// installer's conditions see those files.
     fn before_dialog(&self) {}
 
+    /// The user cancelled meanwhile: the install ends as [`Cancelled`] as
+    /// soon as it can.
+    fn stopped(&self) -> bool {
+        false
+    }
+
     /// A setting an installer keeps between installs (upstream extensions'
     /// own settings, e.g. Cyberpunk's "Don't prompt when reaching the fallback installer").
     fn flag(&self, _key: &str) -> bool {

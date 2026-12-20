@@ -20,6 +20,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::install::Cancelled;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveKind {
     Zip,
@@ -79,13 +81,26 @@ pub struct Extraction {
     /// (`ERROR: CRC Failed : a.txt`, `Unexpected end of archive`…). Empty
     /// when everything was extracted.
     pub errors: Vec<String>,
+    /// The disk filled up on the way: the errors say nothing about the archive.
+    pub disk_full: bool,
+}
+
+impl Extraction {
+    /// An entry couldn't be written; `line` is from [`write_error`].
+    fn write_failed(&mut self, line: String) {
+        self.disk_full |= line.starts_with(DISK_FULL);
+        self.errors.push(line);
+    }
 }
 
 /// Extract `archive` into `dest` (created if missing). Returns the number of
 /// files written. Any problem fails the extraction, and an archive that needs
 /// a password can't be extracted (installs use [`extract_with`]).
 pub fn extract(archive: &Path, dest: &Path) -> Result<usize> {
-    let out = extract_with(archive, dest, &mut || Err(anyhow!("Password protected")))?;
+    let out = extract_with(archive, dest, &mut || Err(anyhow!("Password protected")), &|| false)?;
+    if out.disk_full {
+        return Err(crate::fsops::DiskFull::at(dest)).with_context(|| format!("extracting {}", archive.display()));
+    }
     if !out.errors.is_empty() {
         bail!("extracting {}: {}", archive.display(), out.errors.join("; "));
     }
@@ -96,15 +111,23 @@ pub fn extract(archive: &Path, dest: &Path) -> Result<usize> {
 /// is called at most once, when the archive turns out to need a password;
 /// its error (the user cancelled) stops the extraction. `Err` otherwise
 /// means nothing could be extracted at all (an unsupported format, a
-/// destination that can't be created).
-pub fn extract_with(archive: &Path, dest: &Path, password: &mut dyn FnMut() -> Result<String>) -> Result<Extraction> {
-    extract_using(archive, dest, password, find_external_7z().as_deref())
+/// destination that can't be created). It ends as [`Cancelled`] soon after
+/// `stop` says so.
+pub fn extract_with(
+    archive: &Path,
+    dest: &Path,
+    password: &mut dyn FnMut() -> Result<String>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Extraction> {
+    extract_using(archive, dest, password, stop, find_external_7z().as_deref())
 }
 
 /// The password, asked for the first time it is needed.
 struct Passwords<'p> {
     prompt: &'p mut dyn FnMut() -> Result<String>,
     value: Option<String>,
+    /// The user cancelled meanwhile.
+    stop: &'p dyn Fn() -> bool,
 }
 
 impl Passwords<'_> {
@@ -131,7 +154,7 @@ struct Native {
 
 impl Native {
     fn failed(errors: Vec<String>, try_seven_zip: bool) -> Self {
-        Native { extraction: Extraction { files: 0, errors }, try_seven_zip }
+        Native { extraction: Extraction { errors, ..Default::default() }, try_seven_zip }
     }
 }
 
@@ -139,17 +162,18 @@ fn extract_using(
     archive: &Path,
     dest: &Path,
     password: &mut dyn FnMut() -> Result<String>,
+    stop: &dyn Fn() -> bool,
     seven_zip: Option<&Path>,
 ) -> Result<Extraction> {
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
-    let mut passwords = Passwords { prompt: password, value: None };
+    let mut passwords = Passwords { prompt: password, value: None, stop };
     let native = match detect(archive) {
         ArchiveKind::Zip => extract_zip(archive, dest, &mut passwords)?,
         ArchiveKind::SevenZ => extract_7z(archive, dest, &mut passwords)?,
         ArchiveKind::Rar => extract_rar(archive, dest, &mut passwords)?,
         ArchiveKind::Other => Native::failed(Vec::new(), true),
     };
-    if !native.try_seven_zip {
+    if !native.try_seven_zip || native.extraction.disk_full {
         return Ok(native.extraction);
     }
     let Some(seven_zip) = seven_zip else {
@@ -164,7 +188,7 @@ fn extract_using(
         "native extraction failed, falling back to 7-Zip"
     );
     // Start from a clean folder so partial native output can't mix in.
-    let _ = fs::remove_dir_all(dest);
+    let _ = crate::fsops::remove_tree(dest);
     fs::create_dir_all(dest)?;
     match extract_with_7z_exe(seven_zip, archive, dest, &mut passwords)? {
         Some(extraction) => Ok(extraction),
@@ -200,14 +224,19 @@ const COPY_BUFFER: usize = 1 << 20;
 enum CopyError {
     Read(io::Error),
     Write(io::Error),
+    /// The user cancelled.
+    Stopped,
 }
 
-fn copy_entry(target: &Path, reader: &mut dyn Read, buf: &mut [u8]) -> Result<(), CopyError> {
+fn copy_entry(target: &Path, reader: &mut dyn Read, buf: &mut [u8], stop: &dyn Fn() -> bool) -> Result<(), CopyError> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(CopyError::Write)?;
     }
     let mut out = File::create(target).map_err(CopyError::Write)?;
     loop {
+        if stop() {
+            return Err(CopyError::Stopped);
+        }
         let n = match reader.read(buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -219,19 +248,29 @@ fn copy_entry(target: &Path, reader: &mut dyn Read, buf: &mut [u8]) -> Result<()
     Ok(())
 }
 
-/// The disk is full (upstream `isDiskFull` looks for "not enough space").
-pub fn is_disk_full(error: &io::Error) -> bool {
-    // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
-    error.kind() == io::ErrorKind::StorageFull || matches!(error.raw_os_error(), Some(39) | Some(112))
-}
+/// How 7-Zip starts its line about a full disk (upstream `isDiskFull` looks
+/// for "not enough space").
+const DISK_FULL: &str = "ERROR: There is not enough space on the disk.";
 
 /// 7-Zip's line for an entry it couldn't write.
 fn write_error(error: &io::Error, name: &str) -> String {
-    if is_disk_full(error) {
-        format!("ERROR: There is not enough space on the disk. : {name}")
+    write_error_line(crate::fsops::is_disk_full(error), error, name)
+}
+
+fn write_error_line(disk_full: bool, error: &dyn std::fmt::Display, name: &str) -> String {
+    if disk_full {
+        format!("{DISK_FULL} : {name}")
     } else {
         format!("ERROR: Cannot open output file : {error} : {name}")
     }
+}
+
+/// UnRAR only says "Could not create file", whatever the reason: with less
+/// than the entry's `size` (and a little for the file system) `free`, it is
+/// the full disk.
+fn is_out_of_room(size: u64, free: Option<u64>) -> bool {
+    const MARGIN: u64 = 16 << 20;
+    free.is_some_and(|free| free < size.saturating_add(MARGIN))
 }
 
 /// 7-Zip's line for an entry it couldn't read.
@@ -281,6 +320,7 @@ fn extract_zip(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result
     let mut out = Extraction::default();
     let mut try_seven_zip = false;
     let mut buf = vec![0u8; COPY_BUFFER];
+    let stop = passwords.stop;
     for i in 0..zip.len() {
         let header = zip.by_index_data(i).and_then(|e| Ok((e.name()?.to_string(), e.encrypted(), e.is_dir())));
         let (name, encrypted, is_dir) = match header {
@@ -298,7 +338,7 @@ fn extract_zip(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result
         };
         if is_dir {
             if let Err(e) = fs::create_dir_all(&target) {
-                out.errors.push(write_error(&e, &name));
+                out.write_failed(write_error(&e, &name));
             }
             continue;
         }
@@ -329,10 +369,14 @@ fn extract_zip(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result
                 continue;
             }
         };
-        match copy_entry(&target, &mut entry, &mut buf) {
+        match copy_entry(&target, &mut entry, &mut buf, stop) {
             Ok(()) => out.files += 1,
             Err(CopyError::Read(e)) => out.errors.push(read_error(&e, &name, encrypted)),
-            Err(CopyError::Write(e)) => out.errors.push(write_error(&e, &name)),
+            Err(CopyError::Write(e)) => out.write_failed(write_error(&e, &name)),
+            Err(CopyError::Stopped) => bail!(Cancelled),
+        }
+        if out.disk_full {
+            break;
         }
     }
     Ok(Native { extraction: out, try_seven_zip })
@@ -394,6 +438,8 @@ fn extract_7z(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result<
         let mut out = Extraction::default();
         let mut try_seven_zip = false;
         let mut needs_password = false;
+        let mut stopped = false;
+        let stop = passwords.stop;
         let mut buf = vec![0u8; COPY_BUFFER];
         // As `ArchiveReader` does (LZMA2 can decode in parallel).
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
@@ -410,18 +456,33 @@ fn extract_7z(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result<
                 };
                 if entry.is_directory() {
                     if let Err(e) = fs::create_dir_all(&target) {
-                        out.errors.push(write_error(&e, entry.name()));
+                        out.write_failed(write_error(&e, entry.name()));
                     }
                     return Ok(true);
                 }
-                match copy_entry(&target, reader, &mut buf) {
+                match copy_entry(&target, reader, &mut buf, stop) {
                     Ok(()) => out.files += 1,
+                    Err(CopyError::Stopped) => {
+                        stopped = true;
+                        return Ok(false);
+                    }
                     // The decoder reads (and checks) the rest of the entry.
-                    Err(CopyError::Write(e)) => out.errors.push(write_error(&e, entry.name())),
+                    Err(CopyError::Write(e)) => {
+                        out.write_failed(write_error(&e, entry.name()));
+                        if out.disk_full {
+                            return Ok(false);
+                        }
+                    }
                     Err(CopyError::Read(e)) => return Err(sevenz_rust2::Error::from(e)),
                 }
                 Ok(true)
             });
+            if stopped {
+                bail!(Cancelled);
+            }
+            if out.disk_full {
+                return Ok(Native { extraction: out, try_seven_zip: false });
+            }
             match decoded {
                 Ok(_) => {}
                 Err(sevenz_rust2::Error::PasswordRequired) if !encrypted => {
@@ -452,7 +513,7 @@ fn extract_7z(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result<
                 target.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| File::create(&target).map(|_| out.files += 1))
             };
             if let Err(e) = made {
-                out.errors.push(write_error(&e, file.name()));
+                out.write_failed(write_error(&e, file.name()));
             }
         }
         return Ok(Native { extraction: out, try_seven_zip });
@@ -487,6 +548,9 @@ fn extract_rar(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result
         let mut out = Extraction::default();
         let mut try_seven_zip = false;
         loop {
+            if (passwords.stop)() {
+                bail!(Cancelled);
+            }
             let header = match open.read_header() {
                 Ok(Some(header)) => header,
                 Ok(None) => break,
@@ -505,6 +569,7 @@ fn extract_rar(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result
             };
             let name = header.entry().filename.to_string_lossy().replace('\\', "/");
             let entry_encrypted = header.entry().is_encrypted();
+            let size = header.entry().unpacked_size;
             let wanted = header.entry().is_file() && safe_join(dest, &name).is_some();
             if header.entry().is_file() && !wanted {
                 tracing::warn!(entry = name, "skipping unsafe rar entry");
@@ -526,7 +591,11 @@ fn extract_rar(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result
                         Code::BadData if entry_encrypted => format!("ERROR: CRC Failed in encrypted file. Wrong password? : {name}"),
                         Code::BadData => format!("ERROR: CRC Failed : {name}"),
                         Code::ERead | Code::EOpen | Code::EndArchive => "Unexpected end of archive".to_string(),
-                        Code::ECreate | Code::EWrite | Code::EClose => format!("ERROR: Cannot open output file : {e} : {name}"),
+                        Code::ECreate | Code::EWrite | Code::EClose => {
+                            let full = is_out_of_room(size, crate::interface::free_space(dest));
+                            out.disk_full |= full;
+                            write_error_line(full, &e, &name)
+                        }
                         Code::UnknownFormat | Code::Unknown => {
                             try_seven_zip = true;
                             format!("ERROR: Unsupported Method : {name}")
@@ -627,16 +696,34 @@ fn extract_with_7z_exe(seven_zip: &Path, archive: &Path, dest: &Path, passwords:
             // 7-Zip may not ask (the archive isn't encrypted) and close its input first.
             let _ = writeln!(stdin, "{password}");
         }
-        let output = match child.wait_with_output() {
-            Ok(output) => output,
-            Err(e) => {
-                tracing::warn!(seven_zip = %seven_zip.display(), "running 7-Zip: {e}");
-                return Ok(None);
+        // Read on the side, so a full pipe can't hold 7-Zip up.
+        let mut pipe = child.stderr.take();
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(pipe) = &mut pipe {
+                let _ = pipe.read_to_end(&mut out);
+            }
+            out
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if (passwords.stop)() => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(Cancelled);
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    tracing::warn!(seven_zip = %seven_zip.display(), "running 7-Zip: {e}");
+                    return Ok(None);
+                }
             }
         };
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = reader.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr);
         if known.is_none()
-            && !output.status.success()
+            && !status.success()
             && (stderr.contains("Break signaled") || stderr.to_ascii_lowercase().contains("password"))
         {
             passwords.get()?;
@@ -645,14 +732,15 @@ fn extract_with_7z_exe(seven_zip: &Path, archive: &Path, dest: &Path, passwords:
             continue;
         }
         let files = walkdir::WalkDir::new(dest).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).count();
-        let errors = match output.status.code() {
+        let errors = match status.code() {
             Some(0) => Vec::new(),
             code => {
                 let lines = seven_zip_errors(&stderr, archive);
                 if lines.is_empty() { vec![format!("7-Zip exited with code {}", code.unwrap_or(-1))] } else { lines }
             }
         };
-        return Ok(Some(Extraction { files, errors }));
+        let disk_full = errors.iter().any(|e| e.to_lowercase().contains("not enough space"));
+        return Ok(Some(Extraction { files, errors, disk_full }));
     }
 }
 

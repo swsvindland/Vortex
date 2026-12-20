@@ -427,14 +427,13 @@ impl Engine {
                 let staging = self.paths.staging(game.id());
                 let folders: Vec<PathBuf> = removed.iter().map(|id| staging.join(id)).collect();
                 tokio::task::spawn_blocking(move || {
+                    let mut failed = Vec::new();
                     for f in folders {
-                        if let Err(e) = std::fs::remove_dir_all(&f)
-                            && e.kind() != std::io::ErrorKind::NotFound
-                        {
-                            return Err(anyhow!("deleting {}: {e}", f.display()));
+                        if let Err(e) = crate::fsops::remove_tree(&f) {
+                            failed.push(format!("{}: {e}", f.display()));
                         }
                     }
-                    Ok(())
+                    if failed.is_empty() { Ok(()) } else { Err(anyhow!("Some mod folders could not be deleted:\n{}", failed.join("\n"))) }
                 })
                 .await??;
             }

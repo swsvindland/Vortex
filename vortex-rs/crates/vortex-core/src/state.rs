@@ -315,6 +315,34 @@ pub struct ModEntry {
     pub attributes: Map<String, Value>,
 }
 
+/// A mod of a collection that could not be installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedMember {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub optional: bool,
+    /// It has to be downloaded by hand; nothing went wrong.
+    #[serde(default)]
+    pub manual: bool,
+    pub reason: String,
+}
+
+impl FailedMember {
+    /// `None` when the mod isn't a failed one.
+    pub(crate) fn of(m: &crate::engine::MemberView) -> Option<Self> {
+        use crate::engine::MemberStatus;
+        matches!(m.status, MemberStatus::Failed | MemberStatus::Manual).then(|| Self {
+            name: m.name.clone(),
+            version: m.version.clone(),
+            optional: m.optional,
+            manual: m.status == MemberStatus::Manual,
+            reason: m.message.clone().unwrap_or_default(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionEntry {
     pub slug: String,
@@ -335,6 +363,13 @@ pub struct CollectionEntry {
     pub optional: usize,
     #[serde(default)]
     pub failed: Vec<String>,
+    /// The mods that could not be installed, optional ones too, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<FailedMember>,
+    /// Its optional mods were to be installed too: going on with a stopped
+    /// install, or retrying the failed mods, includes them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_optional: bool,
     /// Raw `loadOrder` from collection.json, applied after deploy.
     #[serde(default)]
     pub load_order: Option<Value>,

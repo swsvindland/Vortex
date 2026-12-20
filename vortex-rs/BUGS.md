@@ -1,58 +1,64 @@
 # Bugs found in testing
 
-Reported while testing on a real PC, from 2026-12-18. Not investigated unless it says so.
+Reported while testing on a real PC, from 2026-12-18. All nine were fixed on
+2026-12-20, with tests where a test can show it. Not checked yet: the fixes to #5 with
+a disk that is really full during a large download from Nexus Mods (the tests make the
+installs fail with Windows' "disk full" error instead).
 
 1. **Only one managed game at a time.** With Cyberpunk 2077 managed, selecting
-   Skyrim takes over from it instead of adding a second managed game. Expected, as
-   in Vortex: both stay managed, and you switch between them. The Games page shows
-   it: Skyrim has the MANAGED badge, and Cyberpunk is back to a "Manage" button.
+   Skyrim took over from it instead of adding a second managed game.
 
-2. **Games page: misaligned header buttons.** "Import from Vortex..." is taller than
-   "Scan for missing games" next to it (about 54 px against 40 px in the screenshot),
-   so their tops line up but their bottoms don't. Expected: the same height. Seen in
-   `a96a2e8e0` or later (the header has the Help button).
+   Fixed: a game stays managed once it was chosen, and all managed games are in the
+   bar on the left. Switching waits for what is running (an install, a deployment, a
+   removal) and says so. A first start no longer chooses Cyberpunk by itself.
+   `managed_games.rs`.
 
-3. **Games page: empty space on the right.** The two columns of game cards stop well
-   before the right edge (about 270 px unused in the screenshot). Expected: the cards
-   fill the width.
+2. **Games page: misaligned header buttons.** "Import from Vortex..." was taller than
+   "Scan for missing games" next to it. Fixed: both are the same size.
 
-4. **Games page: text wraps when there is space.** In a card, the folder path breaks
-   over three lines while there is a wide gap between the "Folder" label and the path,
-   and unused space beside the cards (#3). "Open Mod Folder" also drops to a second
-   row of buttons. Expected: the path and the buttons use the free width first.
+3. **Games page: empty space on the right.** The cards had a fixed width. Fixed: as many
+   columns as fit, and the cards fill the width.
+
+4. **Games page: text wraps when there is space.** The label column was too wide. Fixed:
+   the folder path stays on one line (cut off at the end, whole in its tooltip), and the
+   buttons stay in one row.
 
 5. **A full disk breaks a collection install.** The disk filled up while installing
    Blood and Lust (Skyrim SE, about 1,450 mods). After freeing space, the install
    couldn't be canceled or restarted, so the failed mods couldn't be fetched again.
-   Expected: the install pauses with a clear "disk full" message, and Cancel, Resume
-   and retrying the failed mods all work once there is space.
 
-   From the log (2026-12-18, local time, build `a96a2e8e0`):
-   - 22:05:50 to 22:06:20: saving the game state and the download index failed with
-     os error 112 (disk full). The install kept going.
-   - 22:06:17: Glenmoril SE failed with "Cannot open output file : Could not create
-     file". This wasn't recognized as a full disk, so "Archive damaged" was shown for a
-     good archive. It was answered at 22:18:17 with Continue, so the mod is recorded as
-     installed with `Glenmoril.bsa` missing, and a resumed install will reuse it as is.
-   - 22:21:08: "5 required mods could not be installed", then "Collection install
-     cancelled". The cancel only showed once the whole run had ended.
-   - Blood and Lust LODGen and Faultier's PBR Skyrim AIO 2k failed on the full disk.
-     Both have folders in staging but aren't in the mod list (probably leftovers).
+   Causes, from the log (2026-12-18, build `a96a2e8e0`) and the code:
+   - UnRAR doesn't say why it can't write a file, so a full disk was taken for a
+     damaged archive. "Archive damaged" stayed open for 12 minutes and was answered with
+     Continue: Glenmoril SE was recorded as installed with `Glenmoril.bsa` missing.
+   - Cancel was only looked at between phases, and not while a question was open.
+   - A download whose write failed counted bytes that never reached the disk. Going on
+     from there left a hole in the file.
+   - The state couldn't be saved, and nobody was told.
 
-6. **A click can get lost.** From the log, 21:43:15, not reported by the user: "dispatching
-   input for window: RefCell already borrowed" (`gpui` `window.rs:2520`).
+   Fixed: the install pauses with the name of the full drive and goes on with Resume.
+   Cancel works at any time, also while paused or while a mod is asking something.
+   Resume fetches archives again that are damaged or aren't the collection's file. A
+   failed save is shown, and tried again until it works.
 
-7. **"Mods need attention" leads nowhere.** The text says mods need attention but not
-   which ones. Expected: a link that opens the list of the mods that failed, with the
-   reason for each (and ideally a retry).
+   A later resume ended with two failed mods (Sharp teeth Full SkyPatcher, Save and Load
+   Accelerator For SKSE Cosaves). Why is unknown: the reason wasn't logged. It is now.
 
-8. **Removing a collection shows no progress.** The app only says it is applying.
-   Expected: progress like during an install, with a progress bar, what is being
-   removed and how much is left.
+6. **The window drops input when it is brought to the front.** Found in the log
+   ("dispatching input for window: RefCell already borrowed"), not reported by the user.
+   It wasn't a click: starting Vortex RS a second time raised the window in the middle of
+   an update, and the key state Windows sends at that moment was dropped. Fixed: the
+   window is raised after the update.
 
-9. **Leftover files after a full disk and after removing a collection.** Found while
-   checking disk space on 2026-12-19, not reported by the user. With no Skyrim mods
-   left in the app, these were still there:
-   - `skyrimse/mods`: one unpacking folder (`GLENMORIL SE … .extract`, 214 MB) and
-     three `collection-*` folders (about 3 MB) that the mod list doesn't know.
-   - `state.json.*.tmp` and `downloads.json.*.tmp` from the failed saves.
+7. **"Mods need attention" leads nowhere.** Fixed: it is a link to the mods that failed,
+   each with its whole reason, also after a restart. "Retry failed mods" tries them again.
+
+8. **Removing a collection shows no progress.** Fixed: the Collections page shows the
+   step, a progress bar, how much is left and the time. The Apply button shows a
+   percentage while it deploys.
+
+9. **Leftover files after a full disk and after removing a collection.** Unpacking
+   folders, `collection-*` folders and `*.json.*.tmp` files stayed behind. Fixed:
+   deleting waits for files that are briefly in use, and what is still left is removed
+   the next time the game is opened. Folders Vortex RS doesn't know stay if there are
+   files in them. `leftovers.rs`.

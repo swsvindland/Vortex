@@ -487,7 +487,10 @@ fn rehearse_one(
             let dir = staging.join(&folder);
             if let Some(patches) = spec.patches.as_ref().filter(|p| !p.is_empty()) {
                 let patch_dir = collection_folder.join("patches").join(&spec.name);
-                outcome.warnings.extend(super::install::apply_patches(&dir, &patch_dir, patches));
+                match super::install::apply_patches(&dir, &patch_dir, patches) {
+                    Ok(warnings) => outcome.warnings.extend(warnings),
+                    Err(e) => outcome.warnings.push(format!("{e:#}")),
+                }
             }
             r.status = "installed".into();
             r.installer = outcome.installer.clone();

@@ -302,7 +302,7 @@ fn taking_over_vortexs_deployment() {
     let changes = crate::external_changes::detect(&manifest_path, &game_dir, &mods).unwrap();
     assert_eq!(changes.len(), 1);
     assert!(changes[0].path.ends_with("c.txt"));
-    let r = deploy::deploy_full(game.as_ref(), &game_dir, &staging, &mods, &manifest_path, DeployMethod::Hardlink, &HashMap::new())
+    let r = deploy::deploy_full(game.as_ref(), &game_dir, &staging, &mods, &manifest_path, DeployMethod::Hardlink, &HashMap::new(), &Default::default())
         .unwrap();
     assert_eq!((r.linked, r.removed, r.unchanged), (0, 0, 3), "{r:?}");
 

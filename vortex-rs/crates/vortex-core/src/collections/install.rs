@@ -22,15 +22,24 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use super::types::{CollectionJson, CollectionMod, ModReference, SourceType, UpdatePolicy};
-use crate::engine::{CollectionInstall, Engine, InstallStage, Level, MemberStatus, MemberView};
+use crate::engine::{CollectionInstall, DeploySummary, Engine, InstallStage, Level, MemberStatus, MemberView, NoteAction, NoteCommand};
+use crate::fsops::{DiskFull, discard_tree, remove_tree};
 use crate::games::GameSupport;
-use crate::install::pipeline::{InstallRequest, install};
+use crate::install::Cancelled;
+use crate::install::pipeline::{ArchiveBroken, DeleteArchive, InstallRequest, install};
+use crate::notifications::Note;
 use crate::nexus::nxm::parse_collection_reference;
 use crate::profiles::ProfileTarget;
-use crate::state::{CollectionEntry, DownloadEntry, DownloadIndex, DownloadOrigin, ModEntry, ModRule, NexusRef, RuleKind};
+use crate::state::{
+    CollectionEntry, DownloadEntry, DownloadIndex, DownloadOrigin, FailedMember, ModEntry, ModRule, NexusRef, RuleKind,
+};
+
+/// How often something that waits looks whether the install was cancelled.
+const POLL: Duration = Duration::from_millis(250);
 
 const REVISION_QUERY: &str = r#"
 query collectionRevision($slug: String!, $viewAdultContent: Boolean, $revision: Int) {
@@ -162,18 +171,128 @@ impl Ctx {
         self.plans.lock()[i].status = status;
         self.view(|v| {
             v.members[i].status = status;
-            if message.is_some() || status == MemberStatus::Installed {
-                v.members[i].message = message;
-            }
+            v.members[i].message = message;
         });
     }
 
     fn cancelled(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
-            bail!("cancelled");
+            bail!(Cancelled);
         }
         Ok(())
     }
+
+    /// Waiting for free space on a drive.
+    fn paused(&self) -> bool {
+        self.engine.snapshot().installs.iter().any(|i| i.slug == self.slug && i.paused.is_some())
+    }
+
+    /// A slot of `sem` to work in; none is given out while the install is paused.
+    async fn slot(&self, sem: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+        loop {
+            self.cancelled()?;
+            if self.paused() {
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            tokio::select! {
+                slot = sem.clone().acquire_owned() => {
+                    let slot = slot?;
+                    self.cancelled()?;
+                    if !self.paused() {
+                        return Ok(slot);
+                    }
+                }
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+
+    /// The drive of `folder` is full. Every other mod would fail the same way,
+    /// so the install pauses until the user made room. Without a window there
+    /// is no one to do that: the error ends the install.
+    fn out_of_space(&self, e: &anyhow::Error, folder: &Path) -> Result<()> {
+        let full = e.downcast_ref::<DiskFull>().cloned().unwrap_or_else(|| DiskFull::at(folder));
+        if !self.engine.is_interactive() {
+            return Err(full.into());
+        }
+        if self.paused() {
+            return Ok(());
+        }
+        tracing::warn!(collection = self.slug, "pausing: {e:#}");
+        let name = self.view(|v| {
+            v.paused = Some(full.volume.clone());
+            v.name.clone()
+        });
+        self.engine.send_note(
+            Note::new(
+                Level::Warning,
+                format!("{} is paused: {full}\nFree up some space, then click Resume.", name.unwrap_or_default()),
+            )
+            .id(paused_key(&self.slug))
+            .actions(vec![NoteAction { label: "Resume".into(), command: NoteCommand::ResumeInstall(self.slug.clone()) }]),
+        );
+        Ok(())
+    }
+
+    /// Deploy, waiting for free space when there is none.
+    async fn deploy(&self, run_tools: bool) -> Result<DeploySummary> {
+        loop {
+            match self.engine.deploy_with(run_tools).await {
+                Err(e) if DiskFull::caused(&e) => {
+                    self.out_of_space(&e, &self.game_dir)?;
+                    while self.paused() {
+                        self.cancelled()?;
+                        tokio::time::sleep(POLL).await;
+                    }
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// Take in what a member's download or install came to; `true` when it is
+    /// installed now.
+    fn member_finished(&self, event: Event) -> bool {
+        match event {
+            Event::Downloaded(i, Ok((path, md5, size, file_id))) => {
+                {
+                    let mut plans = self.plans.lock();
+                    plans[i].payload = Some(Payload::Archive(path));
+                    plans[i].archive_md5 = md5;
+                    plans[i].archive_size = Some(size);
+                    plans[i].resolved_file_id = Some(file_id);
+                }
+                self.set_status(i, MemberStatus::Downloaded, None);
+            }
+            Event::Installed(i, Ok(mod_id)) => {
+                self.plans.lock()[i].mod_id = Some(mod_id.clone());
+                self.view(|v| v.members[i].mod_id = Some(mod_id));
+                self.set_status(i, MemberStatus::Installed, None);
+                return true;
+            }
+            // Stopped with the install: nothing is wrong with the mod.
+            Event::Downloaded(i, Err(_)) | Event::Installed(i, Err(_)) if self.cancelled().is_err() => {
+                self.set_status(i, MemberStatus::Pending, None);
+            }
+            Event::Downloaded(i, Err(e)) | Event::Installed(i, Err(e)) => {
+                let name = self.plans.lock()[i].spec.name.clone();
+                tracing::warn!(collection = self.slug, member = name, "could not be installed: {e:#}");
+                self.set_status(i, MemberStatus::Failed, Some(format!("{e:#}")));
+            }
+        }
+        false
+    }
+
+    /// The members that could not be installed, and why.
+    fn failures(&self) -> Vec<FailedMember> {
+        self.view(|v| v.members.iter().filter_map(FailedMember::of).collect()).unwrap_or_default()
+    }
+}
+
+/// The id of the notification about a paused install.
+fn paused_key(slug: &str) -> String {
+    format!("collection-paused-{slug}")
 }
 
 impl Engine {
@@ -204,20 +323,32 @@ impl Engine {
         self.spawn(async move { this.begin_collection_install_async(&slug, &profile, switch, include_optional).await });
     }
 
+    /// Stop a collection install: what it asks goes away, downloads and
+    /// unpacking end, and a deployment that runs is finished.
     pub fn cancel_collection_install(&self, slug: &str) {
-        if let Some(i) = self.snapshot().installs.iter().find(|i| i.slug == slug) {
-            i.cancel.store(true, Ordering::Relaxed);
+        // Changes what is shown (`CollectionInstall::cancelling`).
+        self.mutate(|s| {
+            if let Some(i) = s.installs.iter().find(|i| i.slug == slug) {
+                i.cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        self.cancel_collection_downloads(slug);
+    }
+
+    fn cancel_collection_downloads(&self, slug: &str) {
+        for d in self.snapshot().active_downloads.iter().filter(|d| d.collection.as_deref() == Some(slug)) {
+            d.progress.cancel();
         }
-        let ids: Vec<_> = self
-            .snapshot()
-            .active_downloads
-            .iter()
-            .filter(|d| d.collection.as_deref() == Some(slug))
-            .map(|d| d.progress.clone())
-            .collect();
-        for p in ids {
-            p.cancel();
-        }
+    }
+
+    /// There is room again: go on with an install that paused on a full disk.
+    pub fn continue_collection_install(&self, slug: &str) {
+        self.mutate(|s| {
+            if let Some(i) = s.installs.iter_mut().find(|i| i.slug == slug) {
+                i.paused = None;
+            }
+        });
+        self.dismiss_note(&paused_key(slug));
     }
 
     /// Add and install in one go, without asking (the CLI): `target` picks
@@ -255,6 +386,7 @@ impl Engine {
         if self.snapshot().installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
             bail!("That collection is already being installed");
         }
+        self.not_being_removed(&slug)?;
         let cancel = Arc::new(AtomicBool::new(false));
         self.mutate(|s| {
             s.installs.retain(|i| i.slug != slug);
@@ -326,6 +458,7 @@ impl Engine {
         if !self.nexus.has_api_key() {
             bail!("Log in to Nexus Mods first (Settings → Nexus Mods)");
         }
+        self.not_being_removed(slug)?;
         let revision = {
             let s = self.snapshot();
             if s.installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
@@ -360,6 +493,7 @@ impl Engine {
             v.elapsed = None;
             v.error = None;
             v.current_phase = None;
+            v.paused = None;
             v.profile = Some(profile.to_string());
         });
         let premium = match self.nexus.user() {
@@ -371,12 +505,27 @@ impl Engine {
         let result = self
             .run_collection(game, game_dir, domain, slug, revision, profile, include_optional, cancel.clone(), premium)
             .await;
-        let was_cancelled = cancel.load(Ordering::Relaxed);
+        let was_cancelled = self.install_ended(slug, started, &cancel, &result);
+        self.flush();
+        if was_cancelled {
+            self.notify(Level::Warning, "Collection install cancelled");
+            return Ok(());
+        }
+        result
+    }
+
+    /// The install of `slug` came to its end: show how. True when the user
+    /// cancelled it. Removing the collection waits for this.
+    fn install_ended(&self, slug: &str, started: Instant, cancel: &AtomicBool, result: &Result<()>) -> bool {
+        // Cancelled when it was already through: it is installed.
+        let was_cancelled = result.is_err() && cancel.load(Ordering::Relaxed);
+        self.dismiss_note(&paused_key(slug));
         self.mutate(|s| {
             if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
                 v.elapsed = Some(started.elapsed());
                 v.current_phase = None;
-                match &result {
+                v.paused = None;
+                match result {
                     Ok(()) => v.stage = InstallStage::Done,
                     Err(_) if was_cancelled => v.stage = InstallStage::Cancelled,
                     Err(e) => {
@@ -386,12 +535,7 @@ impl Engine {
                 }
             }
         });
-        self.flush();
-        if was_cancelled {
-            self.notify(Level::Warning, "Collection install cancelled");
-            return Ok(());
-        }
-        result
+        was_cancelled
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -422,6 +566,9 @@ impl Engine {
         }
         // Reuses the archive and folder the add step left.
         let (meta, collection_folder, folder_name) = self.fetch_collection(game.id(), slug, revision).await?;
+        if cancel.load(Ordering::Relaxed) {
+            bail!(Cancelled);
+        }
         self.install_from_folder(
             game,
             game_dir,
@@ -521,8 +668,16 @@ impl Engine {
                     done.path
                 }
             };
+            // In place only once it is complete: `collection.json` is there
+            // before the bundled mods are.
             let dest = collection_folder.clone();
-            tokio::task::spawn_blocking(move || crate::archive::extract(&archive, &dest)).await??;
+            let unpacking = staging_root.join(format!("{folder_name}.extract"));
+            tokio::task::spawn_blocking(move || {
+                remove_tree(&unpacking).and_then(|()| remove_tree(&dest)).context("removing what an earlier try left")?;
+                crate::archive::extract(&archive, &unpacking).inspect_err(|_| discard_tree(&unpacking))?;
+                fs::rename(&unpacking, &dest).with_context(|| format!("finalizing {}", dest.display()))
+            })
+            .await??;
         }
         let meta = CollectionMeta {
             slug: slug.clone(),
@@ -577,6 +732,9 @@ impl Engine {
         let optional = collection.mods.len() - required;
         let skip_plugin_rules =
             self.snapshot().installs.iter().find(|i| i.slug == slug).is_some_and(|i| i.skip_plugin_rules);
+        // Going on with a revision whose optional mods were wanted too.
+        let include_optional = include_optional
+            || self.snapshot().game_state.collections.get(&slug).is_some_and(|c| c.revision == rev_no && c.with_optional);
         // A new revision replaces the old one: its unpacked folder goes.
         let replaced = self
             .snapshot()
@@ -587,7 +745,7 @@ impl Engine {
             .filter(|f| *f != folder_name && !f.is_empty() && !f.contains(['/', '\\']) && f != "..");
         if let Some(old) = replaced {
             let dir = self.paths.staging(game.id()).join(old);
-            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(dir)).await;
+            let _ = tokio::task::spawn_blocking(move || discard_tree(&dir)).await;
         }
         self.mutate_persisted(|s| {
             if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
@@ -613,6 +771,8 @@ impl Engine {
                     required,
                     optional,
                     failed: Vec::new(),
+                    failures: Vec::new(),
+                    with_optional: include_optional,
                     load_order: collection.load_orders(),
                     plugin_setup: game.loot().map(|_| collection.plugin_setup()),
                     skip_plugin_rules,
@@ -653,112 +813,30 @@ impl Engine {
         prepare(&ctx, include_optional).await?;
         ctx.cancelled()?;
 
-        // 5. Downloads (all phases, earliest phase first).
+        // 5. and 6. Download and install the members.
         let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-        let mut to_download: Vec<usize> = ctx
-            .plans
-            .lock()
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.status == MemberStatus::Pending)
-            .map(|(i, _)| i)
-            .collect();
-        to_download.sort_by_key(|&i| ctx.plans.lock()[i].spec.phase());
-        for i in to_download {
-            let ctx = ctx.clone();
-            let tx = tx.clone();
-            self.rt_spawn(async move {
-                let r = download_member(&ctx, i).await;
-                let _ = tx.send(Event::Downloaded(i, r));
+        let mut tasks = JoinSet::new();
+        if let Err(e) = self.install_members(&ctx, &tx, &mut rx, &mut tasks).await {
+            // Nothing may go on behind the user's back (or a collection's that
+            // is being removed): every member stops before this returns.
+            let by_user = ctx.cancel.swap(true, Ordering::SeqCst);
+            self.cancel_collection_downloads(&slug);
+            while tasks.join_next().await.is_some() {}
+            while let Ok(event) = rx.try_recv() {
+                ctx.member_finished(event);
+            }
+            if !by_user {
+                ctx.cancel.store(false, Ordering::SeqCst);
+            }
+            let failures = ctx.failures();
+            self.mutate_persisted(|s| {
+                if let Some(c) = s.game_state.collections.get_mut(&slug) {
+                    c.failures = failures;
+                }
             });
+            return Err(e);
         }
-
-        // 6. Install phase by phase.
-        self.mutate(|s| {
-            if let Some(v) = s.installs.iter_mut().find(|i| i.slug == slug) {
-                v.stage = InstallStage::Installing;
-            }
-        });
-        let phases: BTreeSet<u32> = ctx
-            .plans
-            .lock()
-            .iter()
-            .filter(|p| p.status != MemberStatus::Skipped)
-            .map(|p| p.spec.phase())
-            .collect();
-        for phase in phases {
-            ctx.view(|v| v.current_phase = Some(phase));
-            let mut installed_this_phase = 0usize;
-            loop {
-                ctx.cancelled()?;
-                // Start installs that are ready.
-                let ready: Vec<usize> = {
-                    let mut plans = ctx.plans.lock();
-                    plans
-                        .iter_mut()
-                        .enumerate()
-                        .filter(|(_, p)| {
-                            p.spec.phase() <= phase && p.status == MemberStatus::Downloaded && !p.install_started
-                        })
-                        .map(|(i, p)| {
-                            p.install_started = true;
-                            i
-                        })
-                        .collect()
-                };
-                for i in ready {
-                    let ctx = ctx.clone();
-                    let tx = tx.clone();
-                    self.rt_spawn(async move {
-                        let r = install_member(&ctx, i).await;
-                        let _ = tx.send(Event::Installed(i, r));
-                    });
-                }
-                let phase_done = ctx
-                    .plans
-                    .lock()
-                    .iter()
-                    .filter(|p| p.spec.phase() <= phase)
-                    .all(|p| p.status.is_terminal());
-                if phase_done {
-                    break;
-                }
-                match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
-                    Ok(Some(Event::Downloaded(i, r))) => match r {
-                        Ok((path, md5, size, file_id)) => {
-                            {
-                                let mut plans = ctx.plans.lock();
-                                plans[i].payload = Some(Payload::Archive(path));
-                                plans[i].archive_md5 = md5;
-                                plans[i].archive_size = Some(size);
-                                plans[i].resolved_file_id = Some(file_id);
-                            }
-                            ctx.set_status(i, MemberStatus::Downloaded, None);
-                        }
-                        Err(e) => {
-                            let status = if ctx.cancel.load(Ordering::Relaxed) { MemberStatus::Skipped } else { MemberStatus::Failed };
-                            ctx.set_status(i, status, Some(format!("{e:#}")));
-                        }
-                    },
-                    Ok(Some(Event::Installed(i, r))) => match r {
-                        Ok(mod_id) => {
-                            installed_this_phase += 1;
-                            ctx.plans.lock()[i].mod_id = Some(mod_id.clone());
-                            ctx.view(|v| v.members[i].mod_id = Some(mod_id));
-                            ctx.set_status(i, MemberStatus::Installed, None);
-                        }
-                        Err(e) => ctx.set_status(i, MemberStatus::Failed, Some(format!("{e:#}"))),
-                    },
-                    Ok(None) | Err(_) => {}
-                }
-            }
-            if installed_this_phase > 0 && deploys {
-                ctx.undeployed.store(false, Ordering::Release);
-                ctx.view(|v| v.stage = InstallStage::Deploying);
-                self.deploy_with(false).await.with_context(|| format!("deploying phase {phase}"))?;
-                ctx.view(|v| v.stage = InstallStage::Installing);
-            }
-        }
+        ctx.cancelled()?;
 
         // 7. Rules, final deploy, load order.
         ctx.view(|v| v.stage = InstallStage::Finalizing);
@@ -788,7 +866,10 @@ impl Engine {
         }
         let deployed_files = if deploys {
             ctx.view(|v| v.stage = InstallStage::Deploying);
-            let summary = self.deploy_now().await?;
+            ctx.cancelled()?;
+            let summary = ctx.deploy(true).await?;
+            // It isn't interrupted, but it doesn't make a cancelled install a finished one.
+            ctx.cancelled()?;
             // The phase deploys already linked most files, so the final
             // deploy's `linked` is ~0: count what is deployed in total.
             Some(summary.report.linked + summary.report.unchanged)
@@ -804,10 +885,12 @@ impl Engine {
             .filter(|p| !p.spec.optional && matches!(p.status, MemberStatus::Failed | MemberStatus::Manual))
             .map(|p| p.spec.name.clone())
             .collect();
+        let failures = ctx.failures();
         self.mutate_persisted(|s| {
             if let Some(c) = s.game_state.collections.get_mut(&slug) {
                 c.completed_at = Some(Utc::now());
                 c.failed = failed.clone();
+                c.failures = failures;
             }
         });
         let installed = ctx.plans.lock().iter().filter(|p| p.status == MemberStatus::Installed).count();
@@ -839,13 +922,108 @@ impl Engine {
         }
     }
 
-    fn rt_spawn<F>(&self, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        tokio::spawn(fut);
+    /// Download the members (all phases at once, the earliest first) and
+    /// install them phase by phase, each deployed before the next. The
+    /// members work in `tasks`; on an error the caller stops them.
+    async fn install_members(
+        self: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        tx: &mpsc::UnboundedSender<Event>,
+        rx: &mut mpsc::UnboundedReceiver<Event>,
+        tasks: &mut JoinSet<()>,
+    ) -> Result<()> {
+        let download = |tasks: &mut JoinSet<()>, i: usize| {
+            let (ctx, tx) = (ctx.clone(), tx.clone());
+            tasks.spawn(async move {
+                let r = download_member(&ctx, i).await;
+                let _ = tx.send(Event::Downloaded(i, r));
+            });
+        };
+        let mut to_download: Vec<(u32, usize)> = ctx
+            .plans
+            .lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.status == MemberStatus::Pending)
+            .map(|(i, p)| (p.spec.phase(), i))
+            .collect();
+        to_download.sort_unstable();
+        for (_, i) in to_download {
+            download(tasks, i);
+        }
+
+        ctx.view(|v| v.stage = InstallStage::Installing);
+        let phases: BTreeSet<u32> = ctx
+            .plans
+            .lock()
+            .iter()
+            .filter(|p| p.status != MemberStatus::Skipped)
+            .map(|p| p.spec.phase())
+            .collect();
+        for phase in phases {
+            ctx.view(|v| v.current_phase = Some(phase));
+            let mut installed_this_phase = 0usize;
+            loop {
+                ctx.cancelled()?;
+                // Start installs that are ready.
+                let ready: Vec<usize> = {
+                    let mut plans = ctx.plans.lock();
+                    plans
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            p.spec.phase() <= phase && p.status == MemberStatus::Downloaded && !p.install_started
+                        })
+                        .map(|(i, p)| {
+                            p.install_started = true;
+                            i
+                        })
+                        .collect()
+                };
+                for i in ready {
+                    let (ctx, tx) = (ctx.clone(), tx.clone());
+                    tasks.spawn(async move {
+                        let r = install_member(&ctx, i).await;
+                        let _ = tx.send(Event::Installed(i, r));
+                    });
+                }
+                let phase_done = ctx
+                    .plans
+                    .lock()
+                    .iter()
+                    .filter(|p| p.spec.phase() <= phase)
+                    .all(|p| p.status.is_terminal());
+                if phase_done {
+                    break;
+                }
+                let Ok(Some(event)) = tokio::time::timeout(POLL, rx.recv()).await else { continue };
+                match event {
+                    // Not the mod's fault: it has another go once there is room.
+                    Event::Downloaded(i, Err(e)) if DiskFull::caused(&e) && ctx.cancelled().is_ok() => {
+                        ctx.out_of_space(&e, &self.paths.downloads(ctx.game.id()))?;
+                        ctx.set_status(i, MemberStatus::Pending, Some(WAITS_FOR_SPACE.into()));
+                        download(tasks, i);
+                    }
+                    Event::Installed(i, Err(e)) if DiskFull::caused(&e) && ctx.cancelled().is_ok() => {
+                        ctx.out_of_space(&e, &self.paths.staging(ctx.game.id()))?;
+                        ctx.plans.lock()[i].install_started = false;
+                        ctx.set_status(i, MemberStatus::Downloaded, Some(WAITS_FOR_SPACE.into()));
+                    }
+                    event => installed_this_phase += usize::from(ctx.member_finished(event)),
+                }
+            }
+            if installed_this_phase > 0 && ctx.deploys {
+                ctx.undeployed.store(false, Ordering::Release);
+                ctx.view(|v| v.stage = InstallStage::Deploying);
+                ctx.deploy(false).await.with_context(|| format!("deploying phase {phase}"))?;
+                ctx.view(|v| v.stage = InstallStage::Installing);
+            }
+        }
+        Ok(())
     }
 }
+
+const WAITS_FOR_SPACE: &str = "Waits for free disk space";
 
 /// One row per collection member, all pending.
 fn member_views(collection: &CollectionJson) -> Vec<MemberView> {
@@ -952,7 +1130,17 @@ async fn prepare(ctx: &Arc<Ctx>, include_optional: bool) -> Result<()> {
                         .as_deref()
                         .and_then(|m| s.downloads.by_md5(m))
                         .or_else(|| spec.nexus_ids().and_then(|(m, f)| s.downloads.by_nexus(m, f)))
-                        .map(|d| (d.path.clone(), d.md5.clone(), d.size))
+                        .map(|d| (d.clone(), s.downloads.broken.contains_key(&d.id)))
+                };
+                // A damaged one would only fail again: download it anew. The
+                // same file on the website always has the same checksum.
+                let found = match found {
+                    Some((d, broken)) if d.origin == DownloadOrigin::Own && (broken || differs(d.md5.as_deref(), spec.source.md5.as_deref())) => {
+                        tracing::info!(archive = %d.path.display(), "downloading a damaged archive again");
+                        engine.delete_downloads(std::slice::from_ref(&d.id))?;
+                        None
+                    }
+                    found => found.map(|(d, _)| (d.path, d.md5, d.size)),
                 };
                 if let Some((path, md5, size)) = found {
                     let mut plans = ctx.plans.lock();
@@ -1038,6 +1226,11 @@ async fn prepare(ctx: &Arc<Ctx>, include_optional: bool) -> Result<()> {
     Ok(())
 }
 
+/// Both checksums are known and not the same.
+fn differs(a: Option<&str>, b: Option<&str>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b))
+}
+
 pub(crate) fn find_installed<'a>(mods: &'a BTreeMap<String, ModEntry>, spec: &CollectionMod, slug: &str) -> Option<&'a ModEntry> {
     let spec_hash = spec.spec_hash();
     mods.values().find(|m| {
@@ -1087,7 +1280,7 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
     let name = spec.source.logical_filename.clone().unwrap_or_else(|| spec.name.clone());
     if spec.source.kind == SourceType::Direct {
         let url = spec.source.url.clone().ok_or_else(|| anyhow!("direct download without a URL"))?;
-        let _permit = engine.dl_sem.clone().acquire_owned().await?;
+        let _permit = ctx.slot(&engine.dl_sem).await?;
         return finish_download(ctx, i, &spec, vec![url], None, 0, &name).await;
     }
     let (mod_id, file_id) = spec.nexus_ids().ok_or_else(|| anyhow!("no Nexus mod/file id"))?;
@@ -1097,8 +1290,7 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
     if !ctx.premium {
         // Free accounts: the website hands out a download key once the user
         // clicks "Slow download"; it comes back to us as an nxm:// link.
-        let _manual = engine.manual_sem.clone().acquire_owned().await?;
-        ctx.cancelled()?;
+        let _manual = ctx.slot(&engine.manual_sem).await?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         engine.nxm_waiters.lock().insert((mod_id, fid), tx);
         ctx.set_status(i, MemberStatus::Downloading, Some("Click \"Slow download\" on the page that just opened".into()));
@@ -1109,8 +1301,8 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
             tokio::select! {
                 r = &mut rx => break r.map_err(|_| anyhow!("download cancelled")),
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                    if ctx.cancel.load(Ordering::Relaxed) {
-                        break Err(anyhow!("cancelled"));
+                    if let Err(e) = ctx.cancelled() {
+                        break Err(e);
                     }
                     if started.elapsed() > Duration::from_secs(20 * 60) {
                         break Err(anyhow!("timed out waiting for the website download; open {page}"));
@@ -1122,13 +1314,12 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
         let (key, expires) = auth?;
         drop(_manual);
         let links = engine.nexus.download_links(&ctx.domain, mod_id, fid, Some((&key, expires))).await?;
-        let _permit = engine.dl_sem.clone().acquire_owned().await?;
+        let _permit = ctx.slot(&engine.dl_sem).await?;
         let nexus = NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid };
         return finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), fid, &name).await;
     }
 
-    let _permit = engine.dl_sem.clone().acquire_owned().await?;
-    ctx.cancelled()?;
+    let _permit = ctx.slot(&engine.dl_sem).await?;
     let links = match engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await {
         Ok(l) => l,
         Err(e) if policy == UpdatePolicy::Prefer => {
@@ -1171,6 +1362,10 @@ async fn finish_download(
         then: crate::state::AfterDownload::Keep,
     })?;
     let progress = engine.begin_fetch(&id).ok_or_else(|| anyhow!("{name} is already being downloaded"))?;
+    // Cancelled just before it was in the list `cancel_collection_install` goes through.
+    if ctx.cancel.load(Ordering::SeqCst) {
+        progress.cancel();
+    }
     ctx.view(|v| v.members[i].progress = Some(progress.clone()));
     let result = engine.fetch(ctx.game.id(), &id, &urls, &progress).await;
     ctx.view(|v| v.members[i].progress = None);
@@ -1186,8 +1381,7 @@ async fn finish_download(
 
 async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let engine = ctx.engine.clone();
-    let _permit = engine.install_sem.clone().acquire_owned().await?;
-    ctx.cancelled()?;
+    let _permit = ctx.slot(&engine.install_sem).await?;
     ctx.set_status(i, MemberStatus::Installing, None);
     let plan = ctx.plans.lock()[i].clone();
     let spec = plan.spec.clone();
@@ -1243,7 +1437,7 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     // A member without recorded choices asks, as upstream's does, after
     // deploying what the collection installed so far.
     let ctx2 = ctx.clone();
-    let prompt = engine.install_prompt_with(move || ctx2.deploy_before_dialog());
+    let prompt = engine.install_prompt_with(ctx.cancel.clone(), move || ctx2.deploy_before_dialog());
     let archive_path = match &payload {
         Payload::Archive(p) => Some(p.clone()),
         Payload::BundledDir(_) => None,
@@ -1268,7 +1462,7 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
         let mut outcome = install(&req)?;
         if let Some(patches) = spec2.patches.as_ref().filter(|p| !p.is_empty()) {
             let patch_dir = collection_folder.join("patches").join(&spec2.name);
-            outcome.warnings.extend(apply_patches(&staging_root.join(&folder2), &patch_dir, patches));
+            outcome.warnings.extend(apply_patches(&staging_root.join(&folder2), &patch_dir, patches)?);
         }
         Ok(outcome)
     })
@@ -1276,13 +1470,18 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
-            let _ = fs::remove_dir_all(&reserved);
+            let _ = tokio::task::spawn_blocking(move || discard_tree(&reserved)).await;
+            let download =
+                archive_path.and_then(|path| engine.snapshot().downloads.files.values().find(|d| d.path == path).cloned());
             // "Delete" in the "Archive damaged" dialog (upstream `queryContinue`).
-            if e.downcast_ref::<crate::install::pipeline::DeleteArchive>().is_some() {
-                let download = archive_path.and_then(|path| {
-                    engine.snapshot().downloads.files.values().find(|d| d.path == path).cloned()
-                });
+            if e.downcast_ref::<DeleteArchive>().is_some() {
                 return Err(engine.archive_install_failed(e, download.as_ref()));
+            }
+            // The next try downloads it again (`prepare`).
+            if e.downcast_ref::<ArchiveBroken>().is_some()
+                && let Some(d) = download
+            {
+                engine.mutate_persisted(|s| s.downloads.broken.insert(d.id, format!("{e:#}")));
             }
             return Err(e);
         }
@@ -1366,8 +1565,9 @@ fn relativize_overrides(overrides: &[String], mod_root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Apply BSDIFF40 patches recorded by the collection. Returns warnings.
-pub(super) fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap<String, String>) -> Vec<String> {
+/// Apply BSDIFF40 patches recorded by the collection. Returns warnings; only
+/// a full disk is an error.
+pub(super) fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap<String, String>) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for (rel, expected_crc) in patches {
         // Patch paths come from the collection: never patch outside the mod.
@@ -1388,17 +1588,19 @@ pub(super) fn apply_patches(mod_dir: &Path, patch_dir: &Path, patches: &BTreeMap
             let mut out = Vec::with_capacity(patcher.hint_target_size() as usize);
             patcher.apply(&old, std::io::Cursor::new(&mut out))?;
             let tmp = src.with_extension("patched");
-            fs::write(&tmp, &out)?;
-            fs::rename(&tmp, &src)?;
+            fs::write(&tmp, &out).and_then(|()| fs::rename(&tmp, &src)).inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })?;
             Ok(true)
         })();
         match result {
             Ok(true) => {}
             Ok(false) => warnings.push(format!("{rel}: checksum differs from the collection's, patch skipped")),
+            Err(e) if DiskFull::caused(&e) => return Err(e.context(DiskFull::at(mod_dir))),
             Err(e) => warnings.push(format!("{rel}: patch failed: {e:#}")),
         }
     }
-    warnings
+    Ok(warnings)
 }
 
 fn resolve_ref(r: &ModReference, plans: &[Plan], mods: &BTreeMap<String, ModEntry>) -> Option<String> {
@@ -1523,10 +1725,370 @@ mod tests {
         let crc = format!("{:08X}", crc32fast::hash(b"keep me"));
         let patches: BTreeMap<String, String> =
             [("../../victim.txt".to_string(), crc.clone()), ("C:/victim.txt".to_string(), crc)].into();
-        let warnings = apply_patches(&mod_dir, &patch_dir, &patches);
+        let warnings = apply_patches(&mod_dir, &patch_dir, &patches).unwrap();
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().all(|w| w.contains("outside the mod")), "{warnings:?}");
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+    }
+
+    const CP: &str = "cyberpunk2077";
+
+    /// An engine with a fake game, and a collection of `mods` (name, files)
+    /// bundled with it, unpacked and ready to install.
+    struct Bench {
+        tmp: tempfile::TempDir,
+        engine: Arc<Engine>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Bench {
+        fn new(mods: &[(&str, &[&str])]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = AppPaths { root: tmp.path().join("data") };
+            let game_dir = tmp.path().join("game");
+            write(&game_dir.join("bin/x64/Cyberpunk2077.exe"), b"exe");
+            let mut settings = Settings { active_game: Some(CP.into()), reuse_vortex_downloads: false, ..Default::default() };
+            settings.game_paths.insert(CP.into(), game_dir.clone());
+            fs::create_dir_all(&paths.root).unwrap();
+            settings.save(&paths).unwrap();
+            let engine = Engine::with_paths(paths).unwrap();
+            assert_eq!(engine.game_dir().as_deref(), Some(game_dir.as_path()), "must never touch the real game");
+            let bench = Self { tmp, engine, cancel: Arc::new(AtomicBool::new(false)) };
+            for (name, files) in mods {
+                for f in *files {
+                    write(&bench.folder().join("bundled").join(name).join(f), name.as_bytes());
+                }
+            }
+            let members: Vec<serde_json::Value> = mods
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| {
+                    json!({ "name": name, "version": "1.0", "optional": name.starts_with("Optional"), "domainName": CP,
+                        "source": { "type": "bundle", "fileExpression": name, "tag": format!("t{i}") }, "phase": 0 })
+                })
+                .collect();
+            let manifest = json!({ "info": { "author": "tester", "name": "Test", "domainName": CP }, "mods": members });
+            write(&bench.folder().join("collection.json"), &serde_json::to_vec(&manifest).unwrap());
+            bench
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.staging().join("collection-test-rev1")
+        }
+
+        fn staging(&self) -> PathBuf {
+            self.engine.paths.staging(CP)
+        }
+
+        /// Install it on another thread, as the app does.
+        fn install(&self, include_optional: bool) -> std::thread::JoinHandle<Result<()>> {
+            self.cancel.store(false, Ordering::SeqCst);
+            let cancel = self.cancel.clone();
+            self.engine.mutate(|s| s.installs = vec![CollectionInstall::new("test", 1, cancel.clone())]);
+            let (engine, folder) = (self.engine.clone(), self.folder());
+            let game_dir = self.tmp.path().join("game");
+            let meta = CollectionMeta {
+                slug: "test".into(),
+                revision: 1,
+                name: "Test".into(),
+                author: "tester".into(),
+                summary: None,
+                tile_image: None,
+            };
+            std::thread::spawn(move || {
+                let profile = engine.snapshot().game_state.active_profile.clone();
+                let (game, folder_name) = (engine.game().unwrap(), "collection-test-rev1".to_string());
+                let (this, started) = (engine.clone(), Instant::now());
+                engine.block_on(async move {
+                    let result = this
+                        .install_from_folder(
+                            game, game_dir, CP.into(), meta, folder, folder_name, include_optional, cancel.clone(), true, profile,
+                        )
+                        .await;
+                    this.install_ended("test", started, &cancel, &result);
+                    result
+                })
+            })
+        }
+
+        fn view(&self) -> CollectionInstall {
+            self.engine.snapshot().installs[0].clone()
+        }
+
+        fn wait_for(&self, what: &str, cond: impl Fn(&Engine) -> bool) {
+            let start = Instant::now();
+            while !cond(&self.engine) {
+                assert!(start.elapsed() < Duration::from_secs(20), "never happened: {what}; {:#?}", self.view());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// What is in the staging folder besides the collection's own folder.
+        fn staged(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(self.staging())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != "collection-test-rev1")
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    const TWO_MODS: &[(&str, &[&str])] = &[("Mod A", &["archive/pc/mod/a.archive"]), ("Mod B", &["archive/pc/mod/b.archive"])];
+
+    /// The disk filled up during a large install: mods used to fail one after
+    /// the other, and "Archive damaged" offered to install half of one.
+    #[test]
+    fn a_full_disk_pauses_the_install_until_there_is_room() {
+        let bench = Bench::new(TWO_MODS);
+        bench.engine.set_interactive(true);
+        let full = bench.staging().join(crate::install::pipeline::TEST_DISK_FULL);
+        write(&full, b"");
+        let run = bench.install(false);
+        bench.wait_for("paused", |e| e.snapshot().installs[0].paused.is_some());
+        bench.wait_for("both wait", |e| {
+            e.snapshot().installs[0].members.iter().all(|m| m.message.as_deref() == Some(WAITS_FOR_SPACE) || m.status == MemberStatus::Downloaded)
+        });
+        assert_eq!(bench.view().count(MemberStatus::Failed), 0);
+        assert_eq!(bench.view().status_label(), "Paused");
+        let note = bench.engine.snapshot().notifications.iter().find(|n| n.text.contains("is paused")).cloned().expect("the user is told");
+        assert!(bench.engine.snapshot().install_question.is_none(), "nothing is wrong with the archives");
+
+        // Still full: it pauses again instead of failing.
+        bench.engine.continue_collection_install("test");
+        bench.wait_for("paused again", |e| e.snapshot().installs[0].paused.is_some());
+
+        fs::remove_file(&full).unwrap();
+        let note = bench.engine.snapshot().notifications.iter().find(|n| n.extra.key == note.extra.key).map(|n| n.id).unwrap();
+        bench.engine.run_note_action(note, 0);
+        run.join().unwrap().unwrap();
+        assert_eq!(bench.view().count(MemberStatus::Installed), 2, "{:#?}", bench.view());
+        assert!(bench.tmp.path().join("game/archive/pc/mod/b.archive").is_file());
+        assert!(!bench.engine.snapshot().notifications.iter().any(|n| n.text.contains("is paused")));
+    }
+
+    /// The CLI has no one to make room and click Resume.
+    #[test]
+    fn without_a_window_a_full_disk_ends_the_install() {
+        let bench = Bench::new(TWO_MODS);
+        write(&bench.staging().join(crate::install::pipeline::TEST_DISK_FULL), b"");
+        let e = bench.install(false).join().unwrap().unwrap_err();
+        assert!(DiskFull::caused(&e), "{e:#}");
+        assert!(bench.staged().is_empty(), "{:?}", bench.staged());
+    }
+
+    /// Removing a collection whose install still waits for room: it stops
+    /// first, and nothing of it stays on the full disk.
+    #[test]
+    fn removing_a_collection_stops_its_install_first() {
+        let bench = Bench::new(TWO_MODS);
+        bench.engine.set_interactive(true);
+        write(&bench.staging().join(crate::install::pipeline::TEST_DISK_FULL), b"");
+        let run = bench.install(false);
+        bench.wait_for("paused", |e| e.snapshot().installs[0].paused.is_some());
+        let engine = bench.engine.clone();
+        engine.block_on(engine.remove_collection_async("test", &[], false)).unwrap();
+        assert!(Cancelled::caused(&run.join().unwrap().unwrap_err()));
+        let s = engine.snapshot();
+        assert!(s.removal.is_none() && s.installs.is_empty() && s.game_state.collections.is_empty());
+        assert!(bench.staged().is_empty() && !bench.folder().exists(), "{:?}", bench.staged());
+    }
+
+    #[test]
+    fn removing_a_collection_takes_its_mods_out_of_the_game() {
+        let bench = Bench::new(TWO_MODS);
+        bench.install(false).join().unwrap().unwrap();
+        let deployed = bench.tmp.path().join("game/archive/pc/mod/a.archive");
+        assert!(deployed.is_file());
+        let engine = bench.engine.clone();
+        let ids: Vec<String> = engine.snapshot().game_state.mods.keys().cloned().collect();
+        assert!(ids.len() >= 2, "{ids:?}");
+
+        // Only one at a time, and it can't be installed meanwhile.
+        engine.mutate(|s| s.removal = Some(crate::progress::RemovalProgress::new("test", "Test")));
+        engine.block_on(engine.remove_collection_async("test", &ids, false)).unwrap_err();
+        assert!(engine.not_being_removed("test").is_err() && engine.not_being_removed("other").is_ok());
+        assert!(deployed.is_file());
+        engine.mutate(|s| s.removal = None);
+
+        // Every step the window is shown, and its counter.
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (done, watcher) = (Arc::new(AtomicBool::new(false)), engine.clone());
+        let watch = std::thread::spawn({
+            let (seen, done) = (seen.clone(), done.clone());
+            move || {
+                while !done.load(Ordering::SeqCst) {
+                    let removal = watcher.snapshot().removal.clone();
+                    if let Some(r) = removal {
+                        let mut seen = seen.lock();
+                        match seen.last_mut() {
+                            Some((step, work)) if *step == r.step => *work = r.work,
+                            _ => seen.push((r.step, r.work)),
+                        }
+                    }
+                    // Reading without a pause would never let a writer in.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        engine.block_on(engine.remove_collection_async("test", &ids, false)).unwrap();
+        done.store(true, Ordering::SeqCst);
+        watch.join().unwrap();
+        // (Fast steps may pass unseen here; those seen went forward and ended.)
+        let seen = seen.lock();
+        assert!(seen.windows(2).all(|w| w[0].0.number() <= w[1].0.number()), "{seen:?}");
+        assert!(seen.iter().all(|(_, w)| w.counts().0 == w.counts().1), "{seen:?}");
+
+        assert!(!deployed.exists());
+        assert!(bench.staged().is_empty() && !bench.folder().exists(), "{:?}", bench.staged());
+        let s = engine.snapshot();
+        assert!(s.game_state.mods.is_empty() && s.game_state.collections.is_empty() && s.deploy_progress.is_none());
+    }
+
+    /// Cancel while a mod asks something: the question held the install up
+    /// until it was answered.
+    #[test]
+    fn cancel_takes_an_open_question_away() {
+        let bench = Bench::new(&[("Mod A", &["archive/pc/mod/a.archive"]), ("Scripted", &["fomod/script.cs", "archive/pc/mod/s.archive"])]);
+        bench.engine.set_interactive(true);
+        let run = bench.install(false);
+        bench.wait_for("a question", |e| e.snapshot().install_question.is_some());
+        bench.engine.mutate(|s| s.installs[0].stage = InstallStage::Installing);
+        bench.engine.cancel_collection_install("test");
+        assert_eq!(bench.view().status_label(), "Cancelling");
+        let clicked = Instant::now();
+        let e = run.join().unwrap().unwrap_err();
+        assert!(Cancelled::caused(&e), "{e:#}");
+        assert!(clicked.elapsed() < Duration::from_secs(5), "{:?}", clicked.elapsed());
+        assert!(bench.engine.snapshot().install_question.is_none());
+        let scripted = bench.view().members.iter().find(|m| m.name == "Scripted").cloned().unwrap();
+        assert_eq!(scripted.status, MemberStatus::Pending, "not failed: {scripted:?}");
+        assert!(!bench.staged().iter().any(|n| n.starts_with("Scripted")), "{:?}", bench.staged());
+        assert!(bench.engine.snapshot().game_state.collections["test"].completed_at.is_none(), "can be resumed");
+    }
+
+    /// A paused install can be cancelled too.
+    #[test]
+    fn cancel_while_paused() {
+        let bench = Bench::new(TWO_MODS);
+        bench.engine.set_interactive(true);
+        write(&bench.staging().join(crate::install::pipeline::TEST_DISK_FULL), b"");
+        let run = bench.install(false);
+        bench.wait_for("paused", |e| e.snapshot().installs[0].paused.is_some());
+        bench.engine.cancel_collection_install("test");
+        let e = run.join().unwrap().unwrap_err();
+        assert!(Cancelled::caused(&e), "{e:#}");
+        assert!(bench.staged().is_empty(), "{:?}", bench.staged());
+    }
+
+    /// What failed is remembered with its reason, also after a restart, and
+    /// going on retries it, the optional mods included when they were wanted.
+    #[test]
+    fn failed_mods_keep_their_reason_and_are_retried() {
+        let bench = Bench::new(&[("Mod A", &["archive/pc/mod/a.archive"]), ("Mod B", &[]), ("Optional C", &[])]);
+        let e = bench.install(true).join().unwrap().unwrap_err();
+        assert!(e.to_string().contains("Mod B"), "{e:#}");
+        bench.engine.flush();
+        let saved = crate::state::GameState::try_load(&bench.engine.paths, CP).unwrap();
+        let failures = saved.collections["test"].failures.clone();
+        assert_eq!(failures.iter().map(|f| (f.name.as_str(), f.optional)).collect::<Vec<_>>(), [("Mod B", false), ("Optional C", true)]);
+        assert!(failures[0].reason.contains("missing from collection"), "{:?}", failures[0]);
+
+        for (name, file) in [("Mod B", "b"), ("Optional C", "c")] {
+            write(&bench.folder().join("bundled").join(name).join(format!("archive/pc/mod/{file}.archive")), b"x");
+        }
+        bench.install(false).join().unwrap().unwrap();
+        assert_eq!(bench.view().count(MemberStatus::Installed), 3, "{:#?}", bench.view().members);
+        let s = bench.engine.snapshot();
+        assert!(s.game_state.collections["test"].failures.is_empty());
+    }
+
+    /// An archive that isn't the collection's file any more (cut off, or with
+    /// a hole in it) is downloaded again instead of failing the same way.
+    #[test]
+    fn a_damaged_download_is_fetched_again() {
+        let bench = Bench::new(TWO_MODS);
+        let engine = &bench.engine;
+        let downloads = engine.paths.downloads(CP);
+        let spec = |name: &str, file_id: u64| -> CollectionMod {
+            serde_json::from_value(json!({ "name": name, "version": "1", "optional": false, "domainName": CP,
+                "source": { "type": "nexus", "modId": 7, "fileId": file_id, "md5": md5_hex(b"good"), "fileSize": 4 } }))
+            .unwrap()
+        };
+        let plan = |spec: CollectionMod| Plan {
+            spec,
+            status: MemberStatus::Pending,
+            payload: None,
+            archive_md5: None,
+            archive_size: None,
+            resolved_file_id: None,
+            install_started: false,
+            mod_id: None,
+        };
+        for (id, file_id, data) in [("bad", 1, b"hole"), ("marked", 2, b"good"), ("good", 3, b"good")] {
+            write(&downloads.join(id), data);
+            engine.mutate_persisted(|s| {
+                s.downloads.files.insert(
+                    id.into(),
+                    DownloadEntry {
+                        id: id.into(),
+                        file_name: id.into(),
+                        path: downloads.join(id),
+                        size: 4,
+                        md5: Some(if id == "good" { md5_hex(data) } else { md5_hex(id.as_bytes()) }),
+                        nexus: Some(NexusRef { domain: CP.into(), mod_id: 7, file_id }),
+                        origin: DownloadOrigin::Own,
+                        finished_at: Utc::now(),
+                        name: None,
+                        version: None,
+                    },
+                );
+            });
+        }
+        // Its checksum was never recorded, but installing it failed.
+        engine.mutate_persisted(|s| {
+            s.downloads.files.get_mut("marked").unwrap().md5 = None;
+            s.downloads.broken.insert("marked".into(), "the archive is damaged".into());
+        });
+        let specs = vec![spec("Bad", 1), spec("Marked", 2)];
+        let collection: CollectionJson =
+            serde_json::from_value(json!({ "info": { "name": "Test", "author": "t", "domainName": CP }, "mods": [] })).unwrap();
+        engine.mutate(|s| {
+            let mut v = CollectionInstall::new("test", 1, bench.cancel.clone());
+            v.members = member_views(&CollectionJson { mods: specs.clone(), ..collection });
+            s.installs = vec![v];
+        });
+        let ctx = Arc::new(Ctx {
+            engine: engine.clone(),
+            game: engine.game().unwrap(),
+            game_dir: bench.tmp.path().join("game"),
+            domain: CP.into(),
+            slug: "test".into(),
+            collection_folder: bench.folder(),
+            cancel: bench.cancel.clone(),
+            plans: parking_lot::Mutex::new(specs.into_iter().map(plan).collect()),
+            premium: false,
+            profile: engine.snapshot().game_state.active_profile.clone(),
+            deploys: false,
+            undeployed: AtomicBool::new(false),
+            dialog_deploy: parking_lot::Mutex::new(()),
+        });
+        // With the good copy there, the checksum finds it.
+        engine.block_on(prepare(&ctx, false)).unwrap();
+        assert!(ctx.plans.lock().iter().all(|p| p.status == MemberStatus::Downloaded));
+        assert!(downloads.join("bad").is_file(), "not needed, so left alone");
+
+        engine.mutate_persisted(|s| s.downloads.files.remove("good"));
+        for p in ctx.plans.lock().iter_mut() {
+            p.status = MemberStatus::Pending;
+        }
+        engine.block_on(prepare(&ctx, false)).unwrap();
+        assert!(ctx.plans.lock().iter().all(|p| p.status == MemberStatus::Pending), "{:#?}", ctx.plans.lock());
+        assert!(!downloads.join("bad").exists() && !downloads.join("marked").exists());
+        assert!(engine.snapshot().downloads.files.is_empty());
     }
 
     /// Upstream `awaitNextPhaseDeployment`: before a FOMOD dialog, what the

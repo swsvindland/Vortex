@@ -12,8 +12,9 @@
 //! [`Snapshot::install_question`]: crate::engine::Snapshot::install_question
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::engine::Engine;
 use crate::install::fomod::{Advance, FomodDialog, FomodView};
@@ -48,30 +49,87 @@ pub(crate) struct ActiveQuestion {
     reply: mpsc::Sender<Option<(usize, String)>>,
 }
 
+/// How often a waiting install looks whether it was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
 struct Prompt {
     engine: Arc<Engine>,
+    /// Set when the user cancels the collection install this belongs to:
+    /// what it asks goes away unanswered.
+    cancel: Option<Arc<AtomicBool>>,
     /// Runs before the FOMOD dialog shows (a collection's deploy).
     before_dialog: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Prompt {
+    /// Wait until no other dialog is on screen; `None` when cancelled.
+    fn turn(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        loop {
+            if self.stopped() {
+                return None;
+            }
+            if let Some(turn) = self.engine.dialog_turn.try_lock_for(CANCEL_POLL) {
+                return Some(turn);
+            }
+        }
+    }
+
+    /// Wait for the answer; `None` when cancelled. A dropped sender (the
+    /// dialog was replaced or the app is closing) cancels too.
+    fn wait<T>(&self, answer: &mpsc::Receiver<Option<T>>) -> Option<T> {
+        loop {
+            match answer.recv_timeout(CANCEL_POLL) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stopped() => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn ask_question(&self, mod_name: &str, question: Question) -> Option<(usize, String)> {
+        let engine = &self.engine;
+        let _turn = self.turn()?;
+        let (reply, answer) = mpsc::channel();
+        let shown = InstallQuestion { mod_name: mod_name.to_string(), question };
+        tracing::info!(mod_name, title = shown.question.title, "asking");
+        *engine.question.lock() = Some(ActiveQuestion { reply });
+        engine.mutate(|s| s.install_question = Some(shown));
+        let answer = self.wait(&answer);
+        // Only the button: the text may be a password.
+        tracing::info!(mod_name, answer = ?answer.as_ref().map(|(index, _)| index), "answered");
+        // Still there when it was cancelled.
+        if engine.question.lock().take().is_some() {
+            engine.mutate(|s| s.install_question = None);
+        }
+        answer
+    }
 }
 
 impl FomodPrompt for Prompt {
     fn ask(&self, mod_name: &str, dialog: FomodDialog) -> Option<FomodChoices> {
         let engine = &self.engine;
-        let _turn = engine.dialog_turn.lock();
+        let _turn = self.turn()?;
         let (reply, answer) = mpsc::channel();
         let active = ActiveDialog { mod_name: mod_name.to_string(), dialog, reply };
         engine.publish_dialog(Some(&active));
         *engine.dialog.lock() = Some(active);
-        // A dropped sender (the dialog was replaced or the app is closing) cancels.
-        answer.recv().ok().flatten()
+        let choices = self.wait(&answer);
+        // Still there when it was cancelled.
+        engine.dialog_cancel();
+        choices
     }
 
     fn question(&self, mod_name: &str, question: Question) -> Option<usize> {
-        ask_question(&self.engine, mod_name, question).map(|(index, _)| index)
+        self.ask_question(mod_name, question).map(|(index, _)| index)
     }
 
     fn question_with_input(&self, mod_name: &str, question: Question) -> Option<(usize, String)> {
-        ask_question(&self.engine, mod_name, question)
+        self.ask_question(mod_name, question)
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     fn before_dialog(&self) {
@@ -94,23 +152,10 @@ impl FomodPrompt for Prompt {
     }
 }
 
-fn ask_question(engine: &Engine, mod_name: &str, question: Question) -> Option<(usize, String)> {
-    let _turn = engine.dialog_turn.lock();
-    let (reply, answer) = mpsc::channel();
-    let shown = InstallQuestion { mod_name: mod_name.to_string(), question };
-    tracing::info!(mod_name, title = shown.question.title, "asking");
-    *engine.question.lock() = Some(ActiveQuestion { reply });
-    engine.mutate(|s| s.install_question = Some(shown));
-    let answer = answer.recv().ok().flatten();
-    // Only the button: the text may be a password.
-    tracing::info!(mod_name, answer = ?answer.as_ref().map(|(index, _)| index), "answered");
-    answer
-}
-
 impl Engine {
     /// For installs the user can answer: shows the FOMOD dialog when needed.
     pub(crate) fn fomod_prompt(self: &Arc<Self>) -> Arc<dyn FomodPrompt> {
-        Arc::new(Prompt { engine: self.clone(), before_dialog: None })
+        Arc::new(Prompt { engine: self.clone(), cancel: None, before_dialog: None })
     }
 
     /// The prompt for an install, or `None` when no window is there to
@@ -119,14 +164,22 @@ impl Engine {
         self.interactive.load(Ordering::Relaxed).then(|| self.fomod_prompt())
     }
 
-    /// [`Engine::install_prompt`] that runs `before_dialog` before a FOMOD
-    /// dialog shows (a collection install's `awaitNextPhaseDeployment`).
+    /// [`Engine::install_prompt`] for a collection install: it goes away when
+    /// `cancel` is set, and runs `before_dialog` before a FOMOD dialog shows
+    /// (upstream `awaitNextPhaseDeployment`).
     pub(crate) fn install_prompt_with(
         self: &Arc<Self>,
+        cancel: Arc<AtomicBool>,
         before_dialog: impl Fn() + Send + Sync + 'static,
     ) -> Option<Arc<dyn FomodPrompt>> {
-        let prompt: Arc<dyn FomodPrompt> = Arc::new(Prompt { engine: self.clone(), before_dialog: Some(Box::new(before_dialog)) });
-        self.interactive.load(Ordering::Relaxed).then_some(prompt)
+        let prompt: Arc<dyn FomodPrompt> =
+            Arc::new(Prompt { engine: self.clone(), cancel: Some(cancel), before_dialog: Some(Box::new(before_dialog)) });
+        self.is_interactive().then_some(prompt)
+    }
+
+    /// Is a window there to answer questions?
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.interactive.load(Ordering::Relaxed)
     }
 
     /// A window is there to answer installers' questions and the external

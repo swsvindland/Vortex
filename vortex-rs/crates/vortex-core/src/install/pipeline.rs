@@ -12,6 +12,7 @@ use super::replicate::{self, FileListItem};
 use super::{
     Cancelled, FallbackInstaller, FomodChoices, FomodPrompt, InstallContext, Installer, Instruction, Question, QuestionKind,
 };
+use crate::fsops::{DiskFull, discard_tree, remove_tree};
 use crate::games::{self, GameSupport};
 
 pub struct InstallRequest<'a> {
@@ -85,6 +86,18 @@ pub struct DeleteArchive;
 /// File types 7-Zip can open that aren't mods (upstream `FILETYPES_AVOID`).
 const FILETYPES_AVOID: &[&str] = &["dll"];
 
+#[cfg(test)]
+pub(crate) const TEST_DISK_FULL: &str = ".test-disk-full";
+
+impl InstallRequest<'_> {
+    fn check_stopped(&self) -> Result<()> {
+        if self.prompt.is_some_and(|p| p.stopped()) {
+            bail!(Cancelled);
+        }
+        Ok(())
+    }
+}
+
 /// What an installer made of an archive.
 struct Installed {
     installer: String,
@@ -95,12 +108,15 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
     fs::create_dir_all(req.staging_root)?;
     let extract_dir = req.staging_root.join(format!("{}.extract", req.folder));
     let building = req.staging_root.join(format!("{}.installing", req.folder));
-    let _ = fs::remove_dir_all(&extract_dir);
-    let _ = fs::remove_dir_all(&building);
+    // What an install that was cut off left must not mix in.
+    for dir in [&extract_dir, &building] {
+        remove_tree(dir).with_context(|| format!("removing old {}", dir.display()))?;
+    }
 
     let result = (|| {
         let Installed { installer, mut instructions } =
             run_installer(req, req.archive, &extract_dir, req.file_list, true)?;
+        req.check_stopped()?;
         // Upstream `install`: the override file is read, never installed.
         let overrides = super::overrides::take(&extract_dir, &mut instructions);
         if let Some(prompt) = req.prompt {
@@ -126,23 +142,22 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
             })
             .or(nested_type)
             .unwrap_or(detected);
+        req.check_stopped()?;
         Ok(outcome)
     })();
 
     // Extraction leftovers are removed whether or not the install worked.
-    let _ = fs::remove_dir_all(&extract_dir);
+    discard_tree(&extract_dir);
     let mut outcome = match result {
         Ok(o) => o,
         Err(e) => {
-            let _ = fs::remove_dir_all(&building);
+            discard_tree(&building);
             return Err(e);
         }
     };
 
     let final_dir = req.staging_root.join(req.folder);
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir).with_context(|| format!("removing old {}", final_dir.display()))?;
-    }
+    remove_tree(&final_dir).with_context(|| format!("removing old {}", final_dir.display()))?;
     fs::create_dir_all(&building)?;
     fs::rename(&building, &final_dir).with_context(|| format!("finalizing {}", final_dir.display()))?;
     outcome.folder = req.folder.to_string();
@@ -160,6 +175,11 @@ fn run_installer(
     file_list: Option<&[FileListItem]>,
     top_level: bool,
 ) -> Result<Installed> {
+    // Tests fill the disk with a file of this name in the staging folder.
+    #[cfg(test)]
+    if req.staging_root.join(TEST_DISK_FULL).exists() {
+        return Err(anyhow::Error::from(std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 })));
+    }
     if archive.is_dir() {
         // Already-unpacked content (collection "bundled" folders): link it in.
         link_tree(archive, extract_dir)?;
@@ -233,7 +253,7 @@ fn process_submodules(
             let nested = process_submodules(req, &temp, dest, &inner, &mut inner_outcome)?;
             Ok::<_, anyhow::Error>((inner_outcome, nested))
         })();
-        let _ = fs::remove_dir_all(&temp);
+        discard_tree(&temp);
         let (inner, nested) = installed?;
         // The outer installer's attributes are set after, so they win.
         for (key, value) in inner.attributes {
@@ -262,8 +282,9 @@ fn extract_archive(req: &InstallRequest, archive: &Path, extract_dir: &Path, top
     // Asked once, also across retries.
     let mut password: Option<String> = None;
     let mut retries = EXTRACT_RETRIES;
+    let stop = || req.prompt.is_some_and(|p| p.stopped());
     let errors = loop {
-        let _ = fs::remove_dir_all(extract_dir);
+        remove_tree(extract_dir).with_context(|| format!("removing old {}", extract_dir.display()))?;
         let mut ask = || match &password {
             Some(known) => Ok(known.clone()),
             None => {
@@ -272,13 +293,20 @@ fn extract_archive(req: &InstallRequest, archive: &Path, extract_dir: &Path, top
                 Ok(typed)
             }
         };
-        let extraction = match crate::archive::extract_with(archive, extract_dir, &mut ask) {
+        let extraction = match crate::archive::extract_with(archive, extract_dir, &mut ask, &stop) {
             Ok(extraction) => extraction,
+            Err(e) if DiskFull::caused(&e) => return Err(e.context(DiskFull::at(extract_dir))),
             Err(e) if Cancelled::caused(&e) || e.is::<NoPassword>() => return Err(e),
             Err(e) => return Err(e.context(ArchiveBroken)),
         };
         if extraction.errors.is_empty() {
             return Ok(());
+        }
+        // Nothing is wrong with the archive: never ask whether to install
+        // what came out of it.
+        if extraction.disk_full {
+            tracing::warn!(archive = archive_name, errors = extraction.errors.first(), "the disk is full");
+            return Err(DiskFull::at(extract_dir).into());
         }
         if retries > 0 && extraction.errors.iter().any(|e| is_file_in_use(e)) {
             tracing::info!(archive = archive_name, retries, "archive file in use, retrying extraction");
@@ -291,9 +319,6 @@ fn extract_archive(req: &InstallRequest, archive: &Path, extract_dir: &Path, top
     tracing::warn!(archive = archive_name, errors = errors.join("; "), "extraction reported error");
     if let Some(critical) = errors.iter().find(|e| is_critical(e)) {
         return Err(anyhow!("{critical}").context(ArchiveBroken));
-    }
-    if errors.iter().any(|e| is_disk_full(e)) {
-        bail!("The partition \"{}\" has insufficient space.", partition_root(extract_dir));
     }
     query_continue(req, &archive_name, &errors, top_level)
 }
@@ -342,21 +367,6 @@ fn is_critical(error: &str) -> bool {
     !is_file_in_use(error)
         && !lowered.contains("wrong password")
         && ["unexpected end of archive", "error: data error"].iter().any(|p| lowered.contains(p))
-}
-
-/// Upstream `isDiskFull`.
-fn is_disk_full(error: &str) -> bool {
-    let lowered = error.to_lowercase();
-    lowered.contains("not enough space") || lowered.contains("enospc")
-}
-
-/// Upstream `path.parse(tempPath).root`.
-fn partition_root(path: &Path) -> String {
-    let root: PathBuf = path
-        .components()
-        .take_while(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir))
-        .collect();
-    root.display().to_string()
 }
 
 /// Upstream `queryContinue`: "Archive damaged", with the errors, and
@@ -856,11 +866,7 @@ mod tests {
         ] {
             assert!(!is_critical(neither) && !is_file_in_use(neither), "{neither}");
         }
-        assert!(is_disk_full("ERROR: There is not enough space on the disk. : a.esp"));
         assert!(cannot_open_archive(&"Open ERROR: Can not open the file as archive".to_lowercase()));
-        if cfg!(windows) {
-            assert_eq!(partition_root(Path::new("C:\\Games\\staging\\m.extract")), "C:\\");
-        }
     }
 
     #[test]

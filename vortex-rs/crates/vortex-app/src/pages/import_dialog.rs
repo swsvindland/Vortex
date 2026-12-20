@@ -396,6 +396,8 @@ impl MainView {
     /// The Games page's header action.
     pub fn render_import_action(&mut self, cx: &mut Context<Self>) -> Button {
         self.import_button("games-import-vortex", "Import from Vortex…", ImportTool::Vortex, true, cx)
+            .small()
+            .icon(crate::widgets::icon("import"))
     }
 
     /// The Mods page's "Import From MO" and "Import From NMM" (upstream's

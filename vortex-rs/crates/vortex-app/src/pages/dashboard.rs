@@ -678,10 +678,7 @@ impl MainView {
                         .child(div().size(px(44.)).flex().items_center().justify_center().rounded(px(4.)).bg(p.surface_high).text_size(px(20.)).child(picture))
                         .child(div().w_full().text_size(px(12.)).text_center().truncate().child(name.clone()))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Manage {{ game }}", &[("game", name.clone())])).build(window, cx))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.engine.select_game(&id);
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id, true, window, cx))),
                 )
             }))
             .into_any_element()

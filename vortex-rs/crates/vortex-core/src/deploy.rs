@@ -379,6 +379,16 @@ fn on_disk(method: DeployMethod, target: &Path, f: &ManifestFile) -> OnDisk {
     }
 }
 
+/// `target` is a link to the staged file `source`, whatever the manifest says.
+fn links_to(method: DeployMethod, target: &Path, source: &Path) -> bool {
+    match method {
+        DeployMethod::Hardlink => probe(target, source).is_ok_and(|p| p.linked),
+        DeployMethod::Symlink => fs::read_link(target).is_ok_and(|to| to == source),
+        // A moved file has no tie to where it came from.
+        DeployMethod::Move => false,
+    }
+}
+
 /// [`on_disk`] for a whole deployment's worth of files: one stat when the
 /// file is still the one we placed, the full check only when it isn't.
 pub(crate) fn on_disk_quick(method: DeployMethod, target: &Path, f: &ManifestFile) -> OnDisk {
@@ -664,6 +674,9 @@ enum Decision {
     Place,
     /// A file that isn't ours (any more) is in the way: move it aside first.
     BackUp { was_ours: bool },
+    /// Our link, but the manifest doesn't know it: an earlier deployment
+    /// couldn't save it (a full disk). It must not pass for the game's file.
+    Adopt,
     /// The file we placed was changed outside Vortex RS: leave it.
     KeepChanged,
     /// Move deployment: the moved file is gone from the game folder, so the
@@ -680,6 +693,7 @@ fn decide(method: DeployMethod, p: &Planned, current: Option<&ManifestFile>) -> 
             Err(e) if e.kind() == io::ErrorKind::NotFound => Decision::Place,
             Err(e) => Decision::Blocked(e.to_string()),
             Ok(md) if md.is_dir() => Decision::Blocked("a folder is in the way".into()),
+            Ok(_) if links_to(method, &p.target, &p.source) => Decision::Adopt,
             Ok(_) => Decision::BackUp { was_ours: false },
         };
     };
@@ -918,7 +932,7 @@ pub fn deploy(
     mods: &BTreeMap<String, ModEntry>,
     manifest_path: &Path,
 ) -> Result<DeployReport> {
-    deploy_full(game, game_dir, staging_root, mods, manifest_path, DeployMethod::Hardlink, &HashMap::new())
+    deploy_full(game, game_dir, staging_root, mods, manifest_path, DeployMethod::Hardlink, &HashMap::new(), &Default::default())
 }
 
 /// Deploy all enabled mods with `method`. `mods` is every mod of the game.
@@ -932,7 +946,7 @@ pub fn deploy_with_method(
     manifest_path: &Path,
     method: DeployMethod,
 ) -> Result<DeployReport> {
-    deploy_full(game, game_dir, staging_root, mods, manifest_path, method, &HashMap::new())
+    deploy_full(game, game_dir, staging_root, mods, manifest_path, method, &HashMap::new(), &Default::default())
 }
 
 /// [`deploy`], with some mods in their own folder below their type's root
@@ -945,12 +959,14 @@ pub fn deploy_into(
     manifest_path: &Path,
     folders: &HashMap<String, String>,
 ) -> Result<DeployReport> {
-    deploy_full(game, game_dir, staging_root, mods, manifest_path, DeployMethod::Hardlink, folders)
+    deploy_full(game, game_dir, staging_root, mods, manifest_path, DeployMethod::Hardlink, folders, &Default::default())
 }
 
 /// Deploy all enabled mods with `method`, those in `folders` (mod id →
 /// folder, `GameSupport::mod_folder`) into their own folder below their
 /// type's root. A deployment made with another method is purged first.
+/// `progress` counts the files taken out of and put into the game folder.
+#[allow(clippy::too_many_arguments)]
 pub fn deploy_full(
     game: &dyn GameSupport,
     game_dir: &Path,
@@ -959,6 +975,7 @@ pub fn deploy_full(
     manifest_path: &Path,
     method: DeployMethod,
     folders: &HashMap<String, String>,
+    progress: &crate::progress::WorkProgress,
 ) -> Result<DeployReport> {
     let target_of = |m: &ModEntry| {
         let root = games::mod_deploy_root(game, &m.mod_type, &m.id, game_dir);
@@ -1081,8 +1098,15 @@ pub fn deploy_full(
         .collect();
 
     // 3. Remove files we no longer deploy, as long as they are still ours.
-    let removals: Vec<(PathBuf, Removal)> =
-        to_remove.par_iter().map(|(t, f)| (t.clone(), remove_if_ours(method, t, f))).collect();
+    progress.plan(to_remove.len());
+    let removals: Vec<(PathBuf, Removal)> = to_remove
+        .par_iter()
+        .map(|(t, f)| {
+            let removal = remove_if_ours(method, t, f);
+            progress.step();
+            (t.clone(), removal)
+        })
+        .collect();
     for (target, removal) in removals {
         // When another mod takes this place, the original stays backed up.
         let replanned = plan.contains_key(&key(&target));
@@ -1131,6 +1155,22 @@ pub fn deploy_full(
                 }
             }
             Decision::Place => work.push(p),
+            Decision::Adopt => match fs::metadata(&p.target) {
+                Ok(md) => {
+                    report.unchanged += 1;
+                    manifest.files.insert(
+                        p.target.clone(),
+                        ManifestFile {
+                            mod_id: p.mod_id.clone(),
+                            source: p.source.clone(),
+                            size: md.len(),
+                            mtime: mtime_ns(&md),
+                            file_id: None,
+                        },
+                    );
+                }
+                Err(e) => report.warnings.push(format!("{}: not deployed, {e}", p.target.display())),
+            },
             Decision::BackUp { was_ours } => in_the_way.push((p, was_ours)),
             Decision::KeepChanged => report
                 .warnings
@@ -1187,8 +1227,10 @@ pub fn deploy_full(
         }
     }
 
+    progress.plan(work.len());
     let results: Vec<io::Result<(fs::Metadata, Option<String>)>> = work
         .par_iter()
+        .inspect(|_| progress.step())
         .map(|p| {
             // Whatever is still at the target is ours (callers decide, and
             // move foreign files aside): take it out the method's way first.
@@ -1667,6 +1709,23 @@ mod tests {
         assert_eq!(r.removed, 1);
         assert!(s.read("data.txt").is_none());
         assert_eq!(s.read("other.txt").unwrap(), "users");
+    }
+
+    /// The disk was full when the list of deployed files was saved: our links
+    /// were then taken for the game's own files and "backed up", and a purge
+    /// put them back.
+    #[test]
+    fn links_the_manifest_does_not_know_are_still_ours() {
+        let mut s = setup(&[("m1", "cfg/a.ini", "from m1")]);
+        s.deploy();
+        fs::remove_file(&s.manifest).unwrap();
+
+        let r = s.deploy();
+        assert_eq!((r.linked, r.unchanged), (0, 1), "{r:?}");
+        assert_eq!(s.read("cfg/a.ini.vortex_backup"), None);
+        s.enable("m1", false);
+        s.deploy();
+        assert_eq!(s.read("cfg/a.ini"), None, "taken out of the game");
     }
 
     #[test]

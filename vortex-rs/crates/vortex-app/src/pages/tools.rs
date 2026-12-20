@@ -710,8 +710,7 @@ impl MainView {
             && !tools.iter().any(|t| &t.id == id && t.running)
         {
             self.recover_after = None;
-            crate::tray::show_main();
-            window.activate_window();
+            crate::tray::restore(window);
         }
     }
 }

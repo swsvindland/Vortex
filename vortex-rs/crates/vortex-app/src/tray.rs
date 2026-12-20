@@ -44,13 +44,21 @@ mod imp {
         }
     }
 
-    pub fn show_main() {
+    /// Show or restore the window without bringing it to the front: the
+    /// request is posted, so nothing reaches the window before it returns.
+    pub fn unhide_main() {
         if let Some(h) = main_hwnd() {
             // SAFETY: as above.
-            unsafe {
-                ShowWindowAsync(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
-                SetForegroundWindow(h);
-            }
+            unsafe { ShowWindowAsync(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW }) };
+        }
+    }
+
+    /// From the tray's own thread only: see [`super::restore`].
+    fn show_main() {
+        if let Some(h) = main_hwnd() {
+            unhide_main();
+            // SAFETY: as above.
+            unsafe { SetForegroundWindow(h) };
         }
     }
 
@@ -193,13 +201,13 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{hide_main, set_main_window, show_main, start, stop};
+pub use imp::{hide_main, set_main_window, start, stop, unhide_main};
 
 #[cfg(not(windows))]
 mod fallback {
     pub fn set_main_window(_: isize) {}
     pub fn hide_main() {}
-    pub fn show_main() {}
+    pub fn unhide_main() {}
     pub fn start() {}
     pub fn stop() {}
 }
@@ -214,6 +222,17 @@ pub fn hide_or_minimize(window: &mut gpui_kit::Window) {
     } else {
         window.minimize_window();
     }
+}
+
+/// Bring the window back from the tray or behind other windows.
+///
+/// Called while GPUI updates the window, so it must not raise it here:
+/// `SetForegroundWindow` makes Windows deliver "activated" at once, GPUI then
+/// reports the modifier keys to a window that is already being updated, and
+/// that event is lost. `activate_window` raises it after the update.
+pub fn restore(window: &mut gpui_kit::Window) {
+    unhide_main();
+    window.activate_window();
 }
 
 /// Remember the main window for the tray.

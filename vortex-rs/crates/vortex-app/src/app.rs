@@ -19,6 +19,11 @@ use vortex_core::engine::{Engine, Level, NoteCommand};
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button};
 
+/// The width of the rail with the games, and of the menu next to it.
+pub const SPINE_WIDTH: f32 = 72.;
+pub const MENU_WIDTH: f32 = 222.;
+pub const MENU_WIDTH_COLLAPSED: f32 = 64.;
+
 gpui_kit::actions!(
     vortex,
     [
@@ -440,9 +445,7 @@ impl MainView {
     /// Called every 100 ms on the UI thread. Cheap: atomics plus one read lock.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.activate.swap(false, Ordering::AcqRel) {
-            // Hidden in the tray: come back first.
-            crate::tray::show_main();
-            window.activate_window();
+            crate::tray::restore(window);
         }
         self.shell_tick(window);
         self.sample_speed();
@@ -455,6 +458,8 @@ impl MainView {
             let s = self.engine.snapshot();
             !s.active_downloads.is_empty()
                 || s.activity.is_some()
+                || s.deploying
+                || s.removal.is_some()
                 || s.installs.iter().any(|i| i.stage.is_running())
                 || s.notifications.iter().any(|n| n.at.elapsed() < TOAST_TIME_ERROR)
                 || s.notifications.iter().any(|n| n.extra.updated.is_some_and(|u| u.elapsed() < TOAST_TIME_ERROR))
@@ -625,9 +630,14 @@ impl MainView {
     fn render_spine(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let spine = self.page.spine();
-        let (game_name, has_game) = {
+        // Upstream lists the managed games that are installed; the active one
+        // always shows, so it can be reached when its folder is missing.
+        let (active_game, games) = {
             let s = self.engine.snapshot();
-            (s.game.as_ref().map(|g| g.name.clone()).unwrap_or_default(), s.game.is_some())
+            let active = s.game.as_ref().map(|g| g.id.clone()).unwrap_or_default();
+            let games: Vec<(String, String)> =
+                s.managed_games.iter().filter(|g| g.dir.is_some() || g.id == active).map(|g| (g.id.clone(), g.name.clone())).collect();
+            (active, games)
         };
         // The bell's count badge, coloured by the worst level (`pages/shell.rs`).
         let bell_badge = self.render_bell_badge();
@@ -638,6 +648,7 @@ impl MainView {
             div()
                 .id(id)
                 .size(px(48.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -652,28 +663,39 @@ impl MainView {
                 .child(icon(icon_name).with_size(px(24.)))
         };
 
-        let letter = game_name.chars().next().unwrap_or('?').to_string();
-        let game_tile = div()
-            .id("spine-game")
-            .size(px(48.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(20.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(p.text_strong)
-            .bg(hsla(55. / 360., 0.40, 0.35, 1.0))
-            .cursor_pointer()
-            .when(spine == Spine::Game, |d| d.border_2().border_color(p.text_strong))
-            .when(spine != Spine::Game, |d| d.border_1().border_color(p.stroke_weak))
-            .hover(|s| s.border_2().border_color(p.text_strong))
-            .child(letter)
-            .tooltip({
-                let name = game_name.clone();
-                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+        let icons = &self.engine.paths.root;
+        let game_tiles: Vec<AnyElement> = games
+            .into_iter()
+            .map(|(id, name)| {
+                let current = spine == Spine::Game && id == active_game;
+                let picture = vortex_core::exe_icon::game_icon_path(icons, &id);
+                let picture = if picture.is_file() {
+                    img(picture).size(px(32.)).into_any_element()
+                } else {
+                    name.chars().next().unwrap_or('?').to_string().into_any_element()
+                };
+                div()
+                    .id(SharedString::from(format!("spine-game-{id}")))
+                    .size(px(48.))
+                    .flex_none()
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_strong)
+                    .bg(hsla(55. / 360., 0.40, 0.35, 1.0))
+                    .cursor_pointer()
+                    .when(current, |d| d.border_2().border_color(p.text_strong))
+                    .when(!current, |d| d.border_1().border_color(p.stroke_weak))
+                    .hover(|s| s.border_2().border_color(p.text_strong))
+                    .child(picture)
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id, true, window, cx)))
+                    .into_any_element()
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Mods, window, cx)));
+            .collect();
 
         let downloads_button = div()
             .id("spine-downloads")
@@ -705,7 +727,7 @@ impl MainView {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Downloads, window, cx)));
 
         div()
-            .w(px(72.))
+            .w(px(SPINE_WIDTH))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -715,8 +737,13 @@ impl MainView {
             .py_3()
             .border_r_1()
             .border_color(p.stroke_weak)
+            .gap_3()
             .child(
                 div()
+                    .id("spine-games-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -725,8 +752,8 @@ impl MainView {
                         spine_button("spine-home", "house", spine == Spine::Home, false)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Dashboard, window, cx))),
                     )
-                    .child(div().h(px(1.)).w(px(32.)).bg(p.stroke_weak))
-                    .when(has_game, |d| d.child(game_tile))
+                    .child(div().h(px(1.)).w(px(32.)).flex_none().bg(p.stroke_weak))
+                    .children(game_tiles)
                     .child(
                         spine_button("spine-games", "plus", false, false)
                             .border_color(hsla(0., 0., 0., 0.))
@@ -976,10 +1003,11 @@ impl MainView {
         }
 
         let show_actions = spine != Spine::Home && self.engine.snapshot().game.as_ref().is_some_and(|g| g.dir.is_some());
-        let (needs_deploy, deploying, running, game_name, launcher) = {
+        let (needs_deploy, deploying, deployed, running, game_name, launcher) = {
             let s = self.engine.snapshot();
             let launcher = s.primary_tool.as_ref().and_then(|id| s.tools.iter().find(|t| &t.id == id)).map(|t| t.name.clone());
-            (s.needs_deploy, s.deploying, s.game_running, s.game.as_ref().map(|g| g.name.clone()).unwrap_or_default(), launcher)
+            let deployed = s.deploy_progress.as_ref().and_then(|p| p.fraction());
+            (s.needs_deploy, s.deploying, deployed, s.game_running, s.game.as_ref().map(|g| g.name.clone()).unwrap_or_default(), launcher)
         };
         // Upstream disables Play while the game, the launcher or an exclusive
         // tool runs, and during a deployment.
@@ -990,7 +1018,7 @@ impl MainView {
             .relative()
             .h_full()
             .flex_shrink_0()
-            .w(if collapsed { px(64.) } else { px(222.) })
+            .w(px(if collapsed { MENU_WIDTH_COLLAPSED } else { MENU_WIDTH }))
             .pl_3()
             .child(column)
             .when(show_actions, |d| {
@@ -1023,7 +1051,14 @@ impl MainView {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(p.primary_hover))
                                     .child(icon("refresh-cw").with_size(px(18.)))
-                                    .when(!collapsed, |d| d.child(crate::i18n::t(if deploying { "Applying…" } else { "Apply" })))
+                                    .when(!collapsed, |d| {
+                                        let text = crate::i18n::t(if deploying { "Applying…" } else { "Apply" });
+                                        // Nothing is counted while plugins are sorted after the files.
+                                        match deployed.filter(|f| deploying && *f < 1.) {
+                                            Some(f) => d.child(format!("{text} {}%", (f * 100.) as u32)),
+                                            None => d.child(text),
+                                        }
+                                    })
                                     .tooltip(|window, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new("Apply your mod changes to the game").build(window, cx)
                                     })

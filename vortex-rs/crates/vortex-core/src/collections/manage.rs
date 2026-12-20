@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -19,7 +19,13 @@ use serde_json::json;
 use super::install::find_installed;
 use super::types::CollectionJson;
 use crate::engine::{Engine, Level};
+use crate::fsops::discard_tree;
+use crate::progress::{RemovalProgress, RemovalStep, WorkProgress};
 use crate::state::{CollectionEntry, DownloadOrigin, ModEntry, RuleKind};
+
+/// How long removing a collection waits for its install to stop. A deployment
+/// with a LOOT sort is finished first, which takes a minute with large lists.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// A mod of the collection being removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +230,9 @@ impl Engine {
 
     pub async fn remove_collection_async(self: &Arc<Self>, slug: &str, remove: &[String], delete_archives: bool) -> Result<()> {
         let game = self.game().ok_or_else(|| anyhow!("no game selected"))?;
+        if let Some(r) = &self.snapshot().removal {
+            bail!("Wait until {} is removed", r.name);
+        }
         let name = {
             let s = self.snapshot();
             s.game_state
@@ -233,13 +242,14 @@ impl Engine {
                 .or_else(|| s.installs.iter().find(|i| i.slug == slug).map(|i| i.name.clone()))
                 .unwrap_or_else(|| slug.to_string())
         };
-        self.set_activity(Some(format!("Removing {name}…")));
+        self.mutate(|s| s.removal = Some(RemovalProgress::new(slug, &name)));
         let result = async {
             // Stop its install first, so it adds nothing behind our back.
             self.cancel_collection_install(slug);
-            for _ in 0..600 {
-                if !self.snapshot().installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
-                    break;
+            let started = Instant::now();
+            while self.snapshot().installs.iter().any(|i| i.slug == slug && i.stage.is_running()) {
+                if started.elapsed() > STOP_TIMEOUT {
+                    bail!("its installation did not stop; try again once it did");
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -281,8 +291,12 @@ impl Engine {
                 .map(|d| (d.id.clone(), d.path.clone()))
                 .collect();
             let staging2 = staging.clone();
+            let work = self.removal_step(RemovalStep::DeletingCollection);
             tokio::task::spawn_blocking(move || {
-                let mut dirs: Vec<std::path::PathBuf> = folders.iter().map(|f| staging2.join(f)).collect();
+                use rayon::prelude::*;
+                // (An empty name would be the whole staging folder.)
+                let mut dirs: BTreeSet<std::path::PathBuf> =
+                    folders.iter().filter(|f| !f.is_empty()).map(|f| staging2.join(f)).collect();
                 if let Ok(rd) = fs::read_dir(&staging2) {
                     dirs.extend(
                         rd.flatten()
@@ -290,17 +304,34 @@ impl Engine {
                             .map(|e| e.path()),
                     );
                 }
+                // Bundled mods can be thousands of files: side by side, and
+                // counted one by one.
+                let bundled: Vec<std::path::PathBuf> = dirs
+                    .iter()
+                    .filter_map(|d| fs::read_dir(d.join("bundled")).ok())
+                    .flat_map(|rd| rd.flatten())
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path())
+                    .collect();
+                work.plan(bundled.len() + dirs.len() + archives.len());
+                bundled.par_iter().for_each(|d| {
+                    discard_tree(d);
+                    work.step();
+                });
                 for d in dirs {
-                    if let Err(e) = fs::remove_dir_all(&d)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::warn!("removing {}: {e}", d.display());
-                    }
+                    discard_tree(&d);
+                    work.step();
                 }
-                for (_, path) in &archives {
-                    let _ = fs::remove_file(path);
-                }
+                // One that can't be deleted stays in the list, so it can be
+                // deleted on the Downloads page.
                 archives
+                    .into_iter()
+                    .filter(|(_, path)| {
+                        let gone = fs::remove_file(path).is_ok() || !path.exists();
+                        work.step();
+                        gone
+                    })
+                    .collect::<Vec<_>>()
             })
             .await
             .map(|archives| {
@@ -313,13 +344,34 @@ impl Engine {
             anyhow::Ok(())
         }
         .await;
-        self.set_activity(None);
+        self.mutate(|s| s.removal = None);
         self.flush();
         match &result {
             Ok(()) => self.notify(Level::Success, format!("Removed {name}")),
             Err(e) => self.notify(Level::Error, format!("Failed to remove {name}: {e:#}")),
         }
         Ok(())
+    }
+
+    /// Its files are being deleted: it can't be installed meanwhile.
+    pub(crate) fn not_being_removed(&self, slug: &str) -> Result<()> {
+        match &self.snapshot().removal {
+            Some(r) if r.slug == slug => bail!("Wait until {} is removed", r.name),
+            _ => Ok(()),
+        }
+    }
+
+    /// The removal in progress is at `step` now; the counter for it. (Nobody
+    /// looks at it when mods are removed without their collection.)
+    fn removal_step(&self, step: RemovalStep) -> Arc<WorkProgress> {
+        let work: Arc<WorkProgress> = Default::default();
+        self.mutate(|s| {
+            if let Some(r) = &mut s.removal {
+                r.step = step;
+                r.work = work.clone();
+            }
+        });
+        work
     }
 
     /// Uninstall mods: they leave every profile, other mods' load order
@@ -365,18 +417,29 @@ impl Engine {
             s.needs_deploy = true;
         });
         // Take their files out of the game before their staged files go.
+        self.removal_step(RemovalStep::Undeploying);
         self.deploy_now().await?;
         let staging = self.paths.staging(game.id());
         let dirs: Vec<std::path::PathBuf> = ids.iter().map(|id| staging.join(id)).collect();
+        let work = self.removal_step(RemovalStep::DeletingMods);
+        work.plan(dirs.len());
+        tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            dirs.par_iter().for_each(|d| {
+                discard_tree(d);
+                work.step();
+            });
+        })
+        .await?;
+        let work = self.removal_step(RemovalStep::DeletingArchives);
+        work.plan(archives.len());
         let removed_archives = tokio::task::spawn_blocking(move || {
-            for d in dirs {
-                if let Err(e) = fs::remove_dir_all(&d)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!("removing {}: {e}", d.display());
-                }
-            }
-            archives.into_iter().filter(|(_, p)| fs::remove_file(p).is_ok() || !p.exists()).map(|(id, _)| id).collect::<Vec<_>>()
+            let gone = |p: &std::path::Path| {
+                let gone = fs::remove_file(p).is_ok() || !p.exists();
+                work.step();
+                gone
+            };
+            archives.into_iter().filter(|(_, p)| gone(p)).map(|(id, _)| id).collect::<Vec<_>>()
         })
         .await?;
         if !removed_archives.is_empty() {
@@ -523,6 +586,15 @@ impl Engine {
                 s.collection_cleanup = cleanup;
             }
         });
+    }
+
+    /// Debug builds only: a collection's removal in progress (`--demo removing`).
+    #[cfg(debug_assertions)]
+    pub fn show_demo_removal(&self, slug: &str, name: &str, done: usize, total: usize) {
+        self.mutate(|s| s.removal = Some(RemovalProgress::new(slug, name)));
+        let work = self.removal_step(RemovalStep::DeletingMods);
+        work.plan(total);
+        (0..done).for_each(|_| work.step());
     }
 
     /// Show a curator's instructions for a mod (replacing an earlier copy).

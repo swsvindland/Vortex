@@ -681,11 +681,13 @@ impl Engine {
         // Reload what changed for the managed game; manage the first one
         // imported when none is.
         let active = self.snapshot().settings.active_game.clone();
-        match active {
-            Some(a) if imported.contains(&a) => self.select_game(&a),
-            None if !imported.is_empty() => self.select_game(&imported[0]),
-            _ => {}
-        }
+        let _ = match active {
+            Some(a) if imported.contains(&a) => self.activate_game(&a),
+            None if !imported.is_empty() => self.activate_game(&imported[0]),
+            _ => true,
+        };
+        // The other imported games are managed now too.
+        self.refresh_managed_games();
         let path = log.finish();
         self.import_update(generation, |v| {
             v.step = ImportStep::Review;

@@ -22,7 +22,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+
+use crate::fsops::DiskFull;
 
 const MIN_CHUNKED_SIZE: u64 = 8 << 20;
 const TARGET_CHUNK_SIZE: u64 = 16 << 20;
@@ -250,6 +252,8 @@ impl Downloader {
             match self.download_one(url, dest_dir, part, name_hint, progress.clone()).await {
                 Ok(f) => return Ok(f),
                 Err(e) if e.is::<Cancelled>() || e.is::<Paused>() => return Err(self.stopped(e, part).await),
+                // Another mirror doesn't help.
+                Err(e) if DiskFull::caused(&e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(url = redact(url), error = %e, "download from mirror failed");
                     last_err = e;
@@ -410,8 +414,11 @@ impl Downloader {
                     Ok(()) => {} // stream ended early; retry from pos
                     Err(e) if e.is::<Cancelled>() || e.is::<Paused>() || e.is::<Halted>() => return Err(e),
                     Err(e) => {
+                        if write_failed(&e) {
+                            rewind(&progress, &mut pos, flushed);
+                        }
                         attempt += 1;
-                        if attempt >= MAX_ATTEMPTS {
+                        if attempt >= MAX_ATTEMPTS || DiskFull::caused(&e) {
                             progress.halted.store(true, Ordering::Relaxed);
                             return Err(e.context(format!("downloading bytes {pos}-{end}")));
                         }
@@ -427,10 +434,8 @@ impl Downloader {
         }
         .await;
         // Whatever happened, record what is on disk.
-        if file.flush().await.is_ok() {
-            progress.set_next(idx, pos);
-        }
-        result
+        let written = record(&mut file, &progress, idx, pos, flushed).await;
+        result.and(written)
     }
 
     /// One stream from the start (or from where it stopped, if the server takes ranges).
@@ -470,6 +475,8 @@ impl Downloader {
                         progress.received.store(0, Ordering::Relaxed);
                         progress.set_next(0, 0);
                     }
+                    // A failed write leaves the file's position anywhere.
+                    file.seek(std::io::SeekFrom::Start(pos)).await?;
                     if let Some(len) = resp.content_length() {
                         progress.total.store(pos + len, Ordering::Relaxed);
                     }
@@ -493,8 +500,11 @@ impl Downloader {
                     Ok(()) => break,
                     Err(e) if e.is::<Cancelled>() || e.is::<Paused>() => return Err(e),
                     Err(e) => {
+                        if write_failed(&e) {
+                            rewind(&progress, &mut pos, flushed);
+                        }
                         attempt += 1;
-                        if attempt >= MAX_ATTEMPTS || (!ranges && pos > 0) {
+                        if attempt >= MAX_ATTEMPTS || DiskFull::caused(&e) || (!ranges && pos > 0) {
                             return Err(e);
                         }
                         tokio::time::sleep(backoff(attempt)).await;
@@ -504,11 +514,33 @@ impl Downloader {
             Ok(())
         }
         .await;
-        if file.flush().await.is_ok() {
-            progress.set_next(0, pos);
-        }
-        result
+        let written = record(&mut file, &progress, 0, pos, flushed).await;
+        result.and(written)
     }
+}
+
+/// The file couldn't be written (what the server sent is a `reqwest::Error`).
+fn write_failed(e: &anyhow::Error) -> bool {
+    e.is::<std::io::Error>()
+}
+
+/// Go back to what is surely in the file. Tokio writes in the background and
+/// reports a failure with a later call: `pos` already counts bytes that never
+/// got there, and going on from it would leave a hole in the file.
+fn rewind(progress: &Progress, pos: &mut u64, flushed: u64) {
+    progress.received.fetch_sub(pos.saturating_sub(flushed), Ordering::Relaxed);
+    *pos = (*pos).min(flushed);
+}
+
+/// Write out what is buffered and note where the chunk stands. The last
+/// bytes may only fail here: the download isn't complete then.
+async fn record<W: AsyncWrite + Unpin>(file: &mut W, progress: &Progress, chunk: usize, mut pos: u64, flushed: u64) -> Result<()> {
+    let written = file.flush().await;
+    if written.is_err() {
+        rewind(progress, &mut pos, flushed);
+    }
+    progress.set_next(chunk, pos);
+    written.context("writing the download")
 }
 
 impl Progress {
@@ -752,6 +784,41 @@ mod tests {
             url_file_name("https://cf-files.nexusmods.com/cdn/3333/107/Cyber%20Engine%20Tweaks-107-1-32-1.zip?md5=x").as_deref(),
             Some("Cyber Engine Tweaks-107-1-32-1.zip")
         );
+    }
+
+    /// Takes every write and fails when it is flushed, as Tokio's `File`
+    /// does on a full disk.
+    struct FullDisk;
+
+    impl AsyncWrite for FullDisk {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::StorageFull.into()))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Bytes that never reached a full disk aren't counted as downloaded: the
+    /// download would continue after them and leave a hole in the archive.
+    #[test]
+    fn bytes_that_were_not_written_are_fetched_again() {
+        let chunks = vec![Chunk { start: 0, end: 999, next: 100 }];
+        let cp = Checkpoint { size: Some(1000), etag: None, file_name: None, ranges: true, chunks };
+        let progress = Progress::resuming(Some(cp));
+        // 100 bytes are in the file, 300 more were handed to Tokio.
+        progress.received.store(400, Ordering::Relaxed);
+        let e = rt().block_on(record(&mut FullDisk, &progress, 0, 400, 100)).unwrap_err();
+        assert!(DiskFull::caused(&e), "{e:#}");
+        assert_eq!(progress.checkpoint().unwrap().chunks[0].next, 100);
+        assert_eq!(progress.received.load(Ordering::Relaxed), 100);
     }
 
     fn rt() -> tokio::runtime::Runtime {

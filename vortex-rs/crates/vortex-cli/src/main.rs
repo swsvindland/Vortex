@@ -109,6 +109,10 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+    // No game was ever chosen in the app, and there is no way to choose one here.
+    if engine.snapshot().game.is_none() {
+        engine.select_game("cyberpunk2077");
+    }
     let _guard = init_logging(&engine.paths.log_dir());
     match cli.command {
         Command::Status => status(&engine),

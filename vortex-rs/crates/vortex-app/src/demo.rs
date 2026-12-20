@@ -1,7 +1,8 @@
 //! Debug builds only: `--demo <kind>` shows a made-up collection install, so
 //! the collection dialogs can be looked at and screenshotted without Nexus
-//! Mods or a game. Kinds: `added`, `mismatch`, `optional`, `failed`, `done`;
-//! and for an installed collection `lux-light`: `update`, `cleanup`, `overlay`.
+//! Mods or a game. Kinds: `added`, `mismatch`, `optional`, `failed`, `done`,
+//! `paused` (the disk is full), `removing`; and for an installed collection
+//! `lux-light`: `update`, `cleanup`, `overlay`.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -55,7 +56,11 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         optional,
         source: "nexus",
         status,
-        message: (status == MemberStatus::Failed).then(|| "Download interrupted".into()),
+        message: (status == MemberStatus::Failed).then(|| {
+            "Download interrupted: the server closed the connection before the whole file was sent, \
+             and none of the other download servers of Nexus Mods had the file either"
+                .into()
+        }),
         size: Some(12 << 20),
         progress: None,
         mod_id: None,
@@ -67,8 +72,12 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         .map(|n| member(&format!("Required mod {n}"), false, if finished { MemberStatus::Installed } else { MemberStatus::Pending }))
         .collect();
     if kind == "failed" {
-        members[3].status = MemberStatus::Failed;
-        members[17].status = MemberStatus::Failed;
+        for n in [3, 17] {
+            members[n] = member(&format!("Required mod {n}"), false, MemberStatus::Failed);
+        }
+    }
+    if kind == "paused" {
+        members[25..].iter_mut().for_each(|m| m.status = MemberStatus::Pending);
     }
     for n in 0..6 {
         let status = match kind {
@@ -87,6 +96,7 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         stage: match kind {
             "added" | "mismatch" => InstallStage::Added,
             "failed" => InstallStage::Failed,
+            "paused" => InstallStage::Installing,
             _ => InstallStage::Done,
         },
         members,
@@ -94,6 +104,7 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         elapsed: finished.then_some(Duration::from_secs(754)),
         error: (kind == "failed").then(|| "2 mods could not be installed".into()),
         current_phase: None,
+        paused: (kind == "paused").then(|| "C:\\".into()),
         cancel: Arc::new(AtomicBool::new(false)),
         instructions: Some(
             "Install on a clean game.\n\nAfter installing, launch the game once, then enable the HUD preset in the mod settings menu."
@@ -106,4 +117,7 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         profile: finished.then_some(active),
         skip_plugin_rules: false,
     });
+    if kind == "removing" {
+        engine.show_demo_removal("demo", "Night City Overhaul", 118, 400);
+    }
 }
