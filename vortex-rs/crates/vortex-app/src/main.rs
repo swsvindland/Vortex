@@ -7,8 +7,11 @@ mod demo;
 #[cfg(any(target_os = "linux", test))]
 mod desktop;
 mod fmt;
+mod full_speed;
 mod gamepad;
 mod i18n;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod nav;
 mod nxm_handler;
 mod pages;
@@ -118,11 +121,25 @@ fn main() {
     i18n::set_language(&engine.paths.root, &interface.language);
     tray::start();
 
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    // The Mac hands links to the running app instead of starting it with them.
+    #[cfg(target_os = "macos")]
+    {
+        let (engine, activate) = (engine.clone(), activate.clone());
+        application.on_open_urls(move |urls| {
+            for url in urls.iter().filter(|u| u.to_ascii_lowercase().starts_with("nxm://")) {
+                engine.handle_nxm(url);
+            }
+            activate.store(true, Ordering::Release);
+        });
+    }
+    application.run(move |cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
         theme::select(cx, &engine.paths.root, &interface.theme);
-        app::bind_keys(cx);
+        cx.bind_keys(app::key_bindings());
+        #[cfg(target_os = "macos")]
+        mac_menu::start(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

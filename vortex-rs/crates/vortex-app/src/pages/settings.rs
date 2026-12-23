@@ -302,11 +302,16 @@ impl MainView {
                     .label(if handler_ours { "Vortex RS handles nxm links" } else { "Handle nxm links with Vortex RS" })
                     .disabled(handler_ours)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        match crate::nxm_handler::register() {
-                            Ok(()) => this.engine.notify(Level::Success, "Vortex RS now opens nxm:// links"),
-                            Err(e) => this.engine.notify(Level::Error, format!("Could not register the link handler: {e:#}")),
-                        }
-                        cx.notify();
+                        let registered = crate::nxm_handler::register(cx);
+                        let engine = this.engine.clone();
+                        cx.spawn(async move |this, cx| {
+                            match registered.await {
+                                Ok(()) => engine.notify(Level::Success, "Vortex RS now opens nxm:// links"),
+                                Err(e) => engine.notify(Level::Error, format!("Could not register the link handler: {e:#}")),
+                            }
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
                     })),
             ),
         );
@@ -354,7 +359,7 @@ impl MainView {
                     ("Menu", "Options of the highlighted item"),
                 ]
                 .into_iter()
-                .map(|(k, v)| div().flex().flex_row().gap_3().child(div().w(px(200.)).text_color(p.text_strong).child(k)).child(v)),
+                .map(|(k, v)| div().flex().flex_row().gap_3().child(div().w(px(200.)).text_color(p.text_strong).child(crate::app::shortcut(k))).child(v)),
             ),
         );
 

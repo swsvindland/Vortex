@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::layouts::{
-    ARCHIVE_MOD_CANONICAL_PREFIX, ARCHIVE_MOD_FILE_EXTENSION, REDMOD_BASEDIR, REDMOD_INFO_FILENAME,
+    ARCHIVE_MOD_FILE_EXTENSION, REDMOD_BASEDIR, REDMOD_INFO_FILENAME,
 };
 use super::paths;
 use crate::games::DeployedMod;
@@ -27,7 +27,7 @@ pub(crate) const REDMOD_LOAD_ORDER_ID: &str = "cyberpunk2077-redmod";
 /// `ARCHIVE_LOAD_ORDER_ID`.
 pub(crate) const ARCHIVE_LOAD_ORDER_ID: &str = "cyberpunk2077-archive";
 
-/// The game reads this from `archive/pc/mod`: listed archives load first, in
+/// The game reads this from its archive mod folder: listed archives load first, in
 /// order, then the rest.
 pub(crate) const ARCHIVE_MODLIST_FILENAME: &str = "modlist.txt";
 
@@ -237,14 +237,14 @@ pub(crate) fn archive_file_names_in(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Reads the archives and modlist in `archive/pc/mod`, then writes the
+/// Reads the archives and modlist in the archive mod folder, then writes the
 /// modlist the order needs or removes it (`writeArchiveModList` after
 /// `readArchiveLoadOrder`). A collection's order replaces the one on disk.
 pub(crate) fn write_archive_load_order(
     game_dir: &Path,
     collection_order: Option<&[String]>,
 ) -> Result<()> {
-    let dir = game_dir.join(ARCHIVE_MOD_CANONICAL_PREFIX);
+    let dir = super::mac::archive_dir(game_dir);
     let names = archive_file_names_in(&dir)?;
     let modlist_path = dir.join(ARCHIVE_MODLIST_FILENAME);
     let on_disk = read_lines(&modlist_path, true)

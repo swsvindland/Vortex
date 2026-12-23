@@ -7,6 +7,7 @@
 //!   into the game folder. Its two load orders, archives and REDmods, are on
 //!   the load order API (`load_orders.rs`); after a deployment `redMod.exe`
 //!   deploys the REDmod order (`load_order.rs`, `redmod_deploy.rs`).
+//! - The native Mac version is ours, not upstream's: `mac.rs`, `mac_scripts.rs`.
 
 mod dialogs;
 mod filetree;
@@ -14,16 +15,19 @@ mod installers;
 mod layouts;
 mod load_order;
 mod load_orders;
+mod mac;
+mod mac_scripts;
 mod paths;
 mod pipeline;
 mod redmod_deploy;
 mod shared;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::games::{DeployContext, GameSupport, ModType, ToolDef};
+use crate::games::{DeployContext, GameSupport, ModType, Port, PostDeploy, PurgeContext, ToolDef};
 use crate::gamestore::StoreIds;
 use crate::install::Installer;
 
@@ -82,6 +86,28 @@ impl GameSupport for Cyberpunk2077 {
     fn required_files(&self) -> &'static [&'static str] {
         &[GAME_EXE_RELATIVE_PATH]
     }
+    fn is_installed_in(&self, dir: &Path) -> bool {
+        crate::gamestore::has_required_files(dir, self.required_files()) || cfg!(target_os = "macos") && mac::is_mac_build(dir)
+    }
+    fn files_to_search(&self) -> Vec<&'static str> {
+        let mac = cfg!(target_os = "macos").then_some(mac::PROGRAM);
+        [GAME_EXE_RELATIVE_PATH].into_iter().chain(mac).collect()
+    }
+    fn executable_in(&self, game_dir: &Path) -> PathBuf {
+        if mac::is_mac_build(game_dir) {
+            return game_dir.join(mac::PROGRAM);
+        }
+        crate::spelling::on_disk(game_dir, GAME_EXE_RELATIVE_PATH)
+    }
+    fn installed_version(&self, game_dir: &Path) -> Option<String> {
+        if mac::is_mac_build(game_dir) {
+            return mac::version(game_dir);
+        }
+        crate::games::exe_product_version(&self.executable_in(game_dir))
+    }
+    fn port(&self, game_dir: &Path) -> Option<&'static dyn Port> {
+        mac::is_mac_build(game_dir).then_some(&mac::MacPort as &dyn Port)
+    }
     fn executable(&self) -> &'static str {
         GAME_EXE_RELATIVE_PATH
     }
@@ -89,6 +115,10 @@ impl GameSupport for Cyberpunk2077 {
     /// REDmodding is on, which it always is here).
     fn parameters(&self) -> &'static [&'static str] {
         &["-modded"]
+    }
+    /// The Mac version has no REDmods to turn on.
+    fn parameters_in(&self, game_dir: &Path) -> &'static [&'static str] {
+        if mac::is_mac_build(game_dir) { &[] } else { self.parameters() }
     }
     fn environment(&self) -> &'static [(&'static str, &'static str)] {
         &[("SteamAPPId", "1091500")]
@@ -107,7 +137,10 @@ impl GameSupport for Cyberpunk2077 {
     /// The archive modlist and the REDmod modlist, kept per profile beside
     /// the profile's load orders (redMod.exe compares the modlist it ran
     /// with last to decide whether to rebuild).
-    fn profile_files(&self, game_dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    fn profile_files(&self, game_dir: &Path) -> Vec<(String, PathBuf)> {
+        if mac::is_mac_build(game_dir) {
+            return crate::games::in_game_dir(game_dir, &["archive/Mac/mod/modlist.txt"]);
+        }
         crate::games::in_game_dir(game_dir, &["archive/pc/mod/modlist.txt", "V2077/modlist.txt"])
     }
 
@@ -116,8 +149,22 @@ impl GameSupport for Cyberpunk2077 {
     /// with the REDmod order the deployment synced. Between collection
     /// install phases nothing is synced: the archive modlist is written from
     /// the collection's order and the REDmod deploy (slow) is skipped.
-    fn after_deploy(&self, ctx: &DeployContext) -> Result<crate::games::PostDeploy> {
-        self.write_load_orders(ctx).map(|()| crate::games::PostDeploy::default())
+    ///
+    /// In the Mac version it compiles the script mods instead.
+    fn after_deploy(&self, ctx: &DeployContext) -> Result<PostDeploy> {
+        let orders = self.write_load_orders(ctx);
+        let post = match ctx.run_tools && mac::is_mac_build(ctx.game_dir) {
+            true => mac_scripts::after_deploy(ctx).context("compiling the script mods")?,
+            false => PostDeploy::default(),
+        };
+        orders.map(|()| post)
+    }
+
+    fn after_purge(&self, ctx: &PurgeContext) -> Result<PostDeploy> {
+        if mac::is_mac_build(ctx.game_dir) {
+            mac_scripts::restore(ctx.game_dir)?;
+        }
+        Ok(PostDeploy::default())
     }
 
     /// "Archives" and "REDmods", as upstream registers them on Vortex 2.10+.
@@ -129,6 +176,15 @@ impl GameSupport for Cyberpunk2077 {
 impl Cyberpunk2077 {
     fn write_load_orders(&self, ctx: &DeployContext) -> Result<()> {
         let game_dir = ctx.game_dir;
+        if mac::is_mac_build(game_dir) {
+            // Without REDmods, and with the archive order synced by a full deployment.
+            if ctx.load_orders.is_some() {
+                return Ok(());
+            }
+            let collection = ctx.collection_load_order.map(CollectionOrders::parse).unwrap_or_default();
+            return load_order::write_archive_load_order(game_dir, collection.archives.as_deref())
+                .context("Couldn't write the archive load order");
+        }
         redmod_deploy::ensure_dirs(game_dir);
 
         // A full deployment synced both orders through the load order API:
@@ -194,6 +250,42 @@ mod tests {
                 redmod_deploy::mod_list_path(game),
             ]
         );
+    }
+
+    #[test]
+    fn the_mac_version_has_its_own_paths() {
+        let game = mac::tests::mac_game("2.5.1");
+        let dir = game.path();
+        assert_eq!(Cyberpunk2077.is_installed_in(dir), cfg!(target_os = "macos"));
+        assert_eq!(Cyberpunk2077.executable_in(dir), dir.join(mac::PROGRAM));
+        assert_eq!(Cyberpunk2077.installed_version(dir).as_deref(), Some("2.5.1.0"));
+        assert!(Cyberpunk2077.parameters_in(dir).is_empty(), "-modded is for REDmods");
+        assert!(Cyberpunk2077.port(dir).is_some());
+        let files: Vec<PathBuf> = Cyberpunk2077.profile_files(dir).into_iter().map(|(_, f)| f).collect();
+        assert_eq!(files, [dir.join("archive/Mac/mod/modlist.txt")]);
+
+        let windows = tempfile::tempdir().unwrap();
+        assert!(Cyberpunk2077.port(windows.path()).is_none());
+        assert_eq!(Cyberpunk2077.parameters_in(windows.path()), ["-modded"]);
+    }
+
+    /// The archive order goes where the Mac version reads it, and nothing of
+    /// REDmod's is made.
+    #[test]
+    fn after_deploy_on_the_mac_writes_the_archive_modlist() {
+        let game = mac::tests::mac_game("2.5.1");
+        let archives = game.path().join("archive/Mac/mod");
+        fs::create_dir_all(&archives).unwrap();
+        for name in ["a.archive", "b.archive"] {
+            fs::write(archives.join(name), "").unwrap();
+        }
+        let order = json!({ "fbLoadOrders": [{ "id": "cyberpunk2077-archive", "entries": [{ "id": "b.archive" }, { "id": "a.archive" }] }] });
+        let ctx = DeployContext { collection_load_order: Some(&order), ..DeployContext::simple(game.path(), &[], game.path()) };
+        Cyberpunk2077.after_deploy(&ctx).unwrap();
+        assert_eq!(fs::read_to_string(archives.join("modlist.txt")).unwrap(), "b.archive\r\na.archive");
+        for dir in ["V2077", "mods", "r6/cache/modded", "archive/pc"] {
+            assert!(!game.path().join(dir).exists(), "{dir}");
+        }
     }
 
     #[test]

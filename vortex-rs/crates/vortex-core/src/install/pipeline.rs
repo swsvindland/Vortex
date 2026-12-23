@@ -133,6 +133,15 @@ pub fn install(req: &InstallRequest) -> Result<InstallOutcome> {
         let mut outcome = apply(&extract_dir, &building, &instructions, crate::runtime::ignores_case(req.game_dir))?;
         let nested_type = process_submodules(req, &extract_dir, &building, &instructions, &mut outcome)?;
         outcome.installer = installer;
+        if let Some(port) = req.game.port(req.game_dir) {
+            match port.fit(&list_files(&building)) {
+                games::ModFit::Full => {}
+                games::ModFit::Partly(what) => {
+                    outcome.attributes.insert(super::PARTLY_USABLE.into(), what.into());
+                }
+                games::ModFit::Unusable(why) => return Err(super::NotForThisGame(why).into()),
+            }
+        }
         // The mod type is set in upstream's order: the detected one, a
         // nested archive's, then the outer installer's.
         outcome.mod_type = instructions

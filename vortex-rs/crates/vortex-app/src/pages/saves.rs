@@ -449,10 +449,11 @@ impl MainView {
         out
     }
 
-    /// A click on a save: it alone, or with Ctrl one more (or one less),
+    /// A click on a save: it alone, or with Ctrl (on the Mac ⌘) one more (or one less),
     /// with Shift the ones in between too.
     fn click_save(&mut self, file: &str, modifiers: Modifiers, cx: &mut Context<Self>) {
         let ui = &mut self.saves_ui;
+        let one_more = modifiers.secondary(cx);
         let position = |f: &str| ui.rows.iter().position(|r| r.file_name == f);
         if modifiers.shift
             && let Some(anchor) = ui.anchor.clone()
@@ -460,12 +461,12 @@ impl MainView {
         {
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             let range: Vec<String> = ui.rows[lo..=hi].iter().map(|r| r.file_name.clone()).collect();
-            if !modifiers.control {
+            if !one_more {
                 ui.selected.clear();
             }
             ui.selected.extend(range);
             ui.current = Some(file.to_string());
-        } else if modifiers.control {
+        } else if one_more {
             if ui.selected.remove(file) {
                 if ui.current.as_deref() == Some(file) {
                     ui.current = ui.selected.iter().next().cloned();

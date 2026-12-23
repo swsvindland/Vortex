@@ -299,7 +299,17 @@ impl Engine {
         })
         .await;
         self.set_activity(None);
-        let outcome = outcome?.map_err(|e| self.archive_install_failed(e, Some(&entry)))?;
+        let outcome = outcome?.map_err(|e| match crate::install::NotForThisGame::reason(&e) {
+            Some(why) => {
+                self.notify(Level::Warning, format!("{mod_name} was not installed\n{why}"));
+                // Reported: the caller has nothing to add.
+                anyhow::Error::from(Cancelled).context(format!("{mod_name}: {why}"))
+            }
+            None => self.archive_install_failed(e, Some(&entry)),
+        })?;
+        if let Some(what) = outcome.attributes.get(crate::install::PARTLY_USABLE).and_then(|v| v.as_str()) {
+            self.notify(Level::Warning, format!("{mod_name}\n{what}"));
+        }
 
         let fresh = ModEntry {
             id: folder.clone(),

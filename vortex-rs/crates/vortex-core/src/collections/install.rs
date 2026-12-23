@@ -32,6 +32,7 @@ use crate::games::GameSupport;
 use crate::install::Cancelled;
 use crate::install::pipeline::{ArchiveBroken, DeleteArchive, InstallRequest, install};
 use crate::notifications::Note;
+use crate::nexus::ModFiles;
 use crate::nexus::nxm::parse_collection_reference;
 use crate::profiles::ProfileTarget;
 use crate::state::{
@@ -108,12 +109,22 @@ struct Plan {
     archive_md5: Option<String>,
     archive_size: Option<u64>,
     resolved_file_id: Option<u64>,
+    /// Of the downloaded file: a newer one than the curator had, if they allow it.
+    resolved_version: Option<String>,
     install_started: bool,
     mod_id: Option<String>,
 }
 
+struct Downloaded {
+    path: PathBuf,
+    md5: Option<String>,
+    size: u64,
+    file_id: u64,
+    version: Option<String>,
+}
+
 enum Event {
-    Downloaded(usize, Result<(PathBuf, Option<String>, u64, u64)>),
+    Downloaded(usize, Result<Downloaded>),
     Installed(usize, Result<String>),
 }
 
@@ -255,20 +266,22 @@ impl Ctx {
     /// installed now.
     fn member_finished(&self, event: Event) -> bool {
         match event {
-            Event::Downloaded(i, Ok((path, md5, size, file_id))) => {
+            Event::Downloaded(i, Ok(file)) => {
                 {
                     let mut plans = self.plans.lock();
-                    plans[i].payload = Some(Payload::Archive(path));
-                    plans[i].archive_md5 = md5;
-                    plans[i].archive_size = Some(size);
-                    plans[i].resolved_file_id = Some(file_id);
+                    plans[i].payload = Some(Payload::Archive(file.path));
+                    plans[i].archive_md5 = file.md5;
+                    plans[i].archive_size = Some(file.size);
+                    plans[i].resolved_file_id = Some(file.file_id);
+                    plans[i].resolved_version = file.version;
                 }
                 self.set_status(i, MemberStatus::Downloaded, None);
             }
             Event::Installed(i, Ok(mod_id)) => {
                 self.plans.lock()[i].mod_id = Some(mod_id.clone());
+                let partly = self.engine.snapshot().game_state.mods.get(&mod_id).and_then(|m| m.partly_usable().map(String::from));
                 self.view(|v| v.members[i].mod_id = Some(mod_id));
-                self.set_status(i, MemberStatus::Installed, None);
+                self.set_status(i, MemberStatus::Installed, partly);
                 return true;
             }
             // Stopped with the install: nothing is wrong with the mod.
@@ -277,6 +290,11 @@ impl Ctx {
             }
             Event::Downloaded(i, Err(e)) | Event::Installed(i, Err(e)) => {
                 let name = self.plans.lock()[i].spec.name.clone();
+                if let Some(why) = crate::install::NotForThisGame::reason(&e) {
+                    tracing::info!(collection = self.slug, member = name, "not installed: {why}");
+                    self.set_status(i, MemberStatus::Unusable, Some(why.to_string()));
+                    return false;
+                }
                 tracing::warn!(collection = self.slug, member = name, "could not be installed: {e:#}");
                 self.set_status(i, MemberStatus::Failed, Some(format!("{e:#}")));
             }
@@ -287,6 +305,11 @@ impl Ctx {
     /// The members that could not be installed, and why.
     fn failures(&self) -> Vec<FailedMember> {
         self.view(|v| v.members.iter().filter_map(FailedMember::of).collect()).unwrap_or_default()
+    }
+
+    /// The members this copy of the game can't use, and why.
+    fn unusable(&self) -> Vec<FailedMember> {
+        self.view(|v| v.members.iter().filter_map(FailedMember::unusable).collect()).unwrap_or_default()
     }
 }
 
@@ -723,6 +746,7 @@ impl Engine {
                 archive_md5: None,
                 archive_size: None,
                 resolved_file_id: None,
+                resolved_version: None,
                 install_started: false,
                 mod_id: None,
             })
@@ -772,6 +796,7 @@ impl Engine {
                     optional,
                     failed: Vec::new(),
                     failures: Vec::new(),
+                    unusable: Vec::new(),
                     with_optional: include_optional,
                     load_order: collection.load_orders(),
                     plugin_setup: game.loot().map(|_| collection.plugin_setup()),
@@ -828,10 +853,11 @@ impl Engine {
             if !by_user {
                 ctx.cancel.store(false, Ordering::SeqCst);
             }
-            let failures = ctx.failures();
+            let (failures, unusable) = (ctx.failures(), ctx.unusable());
             self.mutate_persisted(|s| {
                 if let Some(c) = s.game_state.collections.get_mut(&slug) {
                     c.failures = failures;
+                    c.unusable = unusable;
                 }
             });
             return Err(e);
@@ -885,9 +911,15 @@ impl Engine {
             .filter(|p| !p.spec.optional && matches!(p.status, MemberStatus::Failed | MemberStatus::Manual))
             .map(|p| p.spec.name.clone())
             .collect();
-        let failures = ctx.failures();
+        let (failures, unusable) = (ctx.failures(), ctx.unusable());
+        let left_out = match unusable.len() {
+            0 => String::new(),
+            1 => ". 1 mod doesn't work in the Mac version of the game".to_string(),
+            n => format!(". {n} mods don't work in the Mac version of the game"),
+        };
         self.mutate_persisted(|s| {
             if let Some(c) = s.game_state.collections.get_mut(&slug) {
+                c.unusable = unusable;
                 c.completed_at = Some(Utc::now());
                 c.failed = failed.clone();
                 c.failures = failures;
@@ -898,14 +930,14 @@ impl Engine {
         if failed.is_empty() {
             let text = match deployed_files {
                 Some(files) => format!(
-                    "{}: {installed} mods installed and deployed in {} ({files} files deployed)",
+                    "{}: {installed} mods installed and deployed in {} ({files} files deployed){left_out}",
                     collection.info.name,
                     fmt_duration(elapsed),
                 ),
                 None => {
                     let profile_name = self.snapshot().game_state.profiles.get(&profile).map(|p| p.name.clone()).unwrap_or_default();
                     format!(
-                        "{}: {installed} mods installed in {} into profile \"{profile_name}\". They are deployed when you switch to it.",
+                        "{}: {installed} mods installed in {} into profile \"{profile_name}\". They are deployed when you switch to it{left_out}.",
                         collection.info.name,
                         fmt_duration(elapsed),
                     )
@@ -1250,12 +1282,12 @@ pub(crate) fn find_installed<'a>(mods: &'a BTreeMap<String, ModEntry>, spec: &Co
     })
 }
 
-/// Pick the file to download for an update policy.
-async fn resolve_file(ctx: &Ctx, mod_id: u64, file_id: u64, newest: bool) -> Result<u64> {
-    if !newest {
-        return Ok(file_id);
-    }
-    let files = ctx.engine.nexus.mod_files(&ctx.domain, mod_id).await?;
+/// The newest version of a mod's file, and its version number.
+async fn resolve_newest(ctx: &Ctx, mod_id: u64, file_id: u64) -> Result<(u64, Option<String>)> {
+    Ok(newest_file(&ctx.engine.nexus.mod_files(&ctx.domain, mod_id).await?, file_id))
+}
+
+fn newest_file(files: &ModFiles, file_id: u64) -> (u64, Option<String>) {
     let mut current = file_id;
     // Follow the update chain old → new.
     for _ in 0..64 {
@@ -1270,10 +1302,11 @@ async fn resolve_file(ctx: &Ctx, mod_id: u64, file_id: u64, newest: bool) -> Res
             _ => break,
         }
     }
-    Ok(current)
+    let version = files.files.iter().find(|f| f.file_id == current).and_then(|f| f.version.clone());
+    (current, version.filter(|v| !v.is_empty()))
 }
 
-async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<String>, u64, u64)> {
+async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<Downloaded> {
     let engine = ctx.engine.clone();
     ctx.cancelled()?;
     let spec = ctx.plans.lock()[i].spec.clone();
@@ -1281,11 +1314,15 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
     if spec.source.kind == SourceType::Direct {
         let url = spec.source.url.clone().ok_or_else(|| anyhow!("direct download without a URL"))?;
         let _permit = ctx.slot(&engine.dl_sem).await?;
-        return finish_download(ctx, i, &spec, vec![url], None, 0, &name).await;
+        return finish_download(ctx, i, &spec, vec![url], None, spec.version.clone(), &name).await;
     }
     let (mod_id, file_id) = spec.nexus_ids().ok_or_else(|| anyhow!("no Nexus mod/file id"))?;
     let policy = spec.source.update_policy;
-    let mut fid = resolve_file(ctx, mod_id, file_id, policy == UpdatePolicy::Latest).await.unwrap_or(file_id);
+    let curators = (file_id, spec.version.clone());
+    let (mut fid, mut version) = match policy {
+        UpdatePolicy::Latest => resolve_newest(ctx, mod_id, file_id).await.unwrap_or(curators),
+        _ => curators,
+    };
 
     if !ctx.premium {
         // Free accounts: the website hands out a download key once the user
@@ -1316,24 +1353,24 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<(PathBuf, Option<St
         let links = engine.nexus.download_links(&ctx.domain, mod_id, fid, Some((&key, expires))).await?;
         let _permit = ctx.slot(&engine.dl_sem).await?;
         let nexus = NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid };
-        return finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), fid, &name).await;
+        return finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), version, &name).await;
     }
 
     let _permit = ctx.slot(&engine.dl_sem).await?;
     let links = match engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await {
         Ok(l) => l,
         Err(e) if policy == UpdatePolicy::Prefer => {
-            let newer = resolve_file(ctx, mod_id, file_id, true).await?;
-            if newer == fid {
+            let newer = resolve_newest(ctx, mod_id, file_id).await?;
+            if newer.0 == fid {
                 return Err(e);
             }
-            fid = newer;
+            (fid, version) = newer;
             engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await?
         }
         Err(e) => return Err(e),
     };
     let nexus = NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid };
-    finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), fid, &name).await
+    finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), version, &name).await
 }
 
 async fn finish_download(
@@ -1342,10 +1379,12 @@ async fn finish_download(
     spec: &CollectionMod,
     urls: Vec<String>,
     nexus: Option<NexusRef>,
-    file_id: u64,
+    version: Option<String>,
     name: &str,
-) -> Result<(PathBuf, Option<String>, u64, u64)> {
+) -> Result<Downloaded> {
     let engine = ctx.engine.clone();
+    let file_id = nexus.as_ref().map_or(0, |n| n.file_id);
+    let version = version.or_else(|| spec.version.clone());
     ctx.set_status(i, MemberStatus::Downloading, None);
     // Through the download queue: an interrupted download continues where
     // it stopped the next time the collection installs.
@@ -1357,7 +1396,7 @@ async fn finish_download(
         name: name.to_string(),
         source,
         file_name_hint: Some(name.to_string()),
-        version: spec.version.clone(),
+        version: version.clone(),
         collection: Some(ctx.slug.clone()),
         then: crate::state::AfterDownload::Keep,
     })?;
@@ -1376,7 +1415,7 @@ async fn finish_download(
             tracing::warn!(member = spec.name, "downloaded archive md5 differs from the collection's");
         }
     }
-    Ok((entry.path, Some(md5), entry.size, file_id))
+    Ok(Downloaded { path: entry.path, md5: Some(md5), size: entry.size, file_id, version })
 }
 
 async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
@@ -1398,10 +1437,11 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     }
     let staging_root = engine.paths.staging(ctx.game.id());
     let short_name = crate::fsops::shorten_name(&spec.name, crate::fsops::MAX_FOLDER_NAME);
+    let version = plan.resolved_version.clone().or_else(|| spec.version.clone());
     let wanted = match spec.nexus_ids() {
         Some((m, _)) => format!(
             "{short_name}-{m}-{}",
-            crate::fsops::shorten_name(spec.version.as_deref().unwrap_or_default(), 40)
+            crate::fsops::shorten_name(version.as_deref().unwrap_or_default(), 40)
         ),
         None => short_name,
     };
@@ -1498,7 +1538,7 @@ async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let entry = ModEntry {
         id: folder.clone(),
         name: spec.name.clone(),
-        version: spec.version.clone(),
+        version,
         mod_type: spec
             .details
             .as_ref()
@@ -2006,6 +2046,56 @@ mod tests {
         assert!(s.game_state.collections["test"].failures.is_empty());
     }
 
+    /// In the Mac version of the game, mods it can't use don't make the
+    /// collection incomplete; a patch and a file override that name Windows
+    /// paths still find their file.
+    #[test]
+    fn a_collection_in_the_mac_version() {
+        let bench = Bench::new(&[
+            ("Textures", &["archive/pc/mod/t.archive"]),
+            ("Overlay", &["bin/x64/plugins/cyber_engine_tweaks/mods/O/init.lua"]),
+            ("Clothes", &["archive/pc/mod/c.archive", "archive/pc/mod/c.archive.xl"]),
+            ("Optional Plugin", &["red4ext/plugins/P/P.dll"]),
+        ]);
+        let game = bench.tmp.path().join("game");
+        fs::remove_dir_all(game.join("bin")).unwrap();
+        write(&game.join("Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077"), b"program");
+
+        let (old, new) = (b"Textures".to_vec(), b"Textures, patched".to_vec());
+        let mut patch = Vec::new();
+        qbsdiff::Bsdiff::new(&old, &new).compare(std::io::Cursor::new(&mut patch)).unwrap();
+        write(&bench.folder().join("patches/Textures/archive/pc/mod/t.archive.diff"), &patch);
+        let manifest = bench.folder().join("collection.json");
+        let mut collection: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        collection["mods"][0]["patches"] = json!({ "archive/pc/mod/t.archive": format!("{:08X}", crc32fast::hash(&old)) });
+        collection["mods"][2]["fileOverrides"] = json!(["D:\\Cyberpunk 2077\\archive\\pc\\mod\\c.archive"]);
+        write(&manifest, &serde_json::to_vec(&collection).unwrap());
+
+        bench.install(true).join().unwrap().unwrap();
+        let view = bench.view();
+        let status = |name: &str| view.members.iter().find(|m| m.name == name).map(|m| (m.status, m.message.clone().unwrap_or_default())).unwrap();
+        assert_eq!(status("Textures"), (MemberStatus::Installed, String::new()));
+        assert_eq!(status("Clothes").0, MemberStatus::Installed);
+        assert!(status("Clothes").1.contains("ArchiveXL"), "{:?}", status("Clothes"));
+        assert_eq!(status("Overlay").0, MemberStatus::Unusable);
+        assert!(status("Overlay").1.contains("Cyber Engine Tweaks"), "{:?}", status("Overlay"));
+        assert_eq!(view.failed_counts(), (0, 0));
+
+        assert_eq!(fs::read(game.join("archive/Mac/mod/t.archive")).unwrap(), new, "patched");
+        assert!(game.join("archive/Mac/mod/c.archive").is_file());
+        assert!(!game.join("archive/pc").exists() && !game.join("bin").exists());
+
+        bench.engine.flush();
+        let saved = crate::state::GameState::try_load(&bench.engine.paths, CP).unwrap();
+        let entry = &saved.collections["test"];
+        assert!(entry.completed_at.is_some() && entry.failed.is_empty() && entry.failures.is_empty());
+        assert_eq!(entry.unusable.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Overlay", "Optional Plugin"]);
+        let clothes = saved.mods.values().find(|m| m.name == "Clothes").unwrap();
+        assert_eq!(clothes.file_overrides, ["archive/pc/mod/c.archive"]);
+        assert_eq!(saved.mods.len(), 2);
+        assert!(!bench.staging().join("Overlay-1.0").exists(), "nothing is left of a mod that wasn't installed");
+    }
+
     /// An archive that isn't the collection's file any more (cut off, or with
     /// a hole in it) is downloaded again instead of failing the same way.
     #[test]
@@ -2025,6 +2115,7 @@ mod tests {
             archive_md5: None,
             archive_size: None,
             resolved_file_id: None,
+            resolved_version: None,
             install_started: false,
             mod_id: None,
         };
@@ -2412,6 +2503,25 @@ mod tests {
         let s = engine.snapshot();
         let view = s.load_orders.as_ref().expect("the page's orders");
         assert_eq!(view.orders.iter().map(|o| o.tab.as_str()).collect::<Vec<_>>(), ["Archives", "REDmods"]);
+    }
+
+    /// "Prefer newest": the mod is what was downloaded, not what the curator had.
+    #[test]
+    fn the_newest_file_brings_its_version() {
+        let files: ModFiles = serde_json::from_value(json!({
+            "files": [
+                { "file_id": 1, "name": "Mod", "version": "1.2.9", "file_name": "a" },
+                { "file_id": 3, "name": "Mod", "version": "1.3.3", "file_name": "c" },
+            ],
+            "file_updates": [
+                { "old_file_id": 1, "old_file_name": "a", "new_file_id": 2, "new_file_name": "b", "uploaded_timestamp": 1 },
+                { "old_file_id": 2, "old_file_name": "b", "new_file_id": 3, "new_file_name": "c", "uploaded_timestamp": 2 },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(newest_file(&files, 1), (3, Some("1.3.3".to_string())));
+        assert_eq!(newest_file(&files, 3), (3, Some("1.3.3".to_string())));
+        assert_eq!(newest_file(&files, 9), (9, None), "not in the list: the curator's version stands");
     }
 
     #[test]

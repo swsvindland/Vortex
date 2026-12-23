@@ -297,21 +297,21 @@ impl Engine {
     /// for Skyrim), else its exe with the game's arguments and environment,
     /// as upstream does for Steam and GOG copies too.
     ///
-    /// On Linux Steam starts the games in its libraries, so they get its
-    /// overlay, controller layout and cloud saves; any other folder is run
-    /// as it is.
+    /// On Linux and the Mac Steam starts the games in its libraries, so they
+    /// get its overlay, controller layout and cloud saves; any other folder
+    /// is run as it is.
     fn start_game(&self, game: &dyn GameSupport, dir: &std::path::Path, store: Option<Store>) -> Result<()> {
         let ids = game.store_ids();
-        let steam_url = |app: &str| match game.parameters() {
+        let steam_url = |app: &str| match game.parameters_in(dir) {
             [] => format!("steam://run/{app}"),
             args => format!("steam://run/{app}//{}/", args.join(" ")),
         };
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             let exe = game.executable_in(dir);
             let cwd = exe.parent().unwrap_or(dir);
-            let args: Vec<String> = game.parameters().iter().map(|p| p.to_string()).collect();
+            let args: Vec<String> = game.parameters_in(dir).iter().map(|p| p.to_string()).collect();
             // Steam doesn't pass on which of the game's libraries Wine has to take.
-            let direct = !crate::runtime::dll_overrides(&exe).is_empty();
+            let direct = cfg!(target_os = "linux") && !crate::runtime::dll_overrides(&exe).is_empty();
             let libraries = crate::gamestore::steam::libraries();
             match crate::runtime::steam_launches(dir, &libraries).filter(|_| !direct) {
                 Some(app) => crate::ipc::open_url(&steam_url(&app)).context("Steam could not be started")?,
@@ -339,7 +339,7 @@ impl Engine {
         } else {
             let exe = game.executable_in(dir);
             std::process::Command::new(&exe)
-                .args(game.parameters())
+                .args(game.parameters_in(dir))
                 .envs(game.environment().iter().copied())
                 .current_dir(exe.parent().unwrap_or(dir))
                 .spawn()
@@ -536,7 +536,31 @@ fn running_executables() -> Processes {
     Processes { ours: all.clone(), all }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// On the Mac, each process by its executable.
+#[cfg(target_os = "macos")]
+fn running_executables() -> Processes {
+    let mut all = HashSet::new();
+    // SAFETY: plain libproc calls that write into buffers owned here, of the
+    // size they are given.
+    unsafe {
+        let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
+        // Room for programs that start in between.
+        let mut pids = vec![0 as libc::pid_t; usize::try_from(count).unwrap_or(0) + 64];
+        let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+        let count = libc::proc_listallpids(pids.as_mut_ptr().cast(), size);
+        pids.truncate(usize::try_from(count).unwrap_or(0));
+        let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        for pid in pids {
+            let len = libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32);
+            if let Some(name) = usize::try_from(len).ok().filter(|l| *l > 0).and_then(|l| path.get(..l)) {
+                all.insert(path_key(std::path::Path::new(&*String::from_utf8_lossy(name))));
+            }
+        }
+    }
+    Processes { ours: all.clone(), all }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn running_executables() -> Processes {
     Processes::default()
 }

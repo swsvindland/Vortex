@@ -2,6 +2,7 @@
 //! "Vortex" / "Mod manager download" buttons open). Only done when the user asks.
 
 use anyhow::Result;
+use gpui_kit::{App, Task};
 
 /// The command currently registered for nxm links, if any.
 pub fn current() -> Option<String> {
@@ -22,7 +23,7 @@ pub fn current() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        None
+        mac::current()
     }
 }
 
@@ -30,6 +31,10 @@ pub fn current() -> Option<String> {
 pub fn is_ours() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = exe.to_string_lossy().to_lowercase();
+    // An app's program is inside the app: `Vortex RS.app/Contents/MacOS/vortex-rs`.
+    if cfg!(target_os = "macos") {
+        return current().is_some_and(|app| exe.starts_with(&format!("{}/", app.trim_end_matches('/').to_lowercase())));
+    }
     current().is_some_and(|c| {
         let c = c.to_lowercase();
         c.contains(&exe) || c.contains("vortex-rs")
@@ -79,7 +84,50 @@ mod linux {
     }
 }
 
-pub fn register() -> Result<()> {
+/// The Mac opens links with apps, not with programs: only the packaged app
+/// (`scripts/package-mac.mjs`) can take them.
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::time::{Duration, Instant};
+
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    use parking_lot::Mutex;
+
+    /// The last answer and when it came: the settings ask each time they are drawn.
+    static KNOWN: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
+
+    pub fn current() -> Option<String> {
+        let mut known = KNOWN.lock();
+        if let Some((value, at)) = known.as_ref()
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return value.clone();
+        }
+        let link = NSURL::URLWithString(&NSString::from_str("nxm://"))?;
+        let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&link);
+        let value = app.and_then(|app| app.path()).map(|path| path.to_string());
+        *known = Some((value.clone(), Instant::now()));
+        value
+    }
+}
+
+/// Make this app the handler. On the Mac the system may ask the user first,
+/// so it can take a while.
+pub fn register(cx: &App) -> Task<Result<()>> {
+    #[cfg(target_os = "macos")]
+    {
+        cx.register_url_scheme("nxm")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx;
+        Task::ready(register_now())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn register_now() -> Result<()> {
     let exe = std::env::current_exe()?;
     #[cfg(windows)]
     {
@@ -100,10 +148,5 @@ pub fn register() -> Result<()> {
         let _ = exe;
         crate::desktop::install()?;
         linux::register()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = exe;
-        anyhow::bail!("On macOS, link handling needs the packaged .app bundle")
     }
 }

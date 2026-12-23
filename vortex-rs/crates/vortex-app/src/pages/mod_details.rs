@@ -259,6 +259,7 @@ impl MainView {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(8).collect())
             .unwrap_or_default();
+        let warnings: Vec<String> = m.partly_usable().map(String::from).into_iter().chain(warnings).collect();
         let short = m.attributes.get("shortDescription").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
         let installer = installer_lines(&m);
         let source = mod_meta::source_id(&m).map(String::from);

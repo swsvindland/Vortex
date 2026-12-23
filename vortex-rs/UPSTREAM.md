@@ -24,9 +24,8 @@ cd vortex-rs
 4. Write the new upstream commit into `UPSTREAM_BASE` and commit:
    `vortex-rs: sync with upstream <short sha>`.
 
-The last sync (2026-12-18, `5e89845ce`) brought 132 upstream commits. In ported areas
-they were Promise→Bluebird renames, and LAZ-1764 (Tools: removing a built-in tool asks
-first and hides it), which is ported.
+The last sync (2026-12-22, `50655f6e3`) brought 15 upstream commits: E2E tests, Electron
+45.8.2 and a test for start hooks. Nothing in them needed porting.
 
 ## Map: upstream → Rust
 
@@ -154,6 +153,9 @@ deploy hooks). A game with more of its own (a load order, a file format) impleme
 - **Importing from Vortex never changes Vortex**: its database is read from a copy,
   its staging is hard linked or copied (never moved), and its downloads are used where
   they are. A deployment Vortex made is taken over, or the game is skipped.
+- **The native Mac version of Cyberpunk 2077** is supported; upstream only knows the
+  Windows one. Mods keep their Windows paths in staging and get their Mac place when they
+  are deployed (`games::Port`, [design](docs/specs/macos-cyberpunk.md)).
 - **C# installer scripts are never run.** The command line takes installers'
   defaults instead of asking.
 - **State** is JSON under the data folder (`%APPDATA%\vortex-rs` on Windows,

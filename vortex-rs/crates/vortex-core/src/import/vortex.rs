@@ -774,6 +774,7 @@ fn convert_collection(game: &dyn GameSupport, attrs: &Value, folder: &str, vorte
         optional,
         failed: Vec::new(),
         failures: Vec::new(),
+        unusable: Vec::new(),
         with_optional: false,
         load_order: manifest.as_ref().and_then(|m| m.load_orders()),
         plugin_setup: game.loot().and(manifest.as_ref()).map(|m| m.plugin_setup()),

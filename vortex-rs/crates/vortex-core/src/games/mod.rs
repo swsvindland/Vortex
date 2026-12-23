@@ -122,6 +122,26 @@ pub struct PostDeploy {
     pub loot_cycle: Option<gamebryo::loot::Cycle>,
 }
 
+/// How much of a mod a copy of the game can use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModFit {
+    Full,
+    /// It is installed; the text says what doesn't work.
+    Partly(String),
+    /// It isn't installed; the text says why.
+    Unusable(String),
+}
+
+/// A copy of a game that differs from the one its mods are made for (the Mac
+/// version of a Windows game).
+pub trait Port: Sync {
+    /// Where the staged file `rel` goes below its mod type's folder; `None`
+    /// for files this copy has no use for.
+    fn place(&self, rel: &Path) -> Option<PathBuf>;
+    /// What this copy can use of a mod with these files (as staged).
+    fn fit(&self, files: &[String]) -> ModFit;
+}
+
 pub trait GameSupport: Send + Sync {
     /// Vortex game id, e.g. `cyberpunk2077`.
     fn id(&self) -> &'static str;
@@ -176,6 +196,14 @@ pub trait GameSupport: Send + Sync {
     /// Arguments the game starts with (upstream `parameters`).
     fn parameters(&self) -> &'static [&'static str] {
         &[]
+    }
+    /// The arguments for the copy in `game_dir`.
+    fn parameters_in(&self, _game_dir: &Path) -> &'static [&'static str] {
+        self.parameters()
+    }
+    /// How mods fit the copy in `game_dir`, when it isn't the one they are made for.
+    fn port(&self, _game_dir: &Path) -> Option<&'static dyn Port> {
+        None
     }
     /// Environment the game starts with (upstream `environment`: the store
     /// ids, so a game run directly finds its store).

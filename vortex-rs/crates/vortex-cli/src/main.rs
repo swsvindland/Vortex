@@ -363,7 +363,7 @@ fn progress_line(engine: &Engine) -> String {
         format!(" | {} downloading {:.0}/{:.0} MB", s.active_downloads.len(), bytes as f64 / 1e6, total as f64 / 1e6)
     };
     format!(
-        "{} r{} — {}{} | installed {}/{} | failed {} | skipped {} | phase {}{}{}",
+        "{} r{} — {}{} | installed {}/{} | failed {} | skipped {} | not usable {} | phase {}{}{}",
         i.name,
         i.revision,
         i.stage.label(),
@@ -372,6 +372,7 @@ fn progress_line(engine: &Engine) -> String {
         i.members.len(),
         i.count(MemberStatus::Failed) + i.count(MemberStatus::Manual),
         i.count(MemberStatus::Skipped),
+        i.count(MemberStatus::Unusable),
         i.current_phase.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
         dl,
         s.activity.as_ref().map(|a| format!(" | {a}")).unwrap_or_default(),
@@ -383,6 +384,9 @@ fn print_failures(engine: &Engine) {
     if let Some(i) = s.installs.last() {
         for m in i.members.iter().filter(|m| matches!(m.status, MemberStatus::Failed | MemberStatus::Manual)) {
             println!("  ! {} {}: {}", m.name, m.version, m.message.clone().unwrap_or_default());
+        }
+        for m in i.members.iter().filter(|m| m.status == MemberStatus::Unusable) {
+            println!("  - {} {} ({}): {}", m.name, m.version, m.status.label(), m.message.clone().unwrap_or_default());
         }
         if let Some(e) = &i.elapsed {
             println!("Took {:.1}s", e.as_secs_f32());

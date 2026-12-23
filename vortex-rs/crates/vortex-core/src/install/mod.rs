@@ -231,6 +231,23 @@ impl Cancelled {
     }
 }
 
+/// The mod attribute with what doesn't work of a mod this copy of the game
+/// can only use in part (`games::ModFit::Partly`).
+pub const PARTLY_USABLE: &str = "partlyUsable";
+
+/// The copy of the game here can't use the mod (`games::ModFit::Unusable`), so
+/// it wasn't installed. Nothing went wrong. Holds the reason.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub struct NotForThisGame(pub String);
+
+impl NotForThisGame {
+    /// The reason, when `error` comes from such a mod.
+    pub fn reason(error: &anyhow::Error) -> Option<&str> {
+        error.chain().find_map(|cause| cause.downcast_ref::<NotForThisGame>()).map(|e| e.0.as_str())
+    }
+}
+
 /// Result of an installer's support test (upstream `ISupportedResult`).
 #[derive(Debug, Clone, Default)]
 pub struct Supported {

@@ -283,7 +283,7 @@ impl MainView {
                         optional: false,
                         source: if m.nexus.is_some() { "Nexus Mods" } else { "Bundled" },
                         status: MemberStatus::Installed,
-                        message: (!m.enabled).then(|| "Disabled".to_string()),
+                        message: if m.enabled { m.partly_usable().map(String::from) } else { Some("Disabled".to_string()) },
                         size: m.archive_size,
                         progress: None,
                         mod_id: Some(m.id.clone()),
@@ -292,13 +292,16 @@ impl MainView {
                     })
                     .collect();
                 // What could not be installed, and why.
-                v.extend(entry.iter().flat_map(|e| &e.failures).map(|f| MemberView {
+                let failures = entry.iter().flat_map(|e| &e.failures);
+                let failures = failures.map(|f| (f, if f.manual { MemberStatus::Manual } else { MemberStatus::Failed }));
+                let unusable = entry.iter().flat_map(|e| &e.unusable).map(|f| (f, MemberStatus::Unusable));
+                v.extend(failures.chain(unusable).map(|(f, status)| MemberView {
                     name: f.name.clone(),
                     version: f.version.clone(),
                     phase: 0,
                     optional: f.optional,
                     source: "",
-                    status: if f.manual { MemberStatus::Manual } else { MemberStatus::Failed },
+                    status,
                     message: Some(f.reason.clone()),
                     size: None,
                     progress: None,
@@ -684,7 +687,8 @@ impl MainView {
             downloading += 1;
         }
         drop(s);
-        let wanted: Vec<&MemberView> = i.members.iter().filter(|m| m.status != MemberStatus::Skipped).collect();
+        let wanted: Vec<&MemberView> =
+            i.members.iter().filter(|m| !matches!(m.status, MemberStatus::Skipped | MemberStatus::Unusable)).collect();
         let n = wanted.len().max(1);
         let downloaded = wanted.iter().filter(|m| !matches!(m.status, MemberStatus::Pending | MemberStatus::Downloading)).count();
         let installed = wanted.iter().filter(|m| m.status == MemberStatus::Installed).count();
@@ -812,7 +816,7 @@ impl MainView {
                 MemberStatus::Pending => ("download", p.warning_subdued),
                 MemberStatus::Failed => ("triangle-alert", p.danger),
                 MemberStatus::Manual => ("hand", p.warning),
-                MemberStatus::Skipped => ("toggle-left", p.text_disabled),
+                MemberStatus::Skipped | MemberStatus::Unusable => ("toggle-left", p.text_disabled),
             };
             let detail: AnyElement = match (&m.progress, m.status) {
                 (Some(pr), MemberStatus::Downloading) => {

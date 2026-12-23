@@ -17,6 +17,11 @@ checklist for the first (Windows) release. Supported today:
   their own load order have a Load Order page. Stardew Valley (with SMAPI) and about
   65 more games are ported from Vortex's bundled game extensions. Steam, GOG and Epic
   copies are found by themselves.
+- **Cyberpunk 2077 on the Mac:** the native version (Steam). Archives and script mods
+  work; mods that need Cyber Engine Tweaks, RED4ext or other Windows programs don't, and
+  a collection lists them as "Not for Mac". Script mods are compiled on Apply, with
+  redscript downloaded from its GitHub releases. How it works:
+  [docs/specs/macos-cyberpunk.md](docs/specs/macos-cyberpunk.md).
 - **Nexus Mods:** API key login, mod and collection downloads (Premium: automatic;
   free accounts: one click per file on the website, like Vortex), update checks.
 - **Collections:** full install (phases, bundled mods, FOMOD choices replayed as
@@ -102,6 +107,17 @@ sudo apt install build-essential clang cmake lld pkg-config libasound2-dev libfo
   libfreetype-dev libudev-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
   libxkbcommon-dev libxkbcommon-x11-dev
 ```
+
+### Mac
+
+macOS with the Xcode command line tools. Website links (`nxm://`) need an app, which this
+builds for your own Mac (`target/package/Vortex RS.app`, not signed for others):
+
+```sh
+node scripts/package-mac.mjs
+```
+
+Open it once, then choose Settings → Interface → "Handle nxm links with Vortex RS".
 
 ### Steam Deck
 

@@ -50,28 +50,43 @@ gpui_kit::actions!(
     ]
 );
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-1", ShowDashboard, None),
-        KeyBinding::new("ctrl-2", ShowMods, None),
-        KeyBinding::new("ctrl-3", ShowCollections, None),
-        KeyBinding::new("ctrl-4", ShowDownloads, None),
-        KeyBinding::new("ctrl-5", ShowGames, None),
-        KeyBinding::new("ctrl-,", ShowSettings, None),
+/// A key with Ctrl, on the Mac with ⌘.
+macro_rules! ctrl {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
+    };
+}
+
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new(ctrl!("1"), ShowDashboard, None),
+        KeyBinding::new(ctrl!("2"), ShowMods, None),
+        KeyBinding::new(ctrl!("3"), ShowCollections, None),
+        KeyBinding::new(ctrl!("4"), ShowDownloads, None),
+        KeyBinding::new(ctrl!("5"), ShowGames, None),
+        KeyBinding::new(ctrl!(","), ShowSettings, None),
         KeyBinding::new("ctrl-tab", NextPage, None),
         KeyBinding::new("ctrl-shift-tab", PrevPage, None),
-        KeyBinding::new("ctrl-d", ApplyChanges, None),
-        KeyBinding::new("ctrl-f", FocusSearch, None),
-        KeyBinding::new("ctrl-b", ToggleMenu, None),
+        KeyBinding::new(ctrl!("d"), ApplyChanges, None),
+        KeyBinding::new(ctrl!("f"), FocusSearch, None),
+        KeyBinding::new(ctrl!("b"), ToggleMenu, None),
         // Not everywhere: an open menu or list closes first, with its own Escape.
         KeyBinding::new("escape", CloseOverlay, Some("VortexMain")),
         KeyBinding::new("down", SelectNext, Some("VortexList")),
         KeyBinding::new("up", SelectPrev, Some("VortexList")),
         KeyBinding::new("space", ToggleSelected, Some("VortexList")),
         KeyBinding::new("enter", OpenSelected, Some("VortexList")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("VortexList")),
+        KeyBinding::new(ctrl!("a"), SelectAll, Some("VortexList")),
         KeyBinding::new("delete", RemoveSelected, Some("VortexList")),
-    ]);
+    ]
+}
+
+/// A shortcut as the system's own apps write it: `Ctrl+D`, on the Mac `⌘D`.
+pub fn shortcut(keys: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return keys.to_string();
+    }
+    keys.replace("Ctrl+Shift+Tab", "⌃⇧Tab").replace("Ctrl+Tab", "⌃Tab").replace("Ctrl+", "⌘").replace("Shift+", "⇧")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,6 +161,7 @@ pub struct MainView {
     activate: Arc<AtomicBool>,
     seen_revision: u64,
     last_busy_draw: Instant,
+    full_speed: crate::full_speed::FullSpeed,
     _ticker: Task<()>,
     _subs: Vec<Subscription>,
 
@@ -347,6 +363,9 @@ impl MainView {
             }
             _ => {}
         }));
+        // What had the focus is gone (another page, a closed dialog): without
+        // this no shortcut and no menu item would reach the handlers below.
+        subs.push(cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx)));
         // Upstream reads the saves again whenever the window gets focus.
         subs.push(cx.observe_window_activation(window, |this, window, _| {
             if window.is_window_active() && this.page == Page::Saves && !this.saves_ui.transfer {
@@ -382,6 +401,7 @@ impl MainView {
             activate,
             seen_revision: 0,
             last_busy_draw: Instant::now(),
+            full_speed: Default::default(),
             _ticker: ticker,
             _subs: subs,
             menu_collapsed,
@@ -470,16 +490,13 @@ impl MainView {
         let rev = self.engine.revision();
         let busy = {
             let s = self.engine.snapshot();
-            !s.active_downloads.is_empty()
-                || s.activity.is_some()
-                || s.deploying
-                || s.removal.is_some()
+            let working = s.working();
+            self.full_speed.set(working);
+            working
                 || s.installs.iter().any(|i| i.stage.is_running())
                 || s.notifications.iter().any(|n| n.at.elapsed() < TOAST_TIME_ERROR)
                 || s.notifications.iter().any(|n| n.extra.updated.is_some_and(|u| u.elapsed() < TOAST_TIME_ERROR))
-                || s.discovery.is_some()
                 || s.feeds.values().any(|f| f.loading)
-                || matches!(s.update.state, vortex_core::updater::UpdateState::Downloading { .. })
         };
         if rev != self.seen_revision {
             self.seen_revision = rev;
@@ -752,6 +769,8 @@ impl MainView {
             .items_center()
             .justify_between()
             .py_3()
+            // The Mac puts the window's buttons in this corner.
+            .when(cfg!(target_os = "macos"), |d| d.pt(px(36.)))
             .border_r_1()
             .border_color(p.stroke_weak)
             .gap_3()
@@ -1449,6 +1468,11 @@ impl Render for MainView {
             .bg(p.surface_base)
             .text_color(p.text_strong)
             .text_size(px(14.))
+            .map(|d| {
+                #[cfg(target_os = "macos")]
+                let d = crate::mac_menu::handle(d, cx);
+                d
+            })
             .on_action(cx.listener(|this, _: &ShowDashboard, window, cx| this.go(Page::Dashboard, window, cx)))
             .on_action(cx.listener(|this, _: &ShowGames, window, cx| this.go(Page::Games, window, cx)))
             .on_action(cx.listener(|this, _: &ShowMods, window, cx| this.go(Page::Mods, window, cx)))
@@ -1607,5 +1631,39 @@ impl Render for MainView {
 impl Focusable for MainView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `*`: GPUI has a `test` of its own.
+    use super::{key_bindings, shortcut};
+
+    /// Ctrl, on the Mac ⌘. Only Ctrl+Tab is the same everywhere.
+    #[test]
+    fn shortcuts_use_the_systems_key() {
+        let mac = cfg!(target_os = "macos");
+        let mut with_key = 0;
+        for binding in key_bindings() {
+            let key = binding.keystrokes()[0].inner();
+            let (ctrl, cmd) = (key.modifiers.control, key.modifiers.platform);
+            if key.key == "tab" {
+                assert!(ctrl && !cmd);
+            } else if ctrl || cmd {
+                assert_eq!((ctrl, cmd), (!mac, mac), "{key:?}");
+                with_key += 1;
+            }
+        }
+        assert_eq!(with_key, 10);
+    }
+
+    #[test]
+    fn shortcuts_are_written_as_the_system_does() {
+        let expected = if cfg!(target_os = "macos") {
+            ["⌘1 … ⌘5", "⌃Tab / ⌃⇧Tab", "Tab / ⇧Tab", "Up / Down, Space"]
+        } else {
+            ["Ctrl+1 … Ctrl+5", "Ctrl+Tab / Ctrl+Shift+Tab", "Tab / Shift+Tab", "Up / Down, Space"]
+        };
+        assert_eq!(["Ctrl+1 … Ctrl+5", "Ctrl+Tab / Ctrl+Shift+Tab", "Tab / Shift+Tab", "Up / Down, Space"].map(shortcut), expected);
     }
 }

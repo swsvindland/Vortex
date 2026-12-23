@@ -333,13 +333,22 @@ impl FailedMember {
     /// `None` when the mod isn't a failed one.
     pub(crate) fn of(m: &crate::engine::MemberView) -> Option<Self> {
         use crate::engine::MemberStatus;
-        matches!(m.status, MemberStatus::Failed | MemberStatus::Manual).then(|| Self {
+        matches!(m.status, MemberStatus::Failed | MemberStatus::Manual).then(|| Self::with_reason(m))
+    }
+
+    /// `None` when this copy of the game can use the mod.
+    pub(crate) fn unusable(m: &crate::engine::MemberView) -> Option<Self> {
+        (m.status == crate::engine::MemberStatus::Unusable).then(|| Self::with_reason(m))
+    }
+
+    fn with_reason(m: &crate::engine::MemberView) -> Self {
+        Self {
             name: m.name.clone(),
             version: m.version.clone(),
             optional: m.optional,
-            manual: m.status == MemberStatus::Manual,
+            manual: m.status == crate::engine::MemberStatus::Manual,
             reason: m.message.clone().unwrap_or_default(),
-        })
+        }
     }
 }
 
@@ -366,6 +375,10 @@ pub struct CollectionEntry {
     /// The mods that could not be installed, optional ones too, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<FailedMember>,
+    /// The mods this copy of the game can't use, and why. The collection is
+    /// complete without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unusable: Vec<FailedMember>,
     /// Its optional mods were to be installed too: going on with a stopped
     /// install, or retrying the failed mods, includes them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -414,6 +427,14 @@ pub struct Profile {
     /// (`local_loot_rules`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_loot_rules: bool,
+}
+
+impl ModEntry {
+    /// What doesn't work of it, when this copy of the game can only use a
+    /// part (`games::ModFit::Partly`).
+    pub fn partly_usable(&self) -> Option<&str> {
+        self.attributes.get(crate::install::PARTLY_USABLE)?.as_str()
+    }
 }
 
 #[cfg(test)]

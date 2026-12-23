@@ -22,7 +22,7 @@ use crate::theme::palette;
 use crate::widgets::icon;
 
 /// Upstream's knowledge base ("Help centre"; `extensions/documentation`).
-const WIKI_URL: &str = "https://github.com/Nexus-Mods/Vortex/wiki";
+pub(crate) const WIKI_URL: &str = "https://github.com/Nexus-Mods/Vortex/wiki";
 
 /// The state of this file's dialogs and those of `history_dialog.rs`,
 /// `logs_dialog.rs` and `about.rs`.

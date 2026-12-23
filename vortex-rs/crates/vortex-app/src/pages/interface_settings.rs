@@ -29,6 +29,8 @@ impl MainView {
                     let lang = pick.clone();
                     let _ = this.engine.update_settings(|s| s.interface.language = lang.clone());
                     crate::i18n::set_language(&this.engine.paths.root, &lang);
+                    #[cfg(target_os = "macos")]
+                    crate::mac_menu::show(cx);
                     cx.refresh_windows();
                     cx.notify();
                 })))

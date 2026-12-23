@@ -352,3 +352,38 @@ fn previous_versions() {
     d.nexus.as_mut().unwrap().mod_id = 6;
     assert!(previous_version([&old], &d).is_none(), "another mod");
 }
+
+/// Single mods in the Mac version of the game: what works is deployed where
+/// that version reads it, and what doesn't is refused with the reason.
+#[test]
+fn single_mods_in_the_mac_version_of_cyberpunk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine_in(tmp.path(), "data");
+    let game = e.game_dir().unwrap();
+    std::fs::remove_dir_all(game.join("bin")).unwrap();
+    let program = game.join("Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(program, "").unwrap();
+    let install = |name: &str, files: &[(&str, &[u8])]| {
+        let archive = tmp.path().join(format!("in/{name}.zip"));
+        zip(&archive, files);
+        e.block_on(e.install_download(&download(&e, &archive)))
+    };
+    let told = |text: &str| e.snapshot().notifications.iter().any(|n| n.text.contains(text));
+
+    let id = install("Textures", &[("archive/pc/mod/t.archive", b"t")]).unwrap().unwrap();
+    assert_eq!(staged(&e, &id), ["archive/pc/mod/t.archive"], "as the author packed it");
+    assert!(game.join("archive/Mac/mod/t.archive").is_file() && !game.join("archive/pc").exists());
+    assert_eq!(e.snapshot().game_state.mods[&id].partly_usable(), None);
+
+    let id = install("Clothes", &[("archive/pc/mod/c.archive", b"c"), ("archive/pc/mod/c.archive.xl", b"xl")]).unwrap().unwrap();
+    assert!(game.join("archive/Mac/mod/c.archive").is_file());
+    assert!(e.snapshot().game_state.mods[&id].partly_usable().unwrap().contains("ArchiveXL"));
+    assert!(told("Clothes\nOnly part of this mod works on the Mac"));
+
+    let error = install("Overlay", &[("bin/x64/plugins/cyber_engine_tweaks/mods/O/init.lua", b"o")]).unwrap_err();
+    assert!(crate::install::Cancelled::caused(&error), "told already: {error:#}");
+    assert!(told("Overlay was not installed\nDoesn't work on the Mac: it needs Cyber Engine Tweaks"));
+    assert_eq!(e.snapshot().game_state.mods.len(), 2);
+    assert!(!game.join("bin").exists());
+}

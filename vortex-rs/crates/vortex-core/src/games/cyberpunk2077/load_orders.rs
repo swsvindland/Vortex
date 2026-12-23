@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::layouts::{ARCHIVE_MOD_CANONICAL_PREFIX, REDMOD_BASEDIR, REDMOD_INFO_FILENAME};
+use super::layouts::{REDMOD_BASEDIR, REDMOD_INFO_FILENAME};
 use super::load_order::{
     ARCHIVE_LOAD_ORDER_ID, ARCHIVE_MODLIST_FILENAME, REDMOD_LOAD_ORDER_ID, WINDOWS_LINE_ENDING,
     archive_file_names_in, archive_load_order_from, mod_list_for, now_millis, read_lines, write_file_atomically,
@@ -27,12 +27,12 @@ const ATTR_REDMOD_INFO_ARRAY: &str = "V2077_mod_attr_redmod_info_array";
 
 const SORT_ALPHABETICALLY: &str = "sort-archives-alphabetically";
 
-/// "Archives": the archives deployed to `archive/pc/mod`, in the order
+/// "Archives": the archives deployed to the archive mod folder, in the order
 /// `modlist.txt` gives them.
 pub struct ArchiveOrder;
 
 fn archive_dir(game_dir: &Path) -> std::path::PathBuf {
-    game_dir.join(ARCHIVE_MOD_CANONICAL_PREFIX)
+    super::mac::archive_dir(game_dir)
 }
 
 /// `readArchiveLoadOrder` / `readDefaultArchiveLoadOrder`.
@@ -96,7 +96,7 @@ impl LoadOrderProvider for ArchiveOrder {
          the one higher in this list wins.\n\n\
          Every archive loads before every REDmod, whatever the order here, so an archive always beats a REDmod that \
          changes the same file.\n\n\
-         The order is written to archive\\pc\\mod\\modlist.txt once you move something away from the default \
+         The order is written to modlist.txt beside the archives once you move something away from the default \
          alphabetical order, and that file is removed again if you go back to it.\n\n\
          Only deployed archives are listed. A newly deployed archive, including one from a mod you enable again, goes \
          in at its alphabetical place, next to the archive it sorts beside."
@@ -115,7 +115,7 @@ impl LoadOrderProvider for ArchiveOrder {
             input: ActionInput::Confirm {
                 title: "Sort Archives Alphabetically",
                 text: "This puts the archives back in alphabetical order, which is the order the game uses on its own, \
-                       and removes archive\\pc\\mod\\modlist.txt. The order you set here is lost.",
+                       and removes modlist.txt beside the archives. The order you set here is lost.",
                 ok: "Sort Alphabetically",
             },
         }]
@@ -227,6 +227,10 @@ impl LoadOrderProvider for RedmodOrder {
     }
     fn orders_deployment(&self) -> bool {
         true
+    }
+    /// The Mac version has no REDmods: their archives are in the archive order.
+    fn condition(&self, ctx: &LoadOrderContext) -> bool {
+        !super::mac::is_mac_build(ctx.game_dir)
     }
     fn usage_instructions(&self) -> &'static str {
         "Drag your mods in the order you want them to load here! They will be deployed whenever the next Vortex \

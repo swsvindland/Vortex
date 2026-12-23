@@ -37,6 +37,12 @@ tempfile = "3"
 winreg = "0.56"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Which app opens nxm links; full speed while the window is covered.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString", "NSURL"] }
+
 [build-dependencies]
 # Windows version resource and icon for vortex-rs.exe (see build.rs).
 winresource = "0.1"

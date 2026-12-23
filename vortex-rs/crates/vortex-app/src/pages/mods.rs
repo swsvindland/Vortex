@@ -158,20 +158,21 @@ impl MainView {
         self.confirm_remove = None;
     }
 
-    /// A row clicked: alone, with Ctrl added or taken away, with Shift a range.
+    /// A row clicked: alone, with Ctrl (on the Mac ⌘) added or taken away, with Shift a range.
     fn click_mod(&mut self, id: &str, modifiers: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &mut self.mods_ui;
+        let one_more = modifiers.secondary(cx);
         if modifiers.shift
             && let Some(anchor) = ui.anchor.clone()
             && let (Some(a), Some(b)) = (self.mod_rows.iter().position(|r| *r == anchor), self.mod_rows.iter().position(|r| r == id))
         {
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            if !modifiers.control {
+            if !one_more {
                 ui.selected.clear();
             }
             ui.selected.extend(self.mod_rows[lo..=hi].iter().cloned());
             self.selected_mod = Some(id.to_string());
-        } else if modifiers.control {
+        } else if one_more {
             if !ui.selected.remove(id) {
                 ui.selected.insert(id.to_string());
                 self.selected_mod = Some(id.to_string());
@@ -366,7 +367,7 @@ impl MainView {
                     .small()
                     .icon(IconName::RefreshCw)
                     .label("Apply")
-                    .tooltip("Deploy enabled mods into the game folder (Ctrl+D)")
+                    .tooltip(format!("Deploy enabled mods into the game folder ({})", crate::app::shortcut("Ctrl+D")))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
             );
 
@@ -433,6 +434,8 @@ impl MainView {
                                 div()
                                     .id("mods-table")
                                     .key_context("VortexList")
+                                    // The Mac's Edit menu has the text fields' one.
+                                    .on_action(cx.listener(|this, _: &gpui_kit::component::input::SelectAll, _, cx| this.select_all_mods(cx)))
                                     .track_focus(&self.list_focus)
                                     .flex_1()
                                     .min_h_0()

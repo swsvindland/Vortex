@@ -1056,6 +1056,7 @@ pub fn deploy_full(
         .collect();
 
     // 1. Plan: target key → winning file.
+    let port = game.port(game_dir);
     let per_mod: Vec<Vec<(Planned, bool)>> = ordered
         .par_iter()
         .zip(skips.par_iter())
@@ -1067,9 +1068,11 @@ pub fn deploy_full(
             files.sort();
             files
                 .into_iter()
-                .map(|(rel, source)| {
+                .filter_map(|(rel, source)| {
                     let skipped = !skips.is_empty() && skips.contains(&key(&rel));
-                    (Planned { target: target_root.join(&rel), source, mod_id: m.id.clone() }, skipped)
+                    // A file the game's other build has no use for stays in the mod's folder.
+                    let place = port.map_or(Some(rel.clone()), |p| p.place(&rel))?;
+                    Some((Planned { target: target_root.join(place), source, mod_id: m.id.clone() }, skipped))
                 })
                 .collect()
         })
@@ -1847,6 +1850,46 @@ mod tests {
         assert_eq!(names(&s.game_dir.join("Mods")), ["a", "a"]);
         purge(&s.manifest).unwrap();
         assert!(names(&s.game_dir).is_empty());
+    }
+
+    /// The Mac version of Cyberpunk: mods keep their Windows paths in staging
+    /// and get their place when they are deployed.
+    #[test]
+    fn windows_mods_get_their_place_in_the_mac_version() {
+        let s = setup(&[
+            ("a", "archive/pc/mod/shared.archive", "from a"),
+            ("a", "archive/pc/mod/a.archive", "a"),
+            ("a", "archive/pc/mod/a.archive.xl", "needs ArchiveXL"),
+            ("a", "bin/x64/plugins/cyber_engine_tweaks/mods/A/init.lua", "needs CET"),
+            ("b", "archive/pc/mod/shared.archive", "from b"),
+            ("b", "mods/B/archives/b.archive", "redmod"),
+            ("b", "r6/scripts/B/b.reds", "script"),
+        ]);
+        let program = s.game_dir.join("Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, "").unwrap();
+        let mut mods = s.mods.clone();
+        // A collection's override names the Windows path.
+        mods.get_mut("b").unwrap().file_overrides = vec!["archive/pc/mod/shared.archive".into()];
+        let game = crate::games::cyberpunk2077::Cyberpunk2077;
+        let r = super::deploy(&game, &s.game_dir, &s.staging, &mods, &s.manifest).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.linked, 4);
+        assert_eq!(s.read("archive/Mac/mod/shared.archive").as_deref(), Some("from a"));
+        assert_eq!(s.read("archive/Mac/mod/a.archive").as_deref(), Some("a"));
+        assert_eq!(s.read("archive/Mac/mod/zz_redmod_B_b.archive").as_deref(), Some("redmod"));
+        assert_eq!(s.read("r6/scripts/B/b.reds").as_deref(), Some("script"));
+        for windows in ["archive/pc", "bin", "mods"] {
+            assert!(!s.game_dir.join(windows).exists(), "{windows}");
+        }
+        assert!(s.staging.join("a/archive/pc/mod/a.archive.xl").is_file(), "kept in the mod's folder");
+
+        // Nothing to do the second time, and nothing left after a purge.
+        let again = super::deploy(&game, &s.game_dir, &s.staging, &mods, &s.manifest).unwrap();
+        assert_eq!((again.linked, again.removed, again.unchanged), (0, 0, 4));
+        super::purge(&s.manifest).unwrap();
+        assert!(!s.game_dir.join("archive").exists() && !s.game_dir.join("r6").exists());
+        assert!(program.is_file());
     }
 
     #[test]

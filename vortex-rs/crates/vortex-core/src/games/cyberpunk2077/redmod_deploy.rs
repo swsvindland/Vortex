@@ -333,7 +333,7 @@ mod tests {
 
         let error = deploy(game.path(), &["B".to_string(), "A".to_string()]).unwrap_err();
         // On Linux it would run in the game's Proton, and the game isn't in Steam.
-        let expected = if cfg!(windows) { "Couldn't run" } else { "Only Windows games installed through Steam" };
+        let expected = if cfg!(not(target_os = "linux")) { "Couldn't run" } else { "Only Windows games installed through Steam" };
         assert!(error.to_string().starts_with(expected), "{error:#}");
         assert_eq!(
             fs::read_to_string(at(V2077_MODLIST_PATH)).unwrap(),

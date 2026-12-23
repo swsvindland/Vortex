@@ -46,7 +46,8 @@ pub struct MemberResult {
     pub phase: u32,
     pub optional: bool,
     pub source: String,
-    /// installed, failed, manual, missing, download failed, bundled missing
+    /// installed, not usable (by this copy of the game), failed, manual,
+    /// missing, download failed, bundled missing
     pub status: String,
     pub archive: Option<String>,
     pub installer: String,
@@ -88,9 +89,10 @@ impl std::fmt::Display for Rehearsal {
         writeln!(f, "{} revision {} ({:.0} s)", self.collection, self.revision, self.seconds)?;
         writeln!(
             f,
-            "  {} members: {} installed, {} failed, {} manual, {} missing, {} download failed",
+            "  {} members: {} installed, {} not usable, {} failed, {} manual, {} missing, {} download failed",
             self.members.len(),
             self.count("installed"),
+            self.count("not usable"),
             self.count("failed"),
             self.count("manual"),
             self.count("missing"),
@@ -435,6 +437,14 @@ impl Engine {
 fn seed_stand_in(game: &dyn GameSupport, stand_in: &Path, real: Option<&Path>) -> Result<()> {
     fs::create_dir_all(stand_in.join(game.mod_path()))?;
     let Some(real) = real else { return Ok(()) };
+    // Its program tells which copy it is (`GameSupport::port`).
+    if let Ok(program) = game.executable_in(real).strip_prefix(real)
+        && real.join(program).is_file()
+    {
+        let program = stand_in.join(program);
+        fs::create_dir_all(program.parent().unwrap_or(stand_in))?;
+        fs::File::create(program)?;
+    }
     for dir in [PathBuf::new(), PathBuf::from(game.mod_path())] {
         let Ok(entries) = fs::read_dir(real.join(&dir)) else { continue };
         for e in entries.flatten() {
@@ -501,6 +511,7 @@ fn rehearse_one(
                 .filter(|t| !t.is_empty() && outcome.mod_type.is_empty())
                 .unwrap_or(outcome.mod_type.clone());
             r.warnings = outcome.warnings.clone();
+            r.warnings.extend(outcome.attributes.get(crate::install::PARTLY_USABLE).and_then(|v| v.as_str()).map(String::from));
             r.would_ask = spec.choices.is_none() && outcome.installer.to_lowercase().contains("fomod");
             for entry in walkdir::WalkDir::new(&dir).into_iter().flatten() {
                 if entry.file_type().is_file() {
@@ -519,7 +530,8 @@ fn rehearse_one(
             let _ = fs::remove_dir_all(&dir);
         }
         Err(e) => {
-            r.status = "failed".into();
+            let unusable = crate::install::NotForThisGame::reason(&e).is_some();
+            r.status = if unusable { "not usable" } else { "failed" }.into();
             r.error = Some(format!("{e:#}"));
         }
     }
@@ -605,4 +617,24 @@ async fn download(
         },
     );
     Ok((finished.path, finished.size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rehearsal for the Mac version tells what it can't use, as the real
+    /// install does.
+    #[test]
+    fn the_stand_in_is_the_same_copy_of_the_game() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = "Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077";
+        let (real, stand_in) = (tmp.path().join("real"), tmp.path().join("stand-in"));
+        fs::create_dir_all(real.join(program).parent().unwrap()).unwrap();
+        fs::write(real.join(program), "program").unwrap();
+        let game = crate::games::cyberpunk2077::Cyberpunk2077;
+        seed_stand_in(&game, &stand_in, Some(&real)).unwrap();
+        assert!(game.port(&stand_in).is_some());
+        assert_eq!(fs::metadata(stand_in.join(program)).unwrap().len(), 0, "only the name");
+    }
 }

@@ -114,11 +114,14 @@ pub enum MemberStatus {
     Skipped,
     /// Needs a manual download (browse/manual sources).
     Manual,
+    /// This copy of the game can't use it (`games::ModFit::Unusable`).
+    /// Nothing went wrong, and there is nothing to retry.
+    Unusable,
 }
 
 impl MemberStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Installed | Self::Failed | Self::Skipped | Self::Manual)
+        matches!(self, Self::Installed | Self::Failed | Self::Skipped | Self::Manual | Self::Unusable)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -130,6 +133,8 @@ impl MemberStatus {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Manual => "Manual download",
+            // The only game with such a copy (`GameSupport::port`) is on the Mac.
+            Self::Unusable => "Not for Mac",
         }
     }
 }
@@ -398,6 +403,22 @@ pub struct Snapshot {
     pub health: crate::health_check::HealthView,
     /// The Saves page (Bethesda games).
     pub saves: crate::saves::SavesState,
+}
+
+impl Snapshot {
+    /// Work runs that should go on at full speed while the user looks at
+    /// something else (macOS slows down an app whose window is covered).
+    pub fn working(&self) -> bool {
+        !self.active_downloads.is_empty()
+            || self.activity.is_some()
+            || self.deploying
+            || self.removal.is_some()
+            || self.transfer.is_some()
+            || self.discovery.is_some()
+            || self.installs.iter().any(|i| i.stage.is_running() && i.paused.is_none())
+            || self.import.as_ref().is_some_and(|i| i.step == crate::import::ImportStep::Working)
+            || matches!(self.update.state, crate::updater::UpdateState::Downloading { .. })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1146,6 +1167,9 @@ impl Engine {
         let mut mods = mods;
         let fnis = if run_tools { self.fnis_before_deploy(game.clone(), &game_dir, &mut mods).await } else { None };
         let fnis_dir = game_dir.clone();
+        if run_tools {
+            self.fetch_script_compiler(game.as_ref(), &game_dir, &mods).await;
+        }
         let sort_plugins = run_tools && auto_sort;
         if let Some(lg) = game.loot()
             && lg.autosort
@@ -1625,3 +1649,26 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_install_is_work_until_it_ends_or_waits() {
+        let mut s = Snapshot::default();
+        assert!(!s.working());
+        s.installs.push(CollectionInstall::new("abc", 1, Arc::default()));
+        s.installs[0].stage = InstallStage::Installing;
+        assert!(s.working());
+        // It waits for the user to free space on a drive.
+        s.installs[0].paused = Some("/".into());
+        assert!(!s.working());
+        s.installs[0].paused = None;
+        for stage in [InstallStage::Added, InstallStage::Done, InstallStage::Failed, InstallStage::Cancelled] {
+            s.installs[0].stage = stage;
+            assert!(!s.working(), "{stage:?}");
+        }
+        s.activity = Some("Deploying mods…".into());
+        assert!(s.working());
+    }
+}
