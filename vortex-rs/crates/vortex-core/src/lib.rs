@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod backups;
+pub mod browse;
 pub mod categories;
 pub mod collections;
 pub mod crash;

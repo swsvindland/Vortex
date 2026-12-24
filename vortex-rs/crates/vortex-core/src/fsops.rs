@@ -11,6 +11,16 @@ use serde::de::DeserializeOwned;
 
 /// Write JSON atomically (temp file + rename) so a crash never leaves a torn file.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_json(path, value, false)
+}
+
+/// [`write_json_atomic`] for a file that holds secrets: on Unix only the user
+/// can read it, and its temp file, from the moment they exist.
+pub fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_json(path, value, true)
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -24,7 +34,7 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         std::process::id()
     ));
     let written = (|| -> Result<()> {
-        let mut f = std::io::BufWriter::new(fs::File::create(&tmp)?);
+        let mut f = std::io::BufWriter::new(create_temp(&tmp, private)?);
         serde_json::to_writer_pretty(&mut f, value)?;
         f.flush()?;
         f.get_ref().sync_all()?;
@@ -35,6 +45,43 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     written.inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+fn create_temp(tmp: &Path, private: bool) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        // Always a new file: one a killed program left may be open to others.
+        let _ = fs::remove_file(tmp);
+        std::os::unix::fs::OpenOptionsExt::mode(options.create_new(true), 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(tmp)
+}
+
+/// Take a file or folder that holds secrets away from the other users of the
+/// computer (Unix only). None is fine; a failure is only logged.
+pub fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let close = || {
+            let meta = fs::metadata(path)?;
+            let mode = meta.permissions().mode() & 0o777;
+            let wanted = mode & if meta.is_dir() { 0o700 } else { 0o600 };
+            if mode == wanted { Ok(()) } else { fs::set_permissions(path, fs::Permissions::from_mode(wanted)) }
+        };
+        match close() {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("other users of this computer may be able to read {}: {e}", path.display());
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Is `name` a file [`write_json_atomic`] was writing when it was stopped
@@ -387,6 +434,17 @@ pub fn stat_by_name(_path: &Path) -> Option<std::io::Result<PathStat>> {
     None
 }
 
+/// Tests: who may read and write `path`.
+#[cfg(all(test, unix))]
+pub(crate) fn mode_of(path: &Path) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +465,73 @@ mod tests {
         write_json_atomic(&path, &Unwritable).unwrap_err();
         assert_eq!(read_json::<i32>(&path).unwrap(), Some(1));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "the half-written file is gone");
+    }
+
+    /// Notes who can open the temp files in a folder while it is written.
+    #[cfg(unix)]
+    struct Spy<'a>(&'a Path, std::cell::RefCell<Vec<u32>>);
+    #[cfg(unix)]
+    impl Serialize for Spy<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            let temps = fs::read_dir(self.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "tmp"));
+            self.1.borrow_mut().extend(temps.map(|p| mode_of(&p)));
+            s.serialize_bool(true)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_the_users_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let spy = Spy(dir.path(), Default::default());
+        write_json_private(&path, &spy).unwrap();
+        assert_eq!(spy.1.take(), [0o600], "the temp file, while it is written");
+        assert_eq!(mode_of(&path), 0o600);
+
+        // One an older version left open to everyone.
+        set_mode(&path, 0o644);
+        write_json_private(&path, &spy).unwrap();
+        assert_eq!(spy.1.take(), [0o600]);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(read_json::<bool>(&path).unwrap(), Some(true));
+
+        // Other files are made as before.
+        let (state, plain) = (dir.path().join("state.json"), dir.path().join("plain"));
+        write_json_atomic(&state, &1).unwrap();
+        fs::write(&plain, b"x").unwrap();
+        assert_eq!(mode_of(&state), mode_of(&plain));
+    }
+
+    /// A killed program of the same process id left it, open to everyone.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temp_file_is_not_written_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("credentials.json.1-0.tmp");
+        fs::write(&tmp, b"old").unwrap();
+        set_mode(&tmp, 0o666);
+        let reader = fs::File::open(&tmp).unwrap();
+        create_temp(&tmp, true).unwrap().write_all(b"key").unwrap();
+        assert_eq!(mode_of(&tmp), 0o600);
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "old", "who had it open doesn't see the new text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_private_only_takes_access_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        fs::write(&file, b"x").unwrap();
+        for (before, after) in [(0o644, 0o600), (0o666, 0o600), (0o755, 0o600), (0o444, 0o400), (0o600, 0o600)] {
+            set_mode(&file, before);
+            make_private(&file);
+            assert_eq!(mode_of(&file), after, "{before:o}");
+        }
+        set_mode(dir.path(), 0o755);
+        make_private(dir.path());
+        assert_eq!(mode_of(dir.path()), 0o700, "a folder can still be opened");
+        make_private(&dir.path().join("missing"));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use vortex_core::load_order::engine::LoadOrderView;
 use vortex_core::load_order::{ActionInput, DEFAULT_INSTRUCTIONS, LoadOrderAction, LoadOrderEntry, plain_text};
 
 use crate::app::MainView;
+use crate::i18n::t;
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::page_header;
@@ -115,9 +116,9 @@ impl MainView {
 
         let Some(current) = current else {
             let body = if loading {
-                empty_state("list-ordered", "Reading the load order…", "")
+                empty_state("list-ordered", t("Reading the load order…"), "")
             } else {
-                empty_state("folder-down", "You don't have any orderable entries", "Please make sure to deploy")
+                empty_state("folder-down", t("You don't have any orderable entries"), t("Please make sure to deploy"))
             };
             return div().size_full().flex().flex_col().child(header).child(body).into_any_element();
         };
@@ -154,7 +155,7 @@ impl MainView {
             .py_2()
             .child(div().w(px(280.)).child(nav::text_field(Input::new(&self.load_order_filter).small().cleanable(true).prefix(icon("search").with_size(px(14.))))))
             .child(div().flex_1())
-            .when(loading, |d| d.child(div().text_size(px(12.)).text_color(p.text_subdued).child("Refreshing…")));
+            .when(loading, |d| d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("Refreshing…"))));
 
         let list = self.render_load_order_list(&current, &filter, cx);
         let info = render_info_panel(&current);
@@ -198,7 +199,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("refresh-cw"))
-                    .label("Deploy Mods")
+                    .label(t("Deploy Mods"))
                     .when(needs_deploy, |b| b.text_color(p.primary))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
             )
@@ -207,7 +208,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("eraser"))
-                    .label("Purge Mods")
+                    .label(t("Purge Mods"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.purge())),
             )
             .child(
@@ -215,7 +216,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("refresh-ccw"))
-                    .label("Refresh List")
+                    .label(t("Refresh List"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.engine.refresh_load_orders();
                         cx.notify();
@@ -229,7 +230,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("import"))
-                    .label("Load Order Import")
+                    .label(t("Load Order Import"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_load_order_file(import_id.clone(), None, cx))),
             )
             .child(
@@ -237,7 +238,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("upload"))
-                    .label("Load Order Export")
+                    .label(t("Load Order Export"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_load_order_file(export_id.clone(), None, cx))),
             )
             .child(
@@ -245,7 +246,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("arrow-down-up"))
-                    .label("Sort by Deploy Order")
+                    .label(t("Sort by Deploy Order"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.engine.sort_load_order_by_deploy_order(&sort_id);
                         cx.notify();
@@ -278,7 +279,7 @@ impl MainView {
 
     /// A file to import: "Load Order Import" (`action` None) or a game's import.
     fn pick_load_order_file(&mut self, order: String, action: Option<&'static str>, cx: &mut Context<Self>) {
-        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) }, cx);
+        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(t("Import").into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -315,7 +316,7 @@ impl MainView {
 
     fn apply_load_order_move(&mut self, order: &str, from: usize, to: usize, cx: &mut Context<Self>) {
         if !self.load_order_filter.read(cx).value().is_empty() {
-            self.engine.notify(Level::Warning, "Must clear filter to apply changes");
+            self.engine.notify(Level::Warning, t("Must clear filter to apply changes"));
             return;
         }
         let entries = {
@@ -342,7 +343,7 @@ impl MainView {
         if view.entries.is_empty() {
             return panel()
                 .size_full()
-                .child(empty_state("folder-down", "You don't have any orderable entries", "Please make sure to deploy"))
+                .child(empty_state("folder-down", t("You don't have any orderable entries"), t("Please make sure to deploy")))
                 .into_any_element();
         }
         let invalid = |id: &str| view.validation.as_ref().and_then(|v| v.invalid.iter().find(|i| i.id == id)).map(|i| i.reason.clone());
@@ -428,7 +429,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(div().truncate().text_color(if entry.enabled { p.text_strong } else { p.text_subdued }).child(entry.name.clone()))
-            .when(entry.is_external(), |d| d.child(div().text_size(px(11.)).text_color(p.text_subdued).child("Not managed by Vortex")));
+            .when(entry.is_external(), |d| d.child(div().text_size(px(11.)).text_color(p.text_subdued).child(t("Not managed by Vortex"))));
 
         let drop_order = order.clone();
         let mut row = div()
@@ -508,7 +509,7 @@ impl MainView {
                         .flex_row()
                         .justify_end()
                         .gap_2()
-                        .child(nav::button("lo-confirm-cancel").label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("lo-confirm-cancel").label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.load_order_confirm = None;
                             cx.notify();
                         })))
@@ -531,7 +532,7 @@ fn render_info_panel(view: &LoadOrderView) -> AnyElement {
     let instructions = if view.instructions.trim().is_empty() { DEFAULT_INSTRUCTIONS.to_string() } else { plain_text(&view.instructions) };
     let console = match &view.validation {
         Some(v) => v.message(),
-        None => "No validation errors.".to_string(),
+        None => t("No validation errors."),
     };
     panel()
         .size_full()
@@ -547,7 +548,7 @@ fn render_info_panel(view: &LoadOrderView) -> AnyElement {
                 .gap_3()
                 .text_size(px(13.))
                 .text_color(p.text_moderate)
-                .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child("Changing your load order"))
+                .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(t("Changing your load order")))
                 .when_some(view.conflict, |d, c| d.child(div().child(c)))
                 .children(instructions.split("\n\n").map(|para| div().child(para.to_string())))
                 .when_some(view.error.clone(), |d, e| d.child(div().text_color(p.danger).child(e)))
@@ -559,7 +560,7 @@ fn render_info_panel(view: &LoadOrderView) -> AnyElement {
                         .pt_2()
                         .border_t_1()
                         .border_color(p.stroke_weak)
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child("Validation Error Console:"))
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(t("Validation Error Console:")))
                         .child(
                             div()
                                 .font_family("Consolas")

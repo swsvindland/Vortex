@@ -16,6 +16,7 @@ use gpui_kit::*;
 use vortex_core::collections::manage::Overlay;
 
 use crate::app::{MainView, Page};
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim, text};
 use crate::theme::palette;
@@ -123,22 +124,19 @@ impl MainView {
             .map(|m| m.id.clone())
             .collect();
         let shared = removal.members.iter().filter(|m| !m.kept_for.is_empty()).count();
-        let title = if removal.incomplete { "Are you sure you want to cancel the installation?" } else { "Are you sure you want to remove the collection?" };
+        let title = if removal.incomplete { t("Are you sure you want to cancel the installation?") } else { t("Are you sure you want to remove the collection?") };
         let members = removal.members.clone();
         let dialog = modal("collection-removal", 640., title)
             .child(text(
                 &p,
-                format!(
-                    "This collection will be removed from Vortex and unlinked from any associated mods. You can also choose to uninstall mods related to this collection and delete the downloaded archives.\n\nPlease note, some mods may be required by multiple collections.\n\nAre you sure you want to remove \"{}\" from your collections?",
-                    removal.name
-                ),
+                tr("This collection will be removed from Vortex and unlinked from any associated mods. You can also choose to uninstall mods related to this collection and delete the downloaded archives.\n\nPlease note, some mods may be required by multiple collections.\n\nAre you sure you want to remove \"{{name}}\" from your collections?", &[("name", removal.name.to_string())]),
             ))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(nav::control(Checkbox::new("removal-mods").label("Remove mods").checked(remove_mods).on_click(cx.listener(
+                    .child(nav::control(Checkbox::new("removal-mods").label(t("Remove mods")).checked(remove_mods).on_click(cx.listener(
                         |this, checked: &bool, _, cx| {
                             if let Some(c) = this.collection_ui.removal.as_mut() {
                                 c.remove_mods = *checked;
@@ -162,7 +160,7 @@ impl MainView {
                                 .children(members.into_iter().enumerate().map(|(i, m)| {
                                     let shared = !m.kept_for.is_empty();
                                     let ticked = !shared && !choice.keep.contains(&m.id);
-                                    let label = if shared { format!("{} (kept: used by {})", m.name, m.kept_for.join(", ")) } else { m.name.clone() };
+                                    let label = if shared { tr("{{name}} (kept: used by {{collections}})", &[("name", m.name.to_string()), ("collections", m.kept_for.join(", "))]) } else { m.name.clone() };
                                     let id = m.id.clone();
                                     nav::control(Checkbox::new(("removal-member", i)).label(label).checked(ticked).disabled(shared).on_click(cx.listener(
                                         move |this, checked: &bool, _, cx| {
@@ -180,13 +178,11 @@ impl MainView {
                         )
                     })
                     .when(remove_mods && shared > 0, |d| {
-                        d.child(div().ml_6().text_size(px(12.)).text_color(p.text_subdued).child(format!(
-                            "{shared} of its mods are also in other collections you have installed: they stay."
-                        )))
+                        d.child(div().ml_6().text_size(px(12.)).text_color(p.text_subdued).child(tr("{{count}} of its mods are also in other collections you have installed: they stay.", &[("count", shared.to_string())])))
                     })
                     .child(
                         nav::control(Checkbox::new("removal-archives")
-                            .label("Delete mod archives")
+                            .label(t("Delete mod archives"))
                             .checked(choice.delete_archives)
                             .disabled(!remove_mods)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -199,7 +195,7 @@ impl MainView {
             )
             .child(
                 footer()
-                    .child(nav::button("removal-close").ghost().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("removal-close").ghost().label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.collection_ui.removal = None;
                         this.engine.cancel_collection_removal();
                         cx.notify();
@@ -207,7 +203,7 @@ impl MainView {
                     .child(
                         nav::button("removal-confirm")
                             .danger()
-                            .label(if removal.incomplete { "Cancel installation" } else { "Remove collection" })
+                            .label(if removal.incomplete { t("Cancel installation") } else { t("Remove collection") })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Some(c) = this.collection_ui.removal.take() {
                                     let remove = if c.remove_mods { to_remove.clone() } else { Vec::new() };
@@ -234,14 +230,14 @@ impl MainView {
         let domain = self.engine.game().map(|g| g.nexus_domain().to_string()).unwrap_or_default();
         let url = format!("https://next.nexusmods.com/{domain}/collections/{slug}?tab=Changelog");
         let date = update.changelog_at.as_deref().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.format("%Y-%m-%d").to_string());
-        let dialog = modal("collection-changelog", 640., format!("{name} update"))
+        let dialog = modal("collection-changelog", 640., tr("{{collectionName}} update", &[("collectionName", name.to_string())]))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(format!("Revision {} Changelog", update.revision)))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(tr("Revision {{revNum}} Changelog", &[("revNum", update.revision.to_string())])))
                     .when_some(date, |d, date| d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(date))),
             )
             .child(
@@ -264,17 +260,17 @@ impl MainView {
                             .text_color(p.primary)
                             .cursor_pointer()
                             .hover(|s| s.text_color(p.primary_hover))
-                            .child("View Collection")
+                            .child(t("View Collection"))
                             .nav().on_click(move |_, _, cx| cx.open_url(&url)),
                     )
                     .child(div().flex_1())
                     .child(
                         footer()
-                            .child(nav::button("changelog-later").ghost().label("Later").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("changelog-later").ghost().label(t("Later")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.collection_ui.changelog = None;
                                 cx.notify();
                             })))
-                            .child(nav::button("changelog-update").primary().label("Download Update").on_click(cx.listener(
+                            .child(nav::button("changelog-update").primary().label(t("Download Update")).on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     this.collection_ui.changelog = None;
                                     this.engine.update_collection(&slug);
@@ -292,27 +288,23 @@ impl MainView {
         let all: Vec<String> = cleanup.mods.iter().map(|(id, _)| id.clone()).collect();
         let dialog = if !self.collection_ui.cleanup_review {
             let all = all.clone();
-            modal("collection-cleanup", 600., "Remove mods from old revision?")
+            modal("collection-cleanup", 600., t("Remove mods from old revision?"))
                 .child(text(
                     &p,
-                    format!(
-                        "There are {} mods installed that are not present in the latest revision of \"{}\". It is recommended that you remove the unused mods to avoid compatibility issues going forward. If you choose to keep the mods installed they will no longer be associated with this Collection and will be managed as if they have been installed individually. Would you like to remove the old mods now?",
-                        cleanup.mods.len(),
-                        cleanup.name
-                    ),
+                    tr("There are {{count}} mods installed that are not present in the latest revision of \"{{name}}\". It is recommended that you remove the unused mods to avoid compatibility issues going forward. If you choose to keep the mods installed they will no longer be associated with this Collection and will be managed as if they have been installed individually. Would you like to remove the old mods now?", &[("count", cleanup.mods.len().to_string()), ("name", cleanup.name.to_string())]),
                 ))
                 .child(
                     footer()
-                        .child(nav::button("cleanup-keep").ghost().label("Keep All").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cleanup-keep").ghost().label(t("Keep All")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.engine.resolve_collection_cleanup(Vec::new());
                             cx.notify();
                         })))
-                        .child(nav::button("cleanup-review").ghost().label("Review Mods").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cleanup-review").ghost().label(t("Review Mods")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.collection_ui.cleanup_review = true;
                             this.collection_ui.cleanup_keep.clear();
                             cx.notify();
                         })))
-                        .child(nav::button("cleanup-remove").primary().label("Remove All").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cleanup-remove").primary().label(t("Remove All")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.resolve_collection_cleanup(all.clone());
                             cx.notify();
                         }))),
@@ -320,13 +312,10 @@ impl MainView {
         } else {
             let keep = self.collection_ui.cleanup_keep.clone();
             let selected: Vec<String> = all.iter().filter(|id| !keep.contains(*id)).cloned().collect();
-            modal("collection-cleanup", 600., "Remove mods from old revision?")
+            modal("collection-cleanup", 600., t("Remove mods from old revision?"))
                 .child(text(
                     &p,
-                    format!(
-                        "The following mods are not present in the latest revision of \"{}\". Please select the ones to remove.",
-                        cleanup.name
-                    ),
+                    tr("The following mods are not present in the latest revision of \"{{name}}\". Please select the ones to remove.", &[("name", cleanup.name.to_string())]),
                 ))
                 .child(div().id("cleanup-list").max_h(px(300.)).overflow_y_scroll().nav_scroll().flex().flex_col().gap_1().children(cleanup.mods.iter().enumerate().map(
                     |(i, (id, name))| {
@@ -345,11 +334,11 @@ impl MainView {
                 )))
                 .child(
                     footer()
-                        .child(nav::button("cleanup-keep").ghost().label("Keep All").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cleanup-keep").ghost().label(t("Keep All")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.engine.resolve_collection_cleanup(Vec::new());
                             cx.notify();
                         })))
-                        .child(nav::button("cleanup-remove-selected").primary().label("Remove selected").on_click(cx.listener(
+                        .child(nav::button("cleanup-remove-selected").primary().label(t("Remove selected")).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.engine.resolve_collection_cleanup(selected.clone());
                                 cx.notify();
@@ -390,9 +379,9 @@ impl MainView {
                 cx.notify();
             }
         };
-        let dialog = modal("instructions-notice", 520., "Mod instructions")
-            .child(text(&p, "You can refer back to closed mod instructions at any time in the Instructions tab on the Collections page."))
-            .child(nav::control(Checkbox::new("instructions-dont-show").label("Don't show again").checked(self.collection_ui.notice_dont_show).on_click(
+        let dialog = modal("instructions-notice", 520., t("Mod instructions"))
+            .child(text(&p, t("You can refer back to closed mod instructions at any time in the Instructions tab on the Collections page.")))
+            .child(nav::control(Checkbox::new("instructions-dont-show").label(t("Don't show again")).checked(self.collection_ui.notice_dont_show).on_click(
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.collection_ui.notice_dont_show = *checked;
                     cx.notify();
@@ -400,8 +389,8 @@ impl MainView {
             )))
             .child(
                 footer()
-                    .child(nav::button("instructions-go").ghost().label("Take me to instructions").on_click(cx.listener(finish(true))))
-                    .child(nav::button("instructions-close").primary().label("Close").on_click(cx.listener(finish(false)))),
+                    .child(nav::button("instructions-go").ghost().label(t("Take me to instructions")).on_click(cx.listener(finish(true))))
+                    .child(nav::button("instructions-close").primary().label(t("Close")).on_click(cx.listener(finish(false)))),
             );
         Some(scrim("instructions-notice-scrim", dialog).into_any_element())
     }
@@ -511,10 +500,10 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child("Mod instructions"))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(t("Mod instructions")))
             .children(list.into_iter().enumerate().map(|(i, (name, text))| {
                 let slug = slug.to_string();
-                let (n, t) = (name.clone(), text.clone());
+                let (n, body) = (name.clone(), text.clone());
                 div()
                     .flex()
                     .flex_col()
@@ -529,8 +518,8 @@ impl MainView {
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(name))
-                            .child(nav::button(("mod-instructions-show", i)).ghost().small().icon(icon("book-open")).label("Show").on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| this.reopen_instructions(&slug, &n, &t, cx),
+                            .child(nav::button(("mod-instructions-show", i)).ghost().small().icon(icon("book-open")).label(t("Show")).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.reopen_instructions(&slug, &n, &body, cx),
                             ))),
                     )
                     .child(TextView::markdown(SharedString::from(format!("mod-instructions-{i}")), text))
@@ -562,12 +551,12 @@ impl MainView {
             .flex_row()
             .gap_1()
             .when_some(update.filter(|_| !running), |d, revision| {
-                d.child(nav::button("collection-update").primary().small().icon(icon("circle-arrow-up")).label(format!("Update to revision {revision}")).on_click(
+                d.child(nav::button("collection-update").primary().small().icon(icon("circle-arrow-up")).label(tr("Update to revision {{revision}}", &[("revision", revision.to_string())])).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.start_collection_update(&slug_update, cx)),
                 ))
             })
             .when(installed, |d| {
-                d.child(nav::button("collection-remove").ghost().small().icon(icon("x")).label("Remove").on_click(cx.listener(
+                d.child(nav::button("collection-remove").ghost().small().icon(icon("x")).label(t("Remove")).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.engine.prepare_collection_removal(&slug_remove);
                         cx.notify();

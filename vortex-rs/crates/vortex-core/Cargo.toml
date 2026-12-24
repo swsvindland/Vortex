@@ -54,6 +54,10 @@ aes = "0.9"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 base64 = "0.22"
 zstd = "0.14"
+# Compressed files and tars (.gz and .zst use flate2 and zstd above); the
+# zip crate uses the same two.
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "optimization"] }
 # Tool icons: an executable's icon saved as PNG (upstream `icon-extract`).
 png = "0.18"
 # Reading Vortex's state (its LevelDB, copied first) for "Import from Vortex".
@@ -69,5 +73,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+# Archives to test with.
+lzma-rust2 = { version = "0.25", default-features = false, features = ["encoder"] }
 # Checks the mod report's AES-GCM against AWS-LC (already built for rustls).
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

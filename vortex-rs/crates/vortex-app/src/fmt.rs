@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::i18n::{t, tr};
+
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -28,14 +30,14 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
-pub fn ago(t: chrono::DateTime<chrono::Utc>) -> String {
-    let d = chrono::Utc::now().signed_duration_since(t);
+pub fn ago(at: chrono::DateTime<chrono::Utc>) -> String {
+    let d = chrono::Utc::now().signed_duration_since(at);
     let s = d.num_seconds().max(0);
     match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", s / 60),
-        3600..=86_399 => format!("{} h ago", s / 3600),
-        _ => t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+        0..=59 => t("just now"),
+        60..=3599 => tr("{{count}} min ago", &[("count", (s / 60).to_string())]),
+        3600..=86_399 => tr("{{count}} h ago", &[("count", (s / 3600).to_string())]),
+        _ => at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
     }
 }
 

@@ -5,9 +5,12 @@
 //! this port identifies itself as its own application instead, so OAuth can be
 //! added once it has its own registered client.
 
+pub mod browse;
 pub mod community;
+pub mod file_versions;
 pub mod nxm;
 pub mod updates;
+pub mod v3;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -210,15 +213,27 @@ impl NexusClient {
 
     fn request(&self, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder> {
         let key = self.inner.api_key.lock().clone().ok_or(NexusError::NotLoggedIn)?;
-        Ok(self
-            .inner
+        Ok(self.bare_request(method, url).header("apikey", key))
+    }
+
+    /// A request anybody may make (browsing): with the key if there is one.
+    fn open_request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        let key = self.inner.api_key.lock().clone();
+        let request = self.bare_request(method, url);
+        match key {
+            Some(key) => request.header("apikey", key),
+            None => request,
+        }
+    }
+
+    fn bare_request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        self.inner
             .http
             .request(method, url)
-            .header("apikey", key)
             .header("Application-Name", APP_NAME)
             .header("Application-Version", APP_VERSION)
             .header("Protocol-Version", PROTOCOL_VERSION)
-            .header("Accept", "application/json"))
+            .header("Accept", "application/json")
     }
 
     async fn wait_quota(&self) {
@@ -241,7 +256,7 @@ impl NexusClient {
         let mut attempt = 0;
         loop {
             self.wait_quota().await;
-            let resp = build()?.send().await.context("contacting Nexus Mods")?;
+            let resp = crate::download::send(build()?).await.context("contacting Nexus Mods")?;
             self.record_limits(&resp);
             let status = resp.status();
             if status.as_u16() == 429 {
@@ -329,10 +344,18 @@ impl NexusClient {
 
     /// POST /v2/graphql
     pub async fn graphql<T: DeserializeOwned>(&self, query: &str, variables: Value, root: &str) -> Result<T> {
+        if !self.has_api_key() {
+            return Err(NexusError::NotLoggedIn.into());
+        }
+        self.open_graphql(query, variables, root).await
+    }
+
+    /// The same without needing a login.
+    async fn open_graphql<T: DeserializeOwned>(&self, query: &str, variables: Value, root: &str) -> Result<T> {
         let url = format!("{}/v2/graphql", self.api_base());
         let body = json!({ "query": query, "variables": variables });
         let resp: Value = self
-            .send_json(|| Ok(self.request(reqwest::Method::POST, &url)?.json(&body)))
+            .send_json(|| Ok(self.open_request(reqwest::Method::POST, &url).json(&body)))
             .await?;
         if let Some(errors) = resp.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
             let msg = errors

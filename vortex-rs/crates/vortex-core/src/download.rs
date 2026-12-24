@@ -379,12 +379,7 @@ impl Downloader {
             while pos <= end {
                 progress.check_chunk()?;
                 let result: Result<()> = async {
-                    let resp = self
-                        .http
-                        .get(url)
-                        .header("Range", format!("bytes={pos}-{end}"))
-                        .send()
-                        .await?;
+                    let resp = send(self.http.get(url).header("Range", format!("bytes={pos}-{end}"))).await?;
                     if resp.status().as_u16() != 206 {
                         bail!("server ignored range request (HTTP {})", resp.status());
                     }
@@ -461,7 +456,7 @@ impl Downloader {
                     req = req.header("Range", format!("bytes={pos}-"));
                 }
                 let result: Result<()> = async {
-                    let resp = req.send().await?;
+                    let resp = send(req).await?;
                     let status = resp.status();
                     if !status.is_success() {
                         bail!("HTTP {status} from download server");
@@ -558,6 +553,17 @@ fn backoff(attempt: u32) -> Duration {
     let base = 1000u64.saturating_mul(1 << (attempt.saturating_sub(1)).min(5));
     let jitter = rand::random_range(0..200u64);
     Duration::from_millis((base + jitter).min(30_000))
+}
+
+/// Send a request. Its error doesn't show the URL's query, for the same reason
+/// as [`redact`]: errors are logged, and saved with the failed download.
+pub(crate) async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    request.send().await.map_err(|mut e| {
+        if let Some(url) = e.url_mut() {
+            url.set_query(None);
+        }
+        e
+    })
 }
 
 /// A URL for the log, without its query (Nexus CDN links carry the user's

@@ -230,3 +230,23 @@ fn failure_messages() {
     );
     assert_eq!(fail_cause(&anyhow::anyhow!("something else")), "something else");
 }
+
+/// The key of a website link, and the links Nexus Mods answers with, work
+/// for whoever has them: a failed download isn't saved (or logged) with them.
+#[test]
+fn failures_dont_name_the_download_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine_in(tmp.path(), "data");
+    // Nobody listens there any more.
+    let nobody = format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    e.nexus.set_api_key(Some("test-key".into()));
+    e.nexus.use_test_api(&nobody);
+    let api = e.block_on(e.nexus.download_links(GAME, 1, 2, Some(("one-time-key", 1797712817)))).unwrap_err();
+    let request = reqwest::Client::new().get(format!("{nobody}/a.zip?md5=one-time-key"));
+    let server = anyhow::Error::from(e.block_on(crate::download::send(request)).unwrap_err());
+    for (error, place) in [(api, "/files/2/download_link"), (server, "/a.zip")] {
+        let cause = super::fail_cause(&error);
+        assert!(cause.contains(place), "{cause}");
+        assert!(!cause.contains("one-time-key"), "{cause}");
+    }
+}

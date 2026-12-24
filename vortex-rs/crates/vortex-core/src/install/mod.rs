@@ -320,7 +320,7 @@ pub mod paths {
 
     /// Case-insensitive `starts_with` on path prefixes.
     pub fn starts_with_ci(p: &str, prefix: &str) -> bool {
-        p.len() >= prefix.len() && p[..prefix.len()].eq_ignore_ascii_case(prefix)
+        p.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     }
 }
 
@@ -344,5 +344,18 @@ impl Installer for FallbackInstaller {
             .filter(|f| !paths::is_dir(f))
             .map(|f| Instruction::Copy { source: f.clone(), destination: f.clone() })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paths::starts_with_ci;
+
+    #[test]
+    fn prefixes_are_compared_whole_letters_at_a_time() {
+        assert!(starts_with_ci("Data/a.esp", "data/") && starts_with_ci("data/", "data/"));
+        assert!(!starts_with_ci("data", "data/") && !starts_with_ci("Date/a.esp", "data/"));
+        // `é` lies across the fifth byte.
+        assert!(!starts_with_ci("abcdé.dds", "data/"));
     }
 }

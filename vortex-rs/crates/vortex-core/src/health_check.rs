@@ -1,6 +1,7 @@
-//! Health Check (port of `health_check`, its "Nexus Mod Requirements" check,
-//! `checks/modRequirementsCheck.ts`): mods that the enabled Nexus Mods mods
-//! list as requirements on their pages and that aren't installed.
+//! Health Check (port of `health_check`): two checks, "File Requirements"
+//! (`health_check/file_requirements.rs`) and "Nexus Mod Requirements"
+//! (`checks/modRequirementsCheck.ts`, here): mods that the enabled Nexus
+//! Mods mods list as requirements on their pages and that aren't installed.
 //!
 //! As upstream: only enabled mods count as installed; mods a collection
 //! installed satisfy requirements but their own aren't checked (the curator
@@ -8,7 +9,9 @@
 //! only suggested when it has exactly one main file; requirements are cached
 //! for four hours; runs when the game, the enabled mods or the login change,
 //! and on "Refresh". Hidden requirements are kept by the requiring mod's
-//! Nexus Mods id (`persistent.healthCheck.hiddenRequirements`).
+//! Nexus Mods id (`persistent.healthCheck.hiddenRequirements`). The DLCs a
+//! mod's page lists are collected but, as upstream, not shown: nothing can
+//! tell whether they are there. They go to the log.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -22,12 +25,17 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Engine, Level};
+use crate::engine::{Engine, GameInfo, Level};
 use crate::nexus::community::{ModDetails, ModRequirements};
 use crate::nexus::{NexusClient, WEBSITE};
+use crate::notifications::Note;
+
+pub mod file_requirements;
 
 /// How long fetched requirements and file lists are used.
 const CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+/// How long the file requirements check may take (upstream's default for a check).
+const TIMEOUT: Duration = Duration::from_secs(30);
 /// Nexus Mods file category of main files.
 const MAIN_FILE: u32 = 1;
 
@@ -37,13 +45,23 @@ const MAIN_FILE: u32 = 1;
 pub struct HealthSettings {
     /// "Missing mod requirements suggestions".
     pub mod_requirements_enabled: bool,
+    /// "Missing file requirements warnings".
+    pub file_requirements_enabled: bool,
     /// Requirement ids hidden, by the requiring mod's Nexus Mods id.
     pub hidden_requirements: BTreeMap<String, Vec<String>>,
+    /// File requirement ids hidden, by the requiring file's id
+    /// ([`file_requirements::FileRef::uid`]).
+    pub hidden_file_requirements: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for HealthSettings {
     fn default() -> Self {
-        Self { mod_requirements_enabled: true, hidden_requirements: BTreeMap::new() }
+        Self {
+            mod_requirements_enabled: true,
+            file_requirements_enabled: true,
+            hidden_requirements: BTreeMap::new(),
+            hidden_file_requirements: BTreeMap::new(),
+        }
     }
 }
 
@@ -78,18 +96,34 @@ pub struct MissingRequirement {
     pub hidden: bool,
 }
 
-/// The check's result, as the Health Check page shows it.
+/// A DLC a mod's page lists as required (upstream `IMissingRequiredDlc`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlcNeeded {
+    pub mod_name: String,
+    pub name: String,
+    pub id: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// The checks' results, as the Health Check page shows them.
 #[derive(Debug, Clone, Default)]
 pub struct HealthView {
     pub running: bool,
     /// When a result was last stored ("Last updated").
     pub last_run: Option<DateTime<Utc>>,
     pub missing: Vec<MissingRequirement>,
-    /// The check's summary (`IHealthCheckResult.message`).
+    /// The mod requirements check's summary (`IHealthCheckResult.message`).
     pub message: String,
+    /// What went wrong in either check.
     pub errors: Vec<String>,
-    /// The check couldn't run because nobody is logged in.
+    /// The checks couldn't run because nobody is logged in.
     pub logged_out: bool,
+    /// DLCs the checked mods need: whether they are there can't be told.
+    pub dlc: Vec<DlcNeeded>,
+    /// What enabled files still need.
+    pub files: Vec<file_requirements::SourceRequirements>,
+    /// The file requirements check's summary.
+    pub file_message: String,
 }
 
 impl HealthView {
@@ -109,14 +143,24 @@ pub(crate) struct HealthState {
     requirements: Mutex<HashMap<(u64, u64), (Instant, ModRequirements)>>,
     /// Main files by (domain, mod id).
     main_files: Mutex<MainFiles>,
+    files: file_requirements::Caches,
     running: AtomicBool,
     rerun: AtomicBool,
-    /// What the enabled mods looked like at the last automatic run.
+    /// What the mods and downloads looked like at the last automatic run.
     mods_key: AtomicU64,
     /// The engine revision last looked at.
     seen_revision: AtomicU64,
-    /// When the enabled mods were seen changing (debounce).
+    /// When they were seen changing (debounce).
     changed_at: Mutex<Option<Instant>>,
+}
+
+/// What the mod requirements check found.
+#[derive(Debug, Default)]
+struct ModsChecked {
+    missing: Vec<MissingRequirement>,
+    message: String,
+    errors: Vec<String>,
+    dlc: Vec<DlcNeeded>,
 }
 
 /// A requirement as it is decided: what it needs and who needs it.
@@ -165,8 +209,39 @@ fn unsatisfied<'a>(
     out
 }
 
+/// The DLCs `checked` mods list (upstream `dlcRequirements`).
+fn dlc_needed(checked: &[(u64, String, String)], requirements: &HashMap<u64, ModRequirements>) -> Vec<DlcNeeded> {
+    let mut out = Vec::new();
+    for (nexus_id, _, mod_name) in checked {
+        for dlc in requirements.get(nexus_id).iter().flat_map(|r| &r.dlc_requirements) {
+            let (id, name) = dlc.game_expansion.as_ref().map(|g| (g.id.as_str(), g.name.as_str())).unwrap_or_default();
+            out.push(DlcNeeded {
+                mod_name: mod_name.clone(),
+                name: if name.is_empty() { "Unknown DLC".into() } else { name.into() },
+                id: Some(id.to_string()).filter(|id| !id.is_empty()),
+                notes: dlc.notes.clone().filter(|n| !n.trim().is_empty()),
+            });
+        }
+    }
+    out
+}
+
+/// Upstream's text about DLCs (`buildDetailsString`).
+fn dlc_details(needed: &[DlcNeeded]) -> String {
+    let mut out = String::from("=== DLC Requirements (Please Verify) ===");
+    let mut last = "";
+    for d in needed {
+        if d.mod_name != last {
+            out.push_str(&format!("\n{}:", d.mod_name));
+            last = &d.mod_name;
+        }
+        out.push_str(&format!("\n  • {}{}", d.name, d.notes.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()));
+    }
+    out
+}
+
 impl Engine {
-    /// Run the check (upstream's triggers; `manual` is "Refresh", which also
+    /// Run the checks (upstream's triggers; `manual` is "Refresh", which also
     /// runs while a collection installs). A run already going runs once more
     /// after it.
     pub fn request_health_check(self: &Arc<Self>, manual: bool) {
@@ -199,7 +274,7 @@ impl Engine {
     }
 
     /// Called as state changes (the app's ticker): runs the check 500 ms
-    /// after the enabled Nexus Mods mods stopped changing.
+    /// after the Nexus Mods mods and downloads stopped changing.
     pub fn health_check_on_change(self: &Arc<Self>) {
         // Nothing changed since the last call: only the debounce can be due.
         let rev = self.revision();
@@ -216,8 +291,12 @@ impl Engine {
             let s = self.snapshot();
             let mut h = std::collections::hash_map::DefaultHasher::new();
             s.game.as_ref().map(|g| g.id.clone()).hash(&mut h);
-            for m in s.game_state.mods.values().filter(|m| m.enabled && m.nexus.is_some()) {
-                m.id.hash(&mut h);
+            for m in s.game_state.mods.values().filter(|m| m.nexus.is_some()) {
+                (&m.id, m.enabled).hash(&mut h);
+            }
+            // A requirement can be downloaded already.
+            for d in s.downloads.files.values().filter(|d| d.nexus.is_some()) {
+                d.id.hash(&mut h);
             }
             h.finish()
         };
@@ -273,30 +352,87 @@ impl Engine {
         });
     }
 
+    /// Both checks, each storing its result as it finishes.
     async fn run_health_check(self: &Arc<Self>) -> Result<()> {
-        let (game, enabled_setting, hidden) = {
+        let (game, settings) = {
             let s = self.snapshot();
-            (s.game.clone(), s.settings.health_check.mod_requirements_enabled, s.settings.health_check.hidden_requirements.clone())
-        };
-        let finish = |view: HealthView| {
-            self.mutate(|s| {
-                let running = s.health.running;
-                s.health = HealthView { running, last_run: Some(Utc::now()), ..view };
-            })
+            (s.game.clone(), s.settings.health_check.clone())
         };
         let Some(game) = game else {
-            finish(HealthView { message: "No game selected".into(), ..Default::default() });
+            self.mutate(|s| {
+                let message = "No game selected".to_string();
+                s.health = HealthView { running: true, last_run: Some(Utc::now()), file_message: message.clone(), message, ..Default::default() };
+            });
             return Ok(());
         };
-        if !enabled_setting {
-            finish(HealthView { message: "Mod requirements check disabled".into(), ..Default::default() });
-            return Ok(());
+        let logged_out = (settings.mod_requirements_enabled || settings.file_requirements_enabled) && !self.nexus.has_api_key();
+        // The game changed while a check ran: its result doesn't belong here.
+        let store = |put: &dyn Fn(&mut HealthView)| {
+            self.mutate(|s| {
+                if s.game.as_ref().is_some_and(|g| g.id == game.id) {
+                    s.health.last_run = Some(Utc::now());
+                    s.health.logged_out = logged_out;
+                    put(&mut s.health);
+                }
+            })
+        };
+        // The errors shown are this run's.
+        self.mutate(|s| s.health.errors.clear());
+        let mods = async {
+            let found = match (settings.mod_requirements_enabled, logged_out) {
+                (false, _) => ModsChecked { message: "Mod requirements check disabled".into(), ..Default::default() },
+                (_, true) => ModsChecked { message: "Not logged into Nexus Mods".into(), ..Default::default() },
+                _ => self.check_mod_requirements(&game, &settings.hidden_requirements).await?,
+            };
+            store(&|h| {
+                h.missing = found.missing.clone();
+                h.dlc = found.dlc.clone();
+                h.message = found.message.clone();
+                h.errors.extend(found.errors.iter().cloned());
+            });
+            Ok(())
+        };
+        let files = async {
+            let (found, error) = match (settings.file_requirements_enabled, logged_out) {
+                (false, _) => (file_requirements::Found::nothing("File requirements check disabled"), None),
+                (_, true) => (file_requirements::Found::nothing("Not logged into Nexus Mods"), None),
+                _ => self.check_file_requirements_within(TIMEOUT).await,
+            };
+            store(&|h| {
+                h.files = found.files.clone();
+                h.file_message = found.message.clone();
+                h.errors.extend(error.clone());
+            });
+        };
+        let (mods, ()) = tokio::join!(mods, files);
+        mods
+    }
+
+    /// The file requirements check, stopped when it takes too long, and what
+    /// to show when it failed.
+    async fn check_file_requirements_within(self: &Arc<Self>, limit: Duration) -> (file_requirements::Found, Option<String>) {
+        match tokio::time::timeout(limit, self.check_file_requirements()).await {
+            Ok(Ok(found)) => (found, None),
+            Ok(Err(e)) => {
+                tracing::error!(error = %format!("{e:#}"), "Failed to check file-level requirements");
+                let message = "Failed to check file-level requirements";
+                (file_requirements::Found::nothing(message), Some(format!("{message}: {e:#}")))
+            }
+            Err(_) => {
+                let message = format!("Health check timed out after {}ms", limit.as_millis());
+                self.send_note(
+                    Note::new(Level::Warning, "File Requirements took too long and was stopped. Refresh to try again.")
+                        .title("Health check timed out")
+                        .id("health-check-timeout-check-file-level-requirements")
+                        .display(Duration::from_secs(10)),
+                );
+                (file_requirements::Found::nothing(&format!("Health check failed: {message}")), Some(message))
+            }
         }
-        if !self.nexus.has_api_key() {
-            finish(HealthView { message: "Not logged into Nexus Mods".into(), logged_out: true, ..Default::default() });
-            return Ok(());
-        }
-        let Some(support) = crate::games::by_id(&game.id) else { return Ok(()) };
+    }
+
+    async fn check_mod_requirements(self: &Arc<Self>, game: &GameInfo, hidden: &BTreeMap<String, Vec<String>>) -> Result<ModsChecked> {
+        let Some(support) = crate::games::by_id(&game.id) else { return Ok(ModsChecked::default()) };
         let domain = support.nexus_domain().to_string();
         // (Nexus mod id, Vortex RS id, name) of enabled Nexus mods.
         let (installed, checked): (HashSet<u64>, Vec<(u64, String, String)>) = {
@@ -318,8 +454,7 @@ impl Engine {
             (installed, checked)
         };
         if installed.is_empty() {
-            finish(HealthView { message: "No Nexus mods installed".into(), ..Default::default() });
-            return Ok(());
+            return Ok(ModsChecked { message: "No Nexus mods installed".into(), ..Default::default() });
         }
         let game_id = self.nexus_game_id().await?;
         let mut errors = Vec::new();
@@ -354,6 +489,10 @@ impl Engine {
             checked.iter().filter_map(|(id, _, _)| cache.get(&(game_id, *id)).map(|(_, r)| (*id, r.clone()))).collect()
         };
         let candidates = unsatisfied(game_id, &checked, &installed, &requirements, &domain);
+        let dlc = dlc_needed(&checked, &requirements);
+        if !dlc.is_empty() {
+            tracing::info!("{}", dlc_details(&dlc));
+        }
 
         // The required mods' main files: only a mod with exactly one is suggested.
         let targets: Vec<u64> = {
@@ -424,12 +563,7 @@ impl Engine {
         } else {
             format!("Found {} requirement issues across {with_issues} mods", missing.len())
         };
-        // The game changed while this ran: its result doesn't belong here.
-        if self.snapshot().game.as_ref().map(|g| g.id.as_str()) != Some(game.id.as_str()) {
-            return Ok(());
-        }
-        finish(HealthView { missing, message, errors, ..Default::default() });
-        Ok(())
+        Ok(ModsChecked { missing, message, errors, dlc })
     }
 
     /// Keep requirements that came with mod details.
@@ -505,5 +639,12 @@ mod tests {
         assert_eq!(ids, ["b", "e"]);
         assert_eq!(out[0].required_by_name, "Ten");
         assert_eq!(out[0].required_by_url, "https://www.nexusmods.com/skyrimspecialedition/mods/10");
+    }
+
+    #[test]
+    fn the_dlc_text_is_upstreams() {
+        let dlc = |mod_name: &str, name: &str, notes: Option<&str>| DlcNeeded { mod_name: mod_name.into(), name: name.into(), id: None, notes: notes.map(Into::into) };
+        let needed = [dlc("A", "One", Some("why")), dlc("A", "Two", None), dlc("B", "One", None)];
+        assert_eq!(dlc_details(&needed), "=== DLC Requirements (Please Verify) ===\nA:\n  • One (why)\n  • Two\nB:\n  • One");
     }
 }

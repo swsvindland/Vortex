@@ -112,6 +112,8 @@ struct Plan {
     /// Of the downloaded file: a newer one than the curator had, if they allow it.
     resolved_version: Option<String>,
     install_started: bool,
+    /// [`CollectionInstall::resumes`] when its last download or install began.
+    resumes: u32,
     mod_id: Option<String>,
 }
 
@@ -198,8 +200,13 @@ impl Ctx {
         self.engine.snapshot().installs.iter().any(|i| i.slug == self.slug && i.paused.is_some())
     }
 
-    /// A slot of `sem` to work in; none is given out while the install is paused.
-    async fn slot(&self, sem: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+    fn resumes(&self) -> u32 {
+        self.engine.snapshot().installs.iter().find(|i| i.slug == self.slug).map_or(0, |i| i.resumes)
+    }
+
+    /// A slot of `sem` for member `i` to work in; none is given out while the
+    /// install is paused.
+    async fn slot(&self, i: usize, sem: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
         loop {
             self.cancelled()?;
             if self.paused() {
@@ -210,7 +217,9 @@ impl Ctx {
                 slot = sem.clone().acquire_owned() => {
                     let slot = slot?;
                     self.cancelled()?;
+                    let resumes = self.resumes();
                     if !self.paused() {
+                        self.plans.lock()[i].resumes = resumes;
                         return Ok(slot);
                     }
                 }
@@ -221,13 +230,15 @@ impl Ctx {
 
     /// The drive of `folder` is full. Every other mod would fail the same way,
     /// so the install pauses until the user made room. Without a window there
-    /// is no one to do that: the error ends the install.
-    fn out_of_space(&self, e: &anyhow::Error, folder: &Path) -> Result<()> {
+    /// is no one to do that: the error ends the install. `resumes`: as it was
+    /// when the work that failed began.
+    fn out_of_space(&self, e: &anyhow::Error, folder: &Path, resumes: u32) -> Result<()> {
         let full = e.downcast_ref::<DiskFull>().cloned().unwrap_or_else(|| DiskFull::at(folder));
         if !self.engine.is_interactive() {
             return Err(full.into());
         }
-        if self.paused() {
+        // From before the user made room: it has another go, no new pause.
+        if self.paused() || resumes < self.resumes() {
             return Ok(());
         }
         tracing::warn!(collection = self.slug, "pausing: {e:#}");
@@ -249,9 +260,10 @@ impl Ctx {
     /// Deploy, waiting for free space when there is none.
     async fn deploy(&self, run_tools: bool) -> Result<DeploySummary> {
         loop {
+            let resumes = self.resumes();
             match self.engine.deploy_with(run_tools).await {
                 Err(e) if DiskFull::caused(&e) => {
-                    self.out_of_space(&e, &self.game_dir)?;
+                    self.out_of_space(&e, &self.game_dir, resumes)?;
                     while self.paused() {
                         self.cancelled()?;
                         tokio::time::sleep(POLL).await;
@@ -368,7 +380,7 @@ impl Engine {
     pub fn continue_collection_install(&self, slug: &str) {
         self.mutate(|s| {
             if let Some(i) = s.installs.iter_mut().find(|i| i.slug == slug) {
-                i.paused = None;
+                i.resumes += u32::from(i.paused.take().is_some());
             }
         });
         self.dismiss_note(&paused_key(slug));
@@ -748,6 +760,7 @@ impl Engine {
                 resolved_file_id: None,
                 resolved_version: None,
                 install_started: false,
+                resumes: 0,
                 mod_id: None,
             })
             .collect();
@@ -1032,12 +1045,14 @@ impl Engine {
                 match event {
                     // Not the mod's fault: it has another go once there is room.
                     Event::Downloaded(i, Err(e)) if DiskFull::caused(&e) && ctx.cancelled().is_ok() => {
-                        ctx.out_of_space(&e, &self.paths.downloads(ctx.game.id()))?;
+                        let resumes = ctx.plans.lock()[i].resumes;
+                        ctx.out_of_space(&e, &self.paths.downloads(ctx.game.id()), resumes)?;
                         ctx.set_status(i, MemberStatus::Pending, Some(WAITS_FOR_SPACE.into()));
                         download(tasks, i);
                     }
                     Event::Installed(i, Err(e)) if DiskFull::caused(&e) && ctx.cancelled().is_ok() => {
-                        ctx.out_of_space(&e, &self.paths.staging(ctx.game.id()))?;
+                        let resumes = ctx.plans.lock()[i].resumes;
+                        ctx.out_of_space(&e, &self.paths.staging(ctx.game.id()), resumes)?;
                         ctx.plans.lock()[i].install_started = false;
                         ctx.set_status(i, MemberStatus::Downloaded, Some(WAITS_FOR_SPACE.into()));
                     }
@@ -1313,7 +1328,7 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<Downloaded> {
     let name = spec.source.logical_filename.clone().unwrap_or_else(|| spec.name.clone());
     if spec.source.kind == SourceType::Direct {
         let url = spec.source.url.clone().ok_or_else(|| anyhow!("direct download without a URL"))?;
-        let _permit = ctx.slot(&engine.dl_sem).await?;
+        let _permit = ctx.slot(i, &engine.dl_sem).await?;
         return finish_download(ctx, i, &spec, vec![url], None, spec.version.clone(), &name).await;
     }
     let (mod_id, file_id) = spec.nexus_ids().ok_or_else(|| anyhow!("no Nexus mod/file id"))?;
@@ -1327,7 +1342,7 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<Downloaded> {
     if !ctx.premium {
         // Free accounts: the website hands out a download key once the user
         // clicks "Slow download"; it comes back to us as an nxm:// link.
-        let _manual = ctx.slot(&engine.manual_sem).await?;
+        let _manual = ctx.slot(i, &engine.manual_sem).await?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         engine.nxm_waiters.lock().insert((mod_id, fid), tx);
         ctx.set_status(i, MemberStatus::Downloading, Some("Click \"Slow download\" on the page that just opened".into()));
@@ -1351,12 +1366,12 @@ async fn download_member(ctx: &Arc<Ctx>, i: usize) -> Result<Downloaded> {
         let (key, expires) = auth?;
         drop(_manual);
         let links = engine.nexus.download_links(&ctx.domain, mod_id, fid, Some((&key, expires))).await?;
-        let _permit = ctx.slot(&engine.dl_sem).await?;
+        let _permit = ctx.slot(i, &engine.dl_sem).await?;
         let nexus = NexusRef { domain: ctx.domain.clone(), mod_id, file_id: fid };
         return finish_download(ctx, i, &spec, links.into_iter().map(|l| l.uri).collect(), Some(nexus), version, &name).await;
     }
 
-    let _permit = ctx.slot(&engine.dl_sem).await?;
+    let _permit = ctx.slot(i, &engine.dl_sem).await?;
     let links = match engine.nexus.download_links(&ctx.domain, mod_id, fid, None).await {
         Ok(l) => l,
         Err(e) if policy == UpdatePolicy::Prefer => {
@@ -1420,7 +1435,7 @@ async fn finish_download(
 
 async fn install_member(ctx: &Arc<Ctx>, i: usize) -> Result<String> {
     let engine = ctx.engine.clone();
-    let _permit = ctx.slot(&engine.install_sem).await?;
+    let _permit = ctx.slot(i, &engine.install_sem).await?;
     ctx.set_status(i, MemberStatus::Installing, None);
     let plan = ctx.plans.lock()[i].clone();
     let spec = plan.spec.clone();
@@ -1902,12 +1917,49 @@ mod tests {
         bench.wait_for("paused again", |e| e.snapshot().installs[0].paused.is_some());
 
         fs::remove_file(&full).unwrap();
-        let note = bench.engine.snapshot().notifications.iter().find(|n| n.extra.key == note.extra.key).map(|n| n.id).unwrap();
-        bench.engine.run_note_action(note, 0);
+        let again = |e: &Engine| e.snapshot().notifications.iter().find(|n| n.extra.key == note.extra.key).map(|n| n.id);
+        bench.wait_for("the note", |e| again(e).is_some());
+        bench.engine.run_note_action(again(&bench.engine).unwrap(), 0);
         run.join().unwrap().unwrap();
         assert_eq!(bench.view().count(MemberStatus::Installed), 2, "{:#?}", bench.view());
         assert!(bench.tmp.path().join("game/archive/pc/mod/b.archive").is_file());
         assert!(!bench.engine.snapshot().notifications.iter().any(|n| n.text.contains("is paused")));
+    }
+
+    /// Two mods fail on the full drive, and the user makes room and resumes
+    /// before the second failure is looked at: it says nothing about now.
+    #[test]
+    fn an_old_failure_does_not_pause_a_resumed_install() {
+        let bench = Bench::new(TWO_MODS);
+        let engine = &bench.engine;
+        engine.set_interactive(true);
+        engine.mutate(|s| s.installs = vec![CollectionInstall::new("test", 1, bench.cancel.clone())]);
+        let ctx = Ctx {
+            engine: engine.clone(),
+            game: engine.game().unwrap(),
+            game_dir: bench.tmp.path().join("game"),
+            domain: CP.into(),
+            slug: "test".into(),
+            collection_folder: bench.folder(),
+            cancel: bench.cancel.clone(),
+            plans: Default::default(),
+            premium: false,
+            profile: engine.snapshot().game_state.active_profile.clone(),
+            deploys: false,
+            undeployed: AtomicBool::new(false),
+            dialog_deploy: parking_lot::Mutex::new(()),
+        };
+        let full = |resumes| ctx.out_of_space(&anyhow!("full"), bench.tmp.path(), resumes).unwrap();
+        let began = ctx.resumes();
+        full(began);
+        assert!(ctx.paused());
+        engine.continue_collection_install("test");
+        engine.continue_collection_install("test"); // a second click changes nothing
+        full(began);
+        assert!(!ctx.paused(), "there is room now");
+        assert!(!engine.snapshot().notifications.iter().any(|n| n.text.contains("is paused")));
+        full(ctx.resumes());
+        assert!(ctx.paused(), "full again");
     }
 
     /// The CLI has no one to make room and click Resume.
@@ -2117,6 +2169,7 @@ mod tests {
             resolved_file_id: None,
             resolved_version: None,
             install_started: false,
+            resumes: 0,
             mod_id: None,
         };
         for (id, file_id, data) in [("bad", 1, b"hole"), ("marked", 2, b"good"), ("good", 3, b"good")] {

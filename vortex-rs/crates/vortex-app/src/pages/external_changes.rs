@@ -13,6 +13,7 @@ use gpui_kit::*;
 use vortex_core::external_changes::{ChangeAction, ChangeKind, ExternalChange};
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim, text};
 use crate::theme::palette;
@@ -109,17 +110,17 @@ impl MainView {
         let d = self.conflicts_ui.external.as_ref()?;
         if d.confirm_delete {
             let count = d.deletions();
-            let dialog = modal("external-delete", 480., "Confirm deletion")
-                .child(text(&p, format!("You're about to delete {count} files. Are you sure this is what you want?")))
+            let dialog = modal("external-delete", 480., t("Confirm deletion"))
+                .child(text(&p, tr("You're about to delete {{count}} file. Are you sure this is what you want?", &[("count", count.to_string())])))
                 .child(
                     footer()
-                        .child(nav::button("ext-back").ghost().label("Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("ext-back").ghost().label(t("Back")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(d) = this.conflicts_ui.external.as_mut() {
                                 d.confirm_delete = false;
                             }
                             cx.notify();
                         })))
-                        .child(nav::button("ext-continue").danger().label("Continue").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("ext-continue").danger().label(t("Continue")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(d) = this.conflicts_ui.external.take() {
                                 this.engine.resolve_external_changes(d.actions);
                             }
@@ -146,7 +147,7 @@ impl MainView {
                             .text_color(p.primary)
                             .cursor_pointer()
                             .hover(|s| s.text_color(p.primary_hover))
-                            .child(kind.label_all(action))
+                            .child(t(kind.label_all(action)))
                             .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Some(d) = this.conflicts_ui.external.as_mut() {
                                     let files = d.sections[si].files.clone();
@@ -168,15 +169,15 @@ impl MainView {
                             .border_color(p.stroke_weak)
                             .map(|h| {
                                 if by_file {
-                                    h.child(div().flex_1().child("File Name"))
-                                        .child(div().w(px(180.)).flex_none().child("Mod"))
-                                        .child(div().w(px(130.)).flex_none().child("Staged file modified"))
-                                        .child(div().w(px(130.)).flex_none().child("Deployed file modified"))
-                                        .child(div().w(px(220.)).flex_none().child("Action"))
+                                    h.child(div().flex_1().child(t("File Name")))
+                                        .child(div().w(px(180.)).flex_none().child(t("Mod")))
+                                        .child(div().w(px(130.)).flex_none().child(t("Staged file modified")))
+                                        .child(div().w(px(130.)).flex_none().child(t("Deployed file modified")))
+                                        .child(div().w(px(220.)).flex_none().child(t("Action")))
                                 } else {
-                                    h.child(div().flex_1().child("Mod Name"))
-                                        .child(div().w(px(100.)).flex_none().child("File Count"))
-                                        .child(div().w(px(220.)).flex_none().child("Action"))
+                                    h.child(div().flex_1().child(t("Mod Name")))
+                                        .child(div().w(px(100.)).flex_none().child(t("File Count")))
+                                        .child(div().w(px(220.)).flex_none().child(t("Action")))
                                 }
                             }),
                     )
@@ -193,15 +194,15 @@ impl MainView {
                     .into_any_element()
             })
             .collect();
-        let dialog = modal("external-changes", 1000., "External Changes")
-            .child(text(&p, "Mod files were changed outside Vortex. You can undo these changes now or apply them permanently."))
+        let dialog = modal("external-changes", 1000., t("External Changes"))
+            .child(text(&p, t("Mod files were changed outside Vortex. You can undo these changes now or apply them permanently.")))
             .child(div().id("external-sections").max_h(px(560.)).overflow_y_scroll().nav_scroll().flex().flex_col().gap_4().children(sections))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(nav::control(Checkbox::new("ext-by-file").label("Show individual files").checked(by_file).on_click(cx.listener(
+                    .child(nav::control(Checkbox::new("ext-by-file").label(t("Show individual files")).checked(by_file).on_click(cx.listener(
                         |this, checked: &bool, _, cx| {
                             if let Some(d) = this.conflicts_ui.external.as_mut() {
                                 d.by_file = *checked;
@@ -212,14 +213,14 @@ impl MainView {
                     .child(div().flex_1())
                     .child(
                         footer()
-                            .child(nav::button("ext-cancel").ghost().label("Cancel").tooltip("Cancel deployment").on_click(cx.listener(
+                            .child(nav::button("ext-cancel").ghost().label(t("Cancel")).tooltip(t("Cancel deployment")).on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     this.conflicts_ui.external = None;
                                     this.engine.cancel_external_changes();
                                     cx.notify();
                                 },
                             )))
-                            .child(nav::button("ext-confirm").primary().label("Confirm").tooltip("Confirm changes").on_click(cx.listener(
+                            .child(nav::button("ext-confirm").primary().label(t("Confirm")).tooltip(t("Confirm changes")).on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     let Some(d) = this.conflicts_ui.external.as_mut() else { return };
                                     if d.deletions() > 1 {
@@ -270,8 +271,8 @@ impl MainView {
                     .text_color(if active { p.text_strong } else { p.text_moderate })
                     .when(active, |d| d.bg(p.tint_mid))
                     .hover(|s| s.bg(p.surface_mid))
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(kind.label(action)).build(window, cx))
-                    .child(short_label(kind, action))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t(kind.label(action))).build(window, cx))
+                    .child(t(short_label(kind, action)))
                     .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(d) = this.conflicts_ui.external.as_mut() {
                             d.set(&files, action);
@@ -290,7 +291,7 @@ impl MainView {
             } else {
                 let (name, f) = &s.mods[ix];
                 row.child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .child(div().w(px(100.)).flex_none().text_color(p.text_subdued).child(if f.len() == 1 { "1 file".to_string() } else { format!("{} files", f.len()) }))
+                    .child(div().w(px(100.)).flex_none().text_color(p.text_subdued).child(tr("{{ count }} file", &[("count", f.len().to_string())])))
                     .child(chips)
             };
             out.push(row.into_any_element());

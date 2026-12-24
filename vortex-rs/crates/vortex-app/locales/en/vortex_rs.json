@@ -1,0 +1,13 @@
+{
+  "{{count}} mod needs attention_plural": "{{count}} mods need attention",
+  "{{count}} optional mod available_plural": "{{count}} optional mods available",
+  "{{count}} mod could not be installed_plural": "{{count}} mods could not be installed",
+  "{{count}} optional mod could not be installed_plural": "{{count}} optional mods could not be installed",
+  "{{ count }} conflicting file_plural": "{{ count }} conflicting files",
+  "{{count}} pair of mods_plural": "{{count}} pairs of mods",
+  "Conflicts with {{count}} mod_plural": "Conflicts with {{count}} mods",
+  "{{count}} shared file_plural": "{{count}} shared files",
+  "{{time}} ({{ago}}), {{count}} game_plural": "{{time}} ({{ago}}), {{count}} games",
+  "You're about to delete {{count}} file. Are you sure this is what you want?_plural": "You're about to delete {{count}} files. Are you sure this is what you want?",
+  "The new profile starts with the {{count}} mod enabled in \"{{name}}\"._plural": "The new profile starts with the {{count}} mods enabled in \"{{name}}\"."
+}

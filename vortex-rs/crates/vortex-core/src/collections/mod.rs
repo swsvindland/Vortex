@@ -7,3 +7,4 @@ pub mod manage;
 pub mod report;
 pub mod tools;
 pub mod types;
+pub mod workshop;

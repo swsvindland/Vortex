@@ -12,6 +12,7 @@ use gpui_kit::*;
 use vortex_core::engine::{CollectionInstall, InstallStage};
 
 use crate::app::{MainView, Page};
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collections::{Tab, tile_art};
 use crate::theme::palette;
@@ -114,15 +115,15 @@ impl MainView {
                 .iter()
                 .map(|p| ProfileChoice {
                     value: p.id.clone(),
-                    title: if p.id == gs.active_profile { format!("{} (Current)", p.name) } else { p.name.clone() }.into(),
+                    title: if p.id == gs.active_profile { tr("{{name}} (Current)", &[("name", p.name.to_string())]) } else { p.name.clone() }.into(),
                 })
                 .collect();
             choices.push(ProfileChoice {
                 value: NEW_PROFILE.into(),
                 title: if install.recommend_new_profile {
-                    "Create new profile (Recommended by curator)"
+                    t("Create new profile (Recommended by curator)")
                 } else {
-                    "Create new profile"
+                    t("Create new profile")
                 }
                 .into(),
             });
@@ -246,8 +247,8 @@ impl MainView {
                 let instructions = install
                     .instructions
                     .clone()
-                    .unwrap_or_else(|| "The curator has not provided instructions for this collection.".into());
-                modal("collection-added", 760., format!("{game_name} collection added"))
+                    .unwrap_or_else(|| t("The curator has not provided instructions for this collection."));
+                modal("collection-added", 760., tr("{{gameName}} collection added", &[("gameName", game_name.to_string())]))
                     .child(
                         div()
                             .flex()
@@ -261,8 +262,8 @@ impl MainView {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child("Collection instructions"))
-                                    .child(div().text_size(px(12.)).text_color(p.text_subdued).child("Instructions can be reviewed during installation."))
+                                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(t("Collection instructions")))
+                                    .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("Instructions can be reviewed during installation.")))
                                     .child(
                                         div()
                                             .id("collection-added-instructions")
@@ -278,7 +279,7 @@ impl MainView {
                             ),
                     )
                     .child(div().text_size(px(13.)).text_color(p.text_subdued).child(
-                        "Profiles allow you to have multiple mod set-ups for a game at once and quickly switch between them.",
+                        t("Profiles allow you to have multiple mod set-ups for a game at once and quickly switch between them."),
                     ))
                     .child(
                         div()
@@ -286,7 +287,7 @@ impl MainView {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(div().flex_none().text_size(px(13.)).child("Install this collection to profile:"))
+                            .child(div().flex_none().text_size(px(13.)).child(t("Install this collection to profile:")))
                             .child(div().flex_1().child(nav::field(Select::new(&q.select).menu_width(px(420.))))),
                     )
                     .when(gamebryo, |d| {
@@ -297,7 +298,7 @@ impl MainView {
                                 .flex_col()
                                 .gap_1()
                                 .child(
-                                    nav::control(Switch::new("skip-plugin-rules").label("Skip plugin rules").checked(install.skip_plugin_rules).on_click(
+                                    nav::control(Switch::new("skip-plugin-rules").label(t("Skip plugin rules")).checked(install.skip_plugin_rules).on_click(
                                         cx.listener(move |this, checked: &bool, _, cx| {
                                             this.engine.set_skip_plugin_rules(&slug, *checked);
                                             cx.notify();
@@ -305,14 +306,14 @@ impl MainView {
                                     )),
                                 )
                                 .child(div().text_size(px(12.)).text_color(p.text_subdued).child(
-                                    "If enabled, custom LOOT plugin rules and groups included in this collection will not be \
-                                     applied. This can help prevent inherited plugin rules from causing conflicts.",
+                                    t("If enabled, custom LOOT plugin rules and groups included in this collection will not be \
+                                     applied. This can help prevent inherited plugin rules from causing conflicts."),
                                 )),
                         )
                     })
                     .child(
                         footer()
-                            .child(nav::button("collection-later").ghost().label("Later").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("collection-later").ghost().label(t("Later")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 // The collection stays added; its page has an Install button.
                                 this.collection_query = None;
                                 cx.notify();
@@ -320,40 +321,40 @@ impl MainView {
                             .child(
                                 nav::button("collection-install-now")
                                     .primary()
-                                    .label("Install Now")
+                                    .label(t("Install Now"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.collection_install_now(window, cx))),
                             ),
                     )
             }
             QueryStep::VersionMismatch { profile } => {
                 let actual = install.installed_game_version.clone().unwrap_or_default();
-                let intended = install.game_versions.join(" or ");
-                modal("collection-version", 560., "Game version mismatch")
-                    .child(text(&p, "The version of the game you have installed is different to the one the curator used when creating this collection."))
+                let intended = install.game_versions.join(&format!(" {} ", t("or")));
+                modal("collection-version", 560., t("Game version mismatch"))
+                    .child(text(&p, t("The version of the game you have installed is different to the one the curator used when creating this collection.")))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             .text_size(px(13.))
-                            .child(div().flex().flex_row().gap_1().child("Your game version:").child(div().text_color(p.success).child(actual)))
-                            .child(div().flex().flex_row().gap_1().child("Recommended game version:").child(div().text_color(p.danger).child(intended))),
+                            .child(div().flex().flex_row().gap_1().child(t("Your game version:")).child(div().text_color(p.success).child(actual)))
+                            .child(div().flex().flex_row().gap_1().child(t("Recommended game version:")).child(div().text_color(p.danger).child(intended))),
                     )
                     .child(text(
                         &p,
-                        "If you choose to continue, some or all of the mods included in the collection may not work properly for you. This will require manual troubleshooting to correct. For users who are not familiar with modding, we do not recommend continuing with installation.",
+                        t("If you choose to continue, some or all of the mods included in the collection may not work properly for you. This will require manual troubleshooting to correct. For users who are not familiar with modding, we do not recommend continuing with installation."),
                     ))
                     .child(text(
                         &p,
-                        "You can also check the description, comments and bug reports on the Collection page to see if others have been successful while playing with the game version you have installed or to request advice from the curator.",
+                        t("You can also check the description, comments and bug reports on the Collection page to see if others have been successful while playing with the game version you have installed or to request advice from the curator."),
                     ))
                     .child(
                         footer()
-                            .child(nav::button("collection-version-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("collection-version-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.collection_query = None;
                                 cx.notify();
                             })))
-                            .child(nav::button("collection-version-continue").primary().label("Continue").on_click(cx.listener(
+                            .child(nav::button("collection-version-continue").primary().label(t("Continue")).on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| this.collection_profile_chosen(profile.clone(), window, cx),
                             ))),
                     )
@@ -361,21 +362,18 @@ impl MainView {
             QueryStep::ConfirmSwitch { profile } => {
                 let slug = install.slug.clone();
                 let (yes_slug, yes_profile) = (slug.clone(), profile.clone());
-                modal("collection-switch", 480., format!("{game_name} collection added"))
-                    .child(text(&p, format!("Currently installing to profile: {}", profile_name(&profile))))
-                    .child(text(&p, "Do you want to switch to this profile?"))
+                modal("collection-switch", 480., tr("{{gameName}} collection added", &[("gameName", game_name.to_string())]))
+                    .child(text(&p, tr("Currently installing to profile: {{profileName}}", &[("profileName", profile_name(&profile))])))
+                    .child(text(&p, t("Do you want to switch to this profile?")))
                     .when(profile != active, |d| {
-                        d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!(
-                            "If you don't, its mods are installed and enabled in that profile, and deployed when you switch to it. \"{}\" stays active.",
-                            profile_name(&active)
-                        )))
+                        d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(tr("If you don't, its mods are installed and enabled in that profile, and deployed when you switch to it. \"{{profile}}\" stays active.", &[("profile", profile_name(&active))])))
                     })
                     .child(
                         footer()
-                            .child(nav::button("collection-switch-no").ghost().label("No").on_click(cx.listener(
+                            .child(nav::button("collection-switch-no").ghost().label(t("No")).on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| this.start_added_collection(slug.clone(), profile.clone(), false, window, cx),
                             )))
-                            .child(nav::button("collection-switch-yes").primary().label("Yes").on_click(cx.listener(
+                            .child(nav::button("collection-switch-yes").primary().label(t("Yes")).on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| this.start_added_collection(yes_slug.clone(), yes_profile.clone(), true, window, cx),
                             ))),
                     )
@@ -400,14 +398,14 @@ impl MainView {
         let optionals = install.optional_available();
 
         let close = |label: &'static str, id: &'static str| {
-            nav::button(id).label(label).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            nav::button(id).label(t(label)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.finished_dialog = None;
                 cx.notify();
             }))
         };
         let view = |label: &'static str, id: &'static str, filter: MemberFilter| {
             let slug = slug.clone();
-            nav::button(id).label(label).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            nav::button(id).label(t(label)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.finished_dialog = None;
                 this.show_collection(slug.clone(), filter, window, cx);
             }))
@@ -416,7 +414,7 @@ impl MainView {
         let mut dialog = modal(
             "collection-finished",
             640.,
-            if has_failures { "Collection installation incomplete" } else { "Collection installation complete" },
+            if has_failures { t("Collection installation incomplete") } else { t("Collection installation complete") },
         )
         .child(
             div()
@@ -445,24 +443,22 @@ impl MainView {
                         .gap_1()
                         .child(div().text_size(px(12.)).text_color(p.text_subdued).child(game_name))
                         .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child(install.name.clone()))
-                        .child(div().text_size(px(13.)).text_color(p.text_moderate).child(install.summary.clone().unwrap_or_else(|| "No description".into()))),
+                        .child(div().text_size(px(13.)).text_color(p.text_moderate).child(install.summary.clone().unwrap_or_else(|| t("No description")))),
                 ),
         );
         let buttons = footer();
         let buttons = if has_failures {
             dialog = dialog.child(section(
                 &p,
-                plural(failed_required + failed_optional, "mod could not be installed", "mods could not be installed"),
-                "Some required mods failed to install (for example after a network interruption), so the collection is not fully installed. Review the failed mods to retry them.",
+                tr("{{count}} mod could not be installed", &[("count", (failed_required + failed_optional).to_string())]),
+                &t("Some required mods failed to install (for example after a network interruption), so the collection is not fully installed. Review the failed mods to retry them."),
             ));
             buttons.child(view("View failed mods", "finished-view-failed", MemberFilter::Failed)).child(close("Close", "finished-close"))
         } else if optionals > 0 {
             dialog = dialog.child(section(
                 &p,
-                plural(optionals, "optional mod available", "optional mods available"),
-                &format!(
-                    "This collection has {optionals} optional mods which are not required to complete the installation but may provide additional features or options. You can view these mods before installing as they may change the default behavior of the collection or have additional requirements."
-                ),
+                tr("{{count}} optional mod available", &[("count", optionals.to_string())]),
+                &tr("This collection has {{count}} optional mods which are not required to complete the installation but may provide additional features or options. You can view these mods before installing as they may change the default behavior of the collection or have additional requirements.", &[("count", optionals.to_string())]),
             ));
             let install_slug = slug.clone();
             let profile = install.profile.clone();
@@ -470,7 +466,7 @@ impl MainView {
                 .when(failed_optional > 0, |d| d.child(view("View failed mods", "finished-view-failed", MemberFilter::Failed)))
                 .child(close("No Thanks", "finished-no-thanks"))
                 .child(view("View optional mods", "finished-view-optional", MemberFilter::Optional))
-                .child(nav::button("finished-install-optional").primary().label("Install optional mods").on_click(cx.listener(
+                .child(nav::button("finished-install-optional").primary().label(t("Install optional mods")).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         let profile = profile.clone().unwrap_or_else(|| this.engine.snapshot().game_state.active_profile.clone());
                         this.engine.begin_collection_install(install_slug.clone(), profile, false, true);
@@ -484,11 +480,7 @@ impl MainView {
                 .child(close("Done", "finished-done").primary())
         };
         if !has_failures && failed_optional > 0 {
-            dialog = dialog.child(div().text_size(px(13.)).text_color(p.warning).child(plural(
-                failed_optional,
-                "optional mod could not be installed",
-                "optional mods could not be installed",
-            )));
+            dialog = dialog.child(div().text_size(px(13.)).text_color(p.warning).child(tr("{{count}} optional mod could not be installed", &[("count", failed_optional.to_string())])));
         }
         scrim("collection-finished-scrim", dialog.child(buttons)).into_any_element()
     }
@@ -512,8 +504,4 @@ fn section(p: &crate::theme::Palette, heading: String, body: &str) -> Div {
         .bg(p.surface_low)
         .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(heading))
         .child(div().text_size(px(13.)).text_color(p.text_subdued).child(body.to_string()))
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }

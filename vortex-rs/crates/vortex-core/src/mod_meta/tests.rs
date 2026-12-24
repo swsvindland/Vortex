@@ -28,6 +28,16 @@ pub(crate) type Route = (&'static str, String, u16, String);
 
 /// Answers requests with the first matching route, 404 otherwise.
 pub(crate) fn api_server(routes: Vec<Route>) -> (String, Arc<Mutex<Vec<Asked>>>) {
+    answering(move |asked| {
+        let route = routes
+            .iter()
+            .find(|(m, p, _, _)| *m == asked.method && (p == &asked.path || p.strip_suffix('*').is_some_and(|pre| asked.path.starts_with(pre))));
+        route.map(|(_, _, status, body)| (*status, body.clone()))
+    })
+}
+
+/// Answers each request with what `answer` says, 404 for `None`.
+pub(crate) fn answering(answer: impl Fn(&Asked) -> Option<(u16, String)> + Send + 'static) -> (String, Arc<Mutex<Vec<Asked>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -63,14 +73,9 @@ pub(crate) fn api_server(routes: Vec<Route>) -> (String, Arc<Mutex<Vec<Asked>>>)
             let method = first.next().unwrap_or("").to_string();
             let path = first.next().unwrap_or("").to_string();
             let keyed = head.to_ascii_lowercase().contains("apikey: test-key");
-            log.lock().push(Asked { method: method.clone(), path: path.clone(), body: body.clone(), keyed });
-            let route = routes.iter().find(|(m, p, _, _)| {
-                *m == method && (p == &path || p.strip_suffix('*').is_some_and(|pre| path.starts_with(pre)))
-            });
-            let (status, body) = match route {
-                Some((_, _, status, body)) => (*status, body.clone()),
-                None => (404, r#"{"message":"No Mod Found"}"#.to_string()),
-            };
+            let request = Asked { method, path, body, keyed };
+            log.lock().push(request.clone());
+            let (status, body) = answer(&request).unwrap_or_else(|| (404, r#"{"message":"No Mod Found"}"#.to_string()));
             let _ = write!(
                 sock,
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-rl-hourly-remaining: 99\r\nx-rl-daily-remaining: 2400\r\nConnection: close\r\n\r\n{body}",
@@ -424,7 +429,10 @@ fn the_health_check_finds_missing_requirements() {
                         req("r3", "40", false), // missing, two main files: not suggested
                         req("r4", "50", true)   // external
                     ], "totalCount": 4 },
-                    "dlcRequirements": []
+                    "dlcRequirements": [
+                        { "gameExpansion": { "id": "7", "name": "Phantom Liberty" }, "notes": "For the new district" },
+                        { "gameExpansion": null, "notes": "" }
+                    ]
                 }
             }])),
         ),
@@ -456,6 +464,10 @@ fn the_health_check_finds_missing_requirements() {
     assert_eq!(m.notes.as_deref(), Some("Needed for lights"));
     assert_eq!(m.mod_url, format!("https://www.nexusmods.com/{GAME}/mods/30"));
     assert_eq!(h.message, "Found 1 requirement issues across 1 mods");
+    // DLCs are collected for the log; they aren't issues, as nothing can tell whether they are there.
+    let dlc: Vec<_> = h.dlc.iter().map(|d| (d.mod_name.as_str(), d.name.as_str(), d.id.as_deref(), d.notes.as_deref())).collect();
+    assert_eq!(dlc, [("ten", "Phantom Liberty", Some("7"), Some("For the new district")), ("ten", "Unknown DLC", None, None)]);
+    assert_eq!(h.active_issues(&e.snapshot().settings.health_check), 1);
     let body: Value =
         serde_json::from_str(&asked.lock().iter().find(|a| a.path == "/v2/graphql").unwrap().body).unwrap();
     let ids = json!([{ "gameId": 3333, "modId": 10 }, { "gameId": 3333, "modId": 20 }]);

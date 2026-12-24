@@ -30,8 +30,13 @@ checklist for the first (Windows) release. Supported today:
   updates with their changelog, uninstall. Gate To Sovngarde (1,970 mods) installs in
   full. `vortex-cli inspect <url>` lists what a collection asks for;
   `vortex-cli rehearse <url>` downloads it and runs every installer into a scratch
-  folder; `vortex-cli install-local <folder>` installs an unpacked collection without
-  the site, for tests.
+  folder; `vortex-cli install-local <folder or file>` installs a collection without
+  the site.
+- **Browse:** search the game's mods and collections on Nexus Mods, sorted and
+  filtered, and install or add them from there.
+- **Making collections:** the Workshop tab makes one from a profile, sets how each mod
+  is installed, exports it as a file (`vortex-cli make-collection`, `export-collection`)
+  and shares it on Nexus Mods after a confirmation.
 - **Mods:** install from file, drag and drop or the Downloads page, reinstall,
   variants, updates, enable/disable, remove, the conflict and rule editors, file
   overrides. Deployment by hard link, symlink or move, chosen per game, with staging
@@ -42,6 +47,8 @@ checklist for the first (Windows) release. Supported today:
   script and DLL-injector warnings, Cyberpunk's prompts. Password-protected archives ask
   for the password, partly readable ones show "Archive damaged" (Cancel, Delete,
   Continue), and nested `.fomod` archives and `vortex_override_instructions.json` work.
+  Simple C# installer scripts (Oblivion, Fallout 3, New Vegas) are acted out without
+  running any C#; others are refused.
 - **Bethesda plugins:** LOOT sorting (the same library Vortex uses, with its
   masterlist) with messages, dirty-plugin info, cycle fixes, custom rules and groups
   (optionally per profile). Vortex's checks warn about archives built for another
@@ -73,8 +80,7 @@ checklist for the first (Windows) release. Supported today:
   history of mods and plugins with revert, mod reports to save or share, Reset to
   manifest and Multi-User Mode, as in Vortex.
 
-Not yet: translations beyond English, creating and uploading collections, Nexus Mods
-login by OAuth.
+Not yet: translations beyond English and Nexus Mods login by OAuth.
 
 See [UPSTREAM.md](UPSTREAM.md) for how this maps to the TypeScript code and how it is
 kept in step with upstream.
@@ -164,3 +170,8 @@ gets, instead of the system's.
 folder. Mods are staged in `<data>/<game>/mods` by default; Settings → Mods sets the
 staging folder per game. Hard links need staging and the game on the same drive:
 "use the suggested path" puts it there.
+
+`credentials.json` in it holds the Nexus Mods API key. On Linux and macOS only you can read
+that file (mode `0600`), and `settings.json` and its backups in `state_backups_full`, as a
+tool's environment variables may hold tokens. Files of older versions are closed to others
+the next time the app or the CLI opens the folder.

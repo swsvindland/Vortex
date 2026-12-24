@@ -113,8 +113,8 @@ impl MainView {
                 .ghost()
                 .small()
                 .icon(crate::widgets::icon("settings"))
-                .label("Configure FNIS")
-                .tooltip("Select the FNIS patches for this profile")
+                .label(t("Configure FNIS"))
+                .tooltip(t("Select the FNIS patches for this profile"))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.configure_fnis()))
                 .into_any_element(),
         )

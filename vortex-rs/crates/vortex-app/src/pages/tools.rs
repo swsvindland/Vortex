@@ -17,6 +17,7 @@ use vortex_core::starter::{MAX_PINNED_TOOLS, ToolEdit};
 use vortex_core::tools::{OnStart, ToolView, join_command_line, split_command_line};
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::{page_body, page_header};
@@ -79,7 +80,7 @@ impl MainView {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(crate::widgets::empty_state("gamepad-2", "No game", "When you are managing a game, supported tools will appear here"))
+                .child(crate::widgets::empty_state("gamepad-2", t("No game"), t("When you are managing a game, supported tools will appear here")))
                 .into_any_element();
         }
         let visible: Vec<&ToolView> = tools.iter().filter(|t| !t.hidden).collect();
@@ -96,14 +97,14 @@ impl MainView {
             .collect();
         let hidden: Vec<(String, String)> = tools.iter().filter(|t| t.hidden).map(|t| (t.id.clone(), t.name.clone())).collect();
 
-        let subdued = |text: &'static str| div().text_size(px(12.)).text_color(p.text_subdued).child(text);
+        let subdued = |text: &'static str| div().text_size(px(12.)).text_color(p.text_subdued).child(t(text));
         let mut body = page_body("tools-body");
         if launcher.is_some() || !pinned_tools.is_empty() || !others.is_empty() {
             let launcher_rows = match launcher {
                 Some(t) => vec![self.render_tool_row(t, Section::Launcher, cx)],
                 None => vec![subdued("Runs instead of the game when you hit Play.").into_any_element()],
             };
-            body = body.child(tool_panel("zap", "Default launcher", "Runs instead of the game when you hit Play", div(), launcher_rows));
+            body = body.child(tool_panel("zap", t("Default launcher"), "Runs instead of the game when you hit Play", div(), launcher_rows));
             let count = pinned_tools.len();
             let pinned_rows = if pinned_tools.is_empty() {
                 vec![subdued("Pin shortcuts to your most used tools in the left menu.").into_any_element()]
@@ -116,7 +117,7 @@ impl MainView {
             };
             body = body.child(tool_panel(
                 "pin",
-                format!("Pinned tools {count}/{MAX_PINNED_TOOLS}"),
+                tr("Pinned tools {{count}}/{{max}}", &[("count", count.to_string()), ("max", MAX_PINNED_TOOLS.to_string())]),
                 "Pin shortcuts to your most used tools in the left menu",
                 div(),
                 pinned_rows,
@@ -128,7 +129,7 @@ impl MainView {
         } else {
             others.iter().map(|t| self.render_tool_row(t, Section::Other { pin_full }, cx)).collect()
         };
-        body = body.child(tool_panel("wrench", "Tools", "Use the + button to add a new tool", self.render_add_tool(hidden, cx), other_rows));
+        body = body.child(tool_panel("wrench", t("Tools"), "Use the + button to add a new tool", self.render_add_tool(hidden, cx), other_rows));
 
         div().size_full().flex().flex_col().child(header).child(body).into_any_element()
     }
@@ -136,7 +137,7 @@ impl MainView {
     /// "+": a new tool, or (upstream's classic "Add Tool" menu) a deleted
     /// supported tool brought back.
     fn render_add_tool(&mut self, hidden: Vec<(String, String)>, cx: &mut Context<Self>) -> AnyElement {
-        let button = nav::icon_button("add-tool", 24.).ghost().small().icon(icon("plus")).tooltip("Add tool");
+        let button = nav::icon_button("add-tool", 24.).ghost().small().icon(icon("plus")).tooltip(t("Add tool"));
         if hidden.is_empty() {
             return button
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_tool_editor(None, window, cx)))
@@ -151,7 +152,7 @@ impl MainView {
                     menu = menu.item(PopupMenuItem::new(name.clone()).icon(icon("rotate-ccw")).on_click(move |_, _, _| engine.show_tool(&id)));
                 }
                 let view = view.clone();
-                menu.separator().item(PopupMenuItem::new("New…").icon(icon("plus")).on_click(move |_, window, cx| {
+                menu.separator().item(PopupMenuItem::new(t("New...")).icon(icon("plus")).on_click(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| this.open_tool_editor(None, window, cx));
                 }))
             })
@@ -174,7 +175,7 @@ impl MainView {
                         .ghost()
                         .small()
                         .icon(icon("arrow-up"))
-                        .tooltip(if first { "Already at the top" } else { "Move up" })
+                        .tooltip(if first { t("Already at the top") } else { t("Move up") })
                         .disabled(first)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.move_pinned_tool(&up, true);
@@ -186,7 +187,7 @@ impl MainView {
                         .ghost()
                         .small()
                         .icon(icon("arrow-down"))
-                        .tooltip(if last { "Already at the bottom" } else { "Move down" })
+                        .tooltip(if last { t("Already at the bottom") } else { t("Move down") })
                         .disabled(last)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.move_pinned_tool(&down, false);
@@ -205,11 +206,11 @@ impl MainView {
                     .small()
                     .icon(icon(if pinned { "pin-off" } else { "pin" }))
                     .tooltip(if full {
-                        format!("Max pinned tools reached ({MAX_PINNED_TOOLS}/{MAX_PINNED_TOOLS})")
+                        tr("Max pinned tools reached ({{count}}/{{max}})", &[("count", MAX_PINNED_TOOLS.to_string()), ("max", MAX_PINNED_TOOLS.to_string())])
                     } else if pinned {
-                        "Unpin tool".into()
+                        t("Unpin tool")
                     } else {
-                        "Pin tool".into()
+                        t("Pin tool")
                     })
                     .disabled(full)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -227,11 +228,11 @@ impl MainView {
                 let (edit_view, edit_id) = (view.clone(), menu_id.clone());
                 let (primary_engine, primary_id) = (engine.clone(), menu_id.clone());
                 let (remove_engine, remove_id) = (engine.clone(), menu_id.clone());
-                menu.item(PopupMenuItem::new("Edit").icon(icon("pencil")).on_click(move |_, window, cx| {
+                menu.item(PopupMenuItem::new(t("Edit")).icon(icon("pencil")).on_click(move |_, window, cx| {
                     let _ = edit_view.update(cx, |this, cx| this.open_tool_editor(Some(edit_id.clone()), window, cx));
                 }))
                 .item(
-                    PopupMenuItem::new(if is_primary { "Remove default launcher" } else { "Set as default launcher" })
+                    PopupMenuItem::new(if is_primary { t("Remove default launcher") } else { t("Set as default launcher") })
                         .icon(icon(if is_primary { "zap-off" } else { "zap" }))
                         .disabled(!is_primary && !found)
                         .on_click(move |_, _, _| {
@@ -241,10 +242,10 @@ impl MainView {
                 // Built-in tools are only hidden, so upstream asks first and
                 // says so; a tool the user added is deleted.
                 .item(if custom {
-                    PopupMenuItem::new("Delete").icon(icon("trash")).on_click(move |_, _, _| remove_engine.remove_tool(&remove_id))
+                    PopupMenuItem::new(t("Delete")).icon(icon("trash")).on_click(move |_, _, _| remove_engine.remove_tool(&remove_id))
                 } else {
                     let (remove_view, remove_name) = (view.clone(), name.clone());
-                    PopupMenuItem::new("Remove").icon(icon("trash")).on_click(move |_, _, cx| {
+                    PopupMenuItem::new(t("Remove")).icon(icon("trash")).on_click(move |_, _, cx| {
                         let _ = remove_view.update(cx, |this, cx| {
                             this.removing_tool = Some((remove_id.clone(), remove_name.clone()));
                             cx.notify();
@@ -259,7 +260,7 @@ impl MainView {
                 .primary()
                 .small()
                 .icon(icon("play"))
-                .tooltip("Launch tool")
+                .tooltip(t("Launch tool"))
                 .disabled(!found)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.launch(LaunchTarget::Tool(run.clone()), window, cx))),
         );
@@ -304,11 +305,11 @@ impl MainView {
                             .gap_2()
                             .text_size(px(14.))
                             .child(div().truncate().child(tool.name.clone()))
-                            .when(tool.running, |d| d.child(div().flex_shrink_0().text_color(p.text_subdued).child("Running..."))),
+                            .when(tool.running, |d| d.child(div().flex_shrink_0().text_color(p.text_subdued).child(t("Running...")))),
                     )
                     .child(div().text_size(px(12.)).text_color(p.text_subdued).truncate().child(match &tool.path {
                         Some(path) => path.display().to_string(),
-                        None => "Not configured".to_string(),
+                        None => t("Not configured"),
                     })),
             )
             .child(controls)
@@ -361,7 +362,7 @@ impl MainView {
             .border_color(p.stroke_weak)
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Pending deployment"))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t("Pending deployment")))
             .child(
                 div()
                     .flex()
@@ -369,11 +370,11 @@ impl MainView {
                     .gap_2()
                     .text_size(px(14.))
                     .text_color(p.text_moderate)
-                    .child("Mod deployment is pending.")
+                    .child(t("Mod deployment is pending."))
                     .child(
-                        "This means that changes made to mods such as updating, enabling/disabling, as well as newly set mod rules need to be deployed to take effect.",
+                        t("This means that changes made to mods such as updating, enabling/disabling, as well as newly set mod rules need to be deployed to take effect."),
                     )
-                    .child("You can skip this step, ignoring (but not reverting) newly made changes to mods and mod rules, or deploy now to commit the changes."),
+                    .child(t("You can skip this step, ignoring (but not reverting) newly made changes to mods and mod rules, or deploy now to commit the changes.")),
             )
             .child(
                 div()
@@ -381,9 +382,9 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(nav::button("pending-cancel").ghost().label("Cancel").on_click(cx.listener(answer(None))))
-                    .child(nav::button("pending-skip").ghost().label("Skip").on_click(cx.listener(answer(Some(false)))))
-                    .child(nav::button("pending-deploy").primary().label("Deploy").on_click(cx.listener(answer(Some(true))))),
+                    .child(nav::button("pending-cancel").ghost().label(t("Cancel")).on_click(cx.listener(answer(None))))
+                    .child(nav::button("pending-skip").ghost().label(t("Skip")).on_click(cx.listener(answer(Some(false)))))
+                    .child(nav::button("pending-deploy").primary().label(t("Deploy")).on_click(cx.listener(answer(Some(true))))),
             );
         scrim("pending-deployment-scrim", dialog)
     }
@@ -406,12 +407,12 @@ impl MainView {
             .border_color(p.stroke_weak)
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(format!("Remove {name}?")))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(tr("Remove {{name}}?", &[("name", name.to_string())])))
             .child(
                 div()
                     .text_size(px(14.))
                     .text_color(p.text_moderate)
-                    .child("This is a built-in tool, so it isn't deleted. You can add it back from Add tool."),
+                    .child(t("This is a built-in tool, so it isn't deleted. You can add it back from Add tool.")),
             )
             .child(
                 div()
@@ -419,13 +420,13 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(nav::button("remove-tool-cancel").ghost().label("Cancel").on_click(cx.listener(
+                    .child(nav::button("remove-tool-cancel").ghost().label(t("Cancel")).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.removing_tool = None;
                             cx.notify();
                         },
                     )))
-                    .child(nav::button("remove-tool-confirm").primary().label("Remove").on_click(cx.listener(
+                    .child(nav::button("remove-tool-confirm").primary().label(t("Remove")).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             if let Some((id, _)) = this.removing_tool.take() {
                                 this.engine.remove_tool(&id);
@@ -458,7 +459,7 @@ impl MainView {
             row = row.justify_center();
         }
         for (id, name, found, running) in buttons {
-            let tip = if found { name.clone() } else { format!("{name} (Not configured)") };
+            let tip = if found { name.clone() } else { tr("{{name}} (Not configured)", &[("name", name.to_string())]) };
             let run = id.clone();
             row = row.child(
                 div()
@@ -503,7 +504,7 @@ impl MainView {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(text(tool.as_ref().map(|t| t.name.clone()))));
         let target = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(exe_hint.clone().unwrap_or_else(|| "The program to run".into()))
+                .placeholder(exe_hint.clone().unwrap_or_else(|| t("The program to run")))
                 .default_value(text(tool.as_ref().and_then(|t| path_text(t.path.as_ref()))))
         });
         let command_line =
@@ -511,17 +512,17 @@ impl MainView {
         let start_in = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(
-                    tool.as_ref().and_then(|t| t.path.as_ref()?.parent().map(|d| d.display().to_string())).unwrap_or_else(|| "The program's folder".into()),
+                    tool.as_ref().and_then(|t| t.path.as_ref()?.parent().map(|d| d.display().to_string())).unwrap_or_else(|| t("The program's folder")),
                 )
                 .default_value(text(tool.as_ref().and_then(|t| path_text(t.working_directory.as_ref()))))
         });
         let environment = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("NAME=value; OTHER=value").default_value(
+            InputState::new(window, cx).placeholder(t("NAME=value; OTHER=value")).default_value(
                 tool.as_ref().map(|t| t.environment.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")).unwrap_or_default(),
             )
         });
         self.tool_editor = Some(ToolEditor {
-            title: tool.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Add tool".into()),
+            title: tool.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| t("Add tool")),
             id,
             name,
             target,
@@ -539,7 +540,7 @@ impl MainView {
             files: !directory,
             directories: directory,
             multiple: false,
-            prompt: Some("Select".into()),
+            prompt: Some(t("Select").into()),
         }, cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
@@ -601,7 +602,7 @@ impl MainView {
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(div().w(px(150.)).flex_shrink_0().text_size(px(13.)).text_color(p.text_subdued).child(label))
+                .child(div().w(px(150.)).flex_shrink_0().text_size(px(13.)).text_color(p.text_subdued).child(t(label)))
                 .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap_2().child(control))
         };
         let with_browse = |input: &Entity<InputState>, id: &'static str, directory: bool, cx: &mut Context<Self>| {
@@ -615,7 +616,7 @@ impl MainView {
                     nav::icon_button(id, 32.)
                         .ghost()
                         .icon(icon("folder-open"))
-                        .tooltip("Browse…")
+                        .tooltip(t("Browse..."))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.browse_tool_path(directory, window, cx))),
                 )
                 .into_any_element()
@@ -623,7 +624,7 @@ impl MainView {
         let mut on_start = div().flex().flex_col().gap_1();
         for (value, label) in ON_START {
             on_start = on_start.child(
-                nav::control(Radio::new(SharedString::from(format!("tool-on-start-{label}"))).label(label).checked(editor.on_start == value).on_click(cx.listener(
+                nav::control(Radio::new(SharedString::from(format!("tool-on-start-{label}"))).label(t(label)).checked(editor.on_start == value).on_click(cx.listener(
                     move |this, _: &bool, _, cx| {
                         if let Some(e) = this.tool_editor.as_mut() {
                             e.on_start = value;
@@ -671,14 +672,14 @@ impl MainView {
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(nav::button("tool-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("tool-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.tool_editor = None;
                         cx.notify();
                     })))
                     .child(
                         nav::button("tool-save")
                             .primary()
-                            .label("Save")
+                            .label(t("Save"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_tool_editor(cx))),
                     ),
             );
@@ -751,7 +752,7 @@ fn tool_panel(
                 .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).text_color(p.text_moderate).child(heading.clone()))
                 .child(
                     icon_button(SharedString::from(format!("panel-info-{heading}")), "info", 20.)
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)),
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t(tooltip)).build(window, cx)),
                 )
                 .child(div().flex_1())
                 .child(actions),

@@ -17,6 +17,7 @@ use gpui_kit::*;
 use vortex_core::engine::{Engine, Level, NoteCommand};
 
 use crate::gamepad::{Button as PadButton, Command};
+use crate::i18n::{t, tr};
 use crate::nav::{self, Ask, Dir, Nav as _};
 use crate::theme::palette;
 use crate::widgets::{icon, icon_button};
@@ -94,6 +95,7 @@ pub enum Page {
     Dashboard,
     Games,
     Settings,
+    Browse,
     Mods,
     Plugins,
     Saves,
@@ -107,10 +109,11 @@ pub enum Page {
 
 impl Page {
     /// As the rail and its menus list them: L1 and R1 go round in this order.
-    pub const ORDER: [Page; 12] = [
+    pub const ORDER: [Page; 13] = [
         Page::Dashboard,
         Page::Games,
         Page::Settings,
+        Page::Browse,
         Page::Mods,
         Page::Plugins,
         Page::Saves,
@@ -131,9 +134,15 @@ impl Page {
     pub fn spine(self) -> Spine {
         match self {
             Page::Dashboard | Page::Games | Page::Settings => Spine::Home,
-            Page::Mods | Page::Plugins | Page::Saves | Page::LoadOrder | Page::Collections | Page::Profiles | Page::Tools | Page::HealthCheck => {
-                Spine::Game
-            }
+            Page::Browse
+            | Page::Mods
+            | Page::Plugins
+            | Page::Saves
+            | Page::LoadOrder
+            | Page::Collections
+            | Page::Profiles
+            | Page::Tools
+            | Page::HealthCheck => Spine::Game,
             Page::Downloads => Spine::Downloads,
         }
     }
@@ -252,6 +261,10 @@ pub struct MainView {
     pub member_filter: crate::pages::collection_dialogs::MemberFilter,
     /// Removing and updating collections, instructions overlays.
     pub collection_ui: crate::pages::collection_manage::CollectionUi,
+    /// Making collections (`pages/workshop.rs`).
+    pub workshop: crate::pages::workshop::WorkshopUi,
+    /// Searching Nexus Mods (`pages/browse.rs`).
+    pub browse: crate::pages::browse::BrowseUi,
 
     // Conflicts, rules, external changes
     pub conflicts_ui: crate::pages::conflicts::ConflictsUi,
@@ -304,13 +317,13 @@ impl MainView {
         let collection_url = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://www.nexusmods.com/games/…/collections/…  or  nxm://…")
         });
-        let api_key = cx.new(|cx| InputState::new(window, cx).placeholder("Paste your personal API key").masked(true));
-        let mod_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search mods"));
-        let profile_name = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
+        let api_key = cx.new(|cx| InputState::new(window, cx).placeholder(t("Paste your personal API key")).masked(true));
+        let mod_search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search mods")));
+        let profile_name = cx.new(|cx| InputState::new(window, cx).placeholder(t("Profile name")));
         let download_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…  or  nxm://…"));
         let question_input = cx.new(|cx| InputState::new(window, cx));
         let install_question_input = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let load_order_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let load_order_filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter")));
         let load_order_index = cx.new(|cx| InputState::new(window, cx));
 
         let mut subs = Vec::new();
@@ -393,6 +406,8 @@ impl MainView {
         let crash_reports = vortex_core::crash::take_pending(&engine.paths.log_dir());
         let settings_ui = crate::pages::settings::SettingsUi::new(window, cx);
         let mods_ui = crate::pages::mods::ModsUi::new(window, cx);
+        let workshop = crate::pages::workshop::WorkshopUi::new(window, cx);
+        let browse = crate::pages::browse::BrowseUi::new(window, cx);
         Self {
             engine,
             page,
@@ -455,6 +470,8 @@ impl MainView {
             detail_members: Vec::new(),
             member_filter: Default::default(),
             collection_ui: Default::default(),
+            workshop,
+            browse,
             conflicts_ui: Default::default(),
             downloads_scroll: UniformListScrollHandle::new(),
             download_rows: Vec::new(),
@@ -486,6 +503,7 @@ impl MainView {
         self.sync_collection_ui();
         // Mods page: notes saved after a pause; the health check after changes.
         self.flush_mod_notes(false);
+        self.save_workshop_fields(false, cx);
         self.engine.health_check_on_change();
         let rev = self.engine.revision();
         let busy = {
@@ -501,6 +519,7 @@ impl MainView {
         if rev != self.seen_revision {
             self.seen_revision = rev;
             self.check_collection_dialogs(window, cx);
+            self.show_new_workshop_collection(window, cx);
             self.engine.check_conflicts();
             self.sync_external_changes();
             cx.notify();
@@ -753,7 +772,7 @@ impl MainView {
             .map(|d| {
                 if downloading {
                     d.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(format!("{speed_mb:.1}")))
-                        .child(div().text_size(px(7.)).text_color(p.text_subdued).child("MB/S"))
+                        .child(div().text_size(px(7.)).text_color(p.text_subdued).child(t("MB/S")))
                 } else {
                     d.child(icon("download").with_size(px(24.)))
                 }
@@ -827,7 +846,7 @@ impl MainView {
             let title = match self.page.spine() {
                 Spine::Home => crate::i18n::t("Home"),
                 Spine::Downloads => crate::i18n::t("Downloads"),
-                Spine::Game => s.game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Game".into()),
+                Spine::Game => s.game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| t("Game")),
             };
             let profile = (self.page.spine() == Spine::Game && s.game.is_some())
                 .then(|| s.game_state.active_profile().map(|p| p.name.clone()))
@@ -849,7 +868,7 @@ impl MainView {
                     // window move (WM_NCHITTEST → HTCAPTION) instead of a click.
                     .occlude()
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(if collapsed { "Open menu" } else { "Collapse menu" }).build(window, cx)
+                        gpui_kit::component::tooltip::Tooltip::new(if collapsed { t("Open menu") } else { t("Collapse menu") }).build(window, cx)
                     })
                     .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_menu(cx))),
             )
@@ -875,7 +894,7 @@ impl MainView {
                         .hover(|s| s.bg(p.surface_mid).text_color(p.text_strong))
                         .child(icon("users").with_size(px(14.)))
                         .child(div().max_w(px(240.)).truncate().child(name))
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Active profile").build(window, cx))
+                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Active profile")).build(window, cx))
                         .nav().on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(Page::Profiles, window, cx))),
                 )
             });
@@ -905,7 +924,7 @@ impl MainView {
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_moderate)
-                        .child("PREMIUM")
+                        .child(t("PREMIUM"))
                         .into_any_element()
                 } else {
                     div()
@@ -915,7 +934,7 @@ impl MainView {
                         .rounded(px(4.))
                         .bg(p.premium)
                         .text_color(p.text_strong)
-                        .child("Free account")
+                        .child(t("Free account"))
                         .into_any_element()
                 })
                 .child(
@@ -981,7 +1000,8 @@ impl MainView {
                 let running = s.installs.iter().filter(|i| i.stage.is_running()).count();
                 let profiles = s.game_state.profiles.len();
                 let plugins = s.plugins.as_ref().map(|p| p.iter().filter(|r| r.enabled).count());
-                let mut items = vec![(Page::Mods, "puzzle", "Mods", Some(mods.to_string()).filter(|_| mods > 0))];
+                let mut items =
+                    vec![(Page::Browse, "compass", "Browse", None), (Page::Mods, "puzzle", "Mods", Some(mods.to_string()).filter(|_| mods > 0))];
                 // Upstream's Plugins page exists for games with plugins.
                 if let Some(enabled) = plugins {
                     items.push((Page::Plugins, "layers", "Plugins", Some(enabled.to_string()).filter(|_| enabled > 0)));
@@ -994,10 +1014,10 @@ impl MainView {
                 if self.engine.has_load_order() {
                     items.push((Page::LoadOrder, "list-ordered", "Load Order", None));
                 }
-                items.push((Page::Collections, "library", "Collections", Some(format!("{running} installing")).filter(|_| running > 0)));
+                items.push((Page::Collections, "library", "Collections", Some(tr("{{running}} installing", &[("running", running.to_string())])).filter(|_| running > 0)));
                 items.push((Page::Profiles, "users", "Profiles", Some(profiles.to_string()).filter(|_| profiles > 1)));
                 items.push((Page::Tools, "wrench", "Tools", None));
-                let issues = s.health.active().count();
+                let issues = s.health.active_issues(&s.settings.health_check);
                 items.push((Page::HealthCheck, "heart-pulse", "Health Check", (issues > 0).then(|| issues.to_string())));
                 items
             }
@@ -1211,7 +1231,7 @@ impl MainView {
                                         }
                                     })
                                     .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new("Apply your mod changes to the game").build(window, cx)
+                                        gpui_kit::component::tooltip::Tooltip::new(t("Apply your mod changes to the game")).build(window, cx)
                                     })
                                     .nav().on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
                             )
@@ -1236,12 +1256,12 @@ impl MainView {
                                 .child(icon("play").with_size(px(22.)))
                                 .when(!collapsed, |d| d.child(crate::i18n::t(if running { "Running..." } else { "Play" })))
                                 .tooltip(move |window, cx| {
-                                    let mut lines = vec![if running { "Running...".to_string() } else { format!("Play {game_name}") }];
+                                    let mut lines = vec![if running { t("Running...") } else { tr("Play {{game}}", &[("game", game_name.to_string())]) }];
                                     if deploying {
-                                        lines.push("Waiting for mod changes to apply".into());
+                                        lines.push(t("Waiting for mod changes to apply"));
                                     }
                                     if let Some(tool) = &launcher {
-                                        lines.push(format!("Launch with {tool}"));
+                                        lines.push(tr("Launch with {{tool}}", &[("tool", tool.to_string())]));
                                     }
                                     gpui_kit::component::tooltip::Tooltip::new(lines.join("\n")).build(window, cx)
                                 })
@@ -1260,6 +1280,7 @@ impl MainView {
             Page::Dashboard => self.render_dashboard(window, cx),
             Page::Games => self.render_games(window, cx),
             Page::Settings => self.render_settings(window, cx),
+            Page::Browse => self.render_browse(window, cx),
             Page::Mods => self.render_mods(window, cx),
             Page::Plugins => self.render_plugins(window, cx),
             Page::Saves => self.render_saves(window, cx),
@@ -1305,7 +1326,7 @@ impl MainView {
                 .text_color(p.text_moderate)
                 .hover(|s| s.bg(p.surface_high).text_color(p.text_strong))
                 .child(icon(ic).with_size(px(16.)))
-                .child(label)
+                .child(t(label))
         };
         // Transparent scrim: a click anywhere else closes the menu.
         div()
@@ -1346,11 +1367,11 @@ impl MainView {
                             .border_color(p.stroke_weak)
                             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(user.name.clone()))
                             .child(div().text_size(px(12.)).text_color(p.text_subdued).child(if user.is_premium {
-                                "Premium member"
+                                t("Premium member")
                             } else if user.is_supporter {
-                                "Supporter"
+                                t("Supporter")
                             } else {
-                                "Free account"
+                                t("Free account")
                             })),
                     )
                     .child(item("account-profile", "external-link", "View profile on Nexus Mods").nav().on_click(cx.listener(
@@ -1365,7 +1386,7 @@ impl MainView {
                     )))
                     .child(item("account-logout", "log-out", "Log out").nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Err(e) = this.engine.logout() {
-                            this.engine.notify(Level::Error, format!("Could not log out: {e:#}"));
+                            this.engine.notify(Level::Error, tr("Could not log out: {{error}}", &[("error", format!("{e:#}"))]));
                         }
                         this.account_menu_open = false;
                         cx.notify();
@@ -1411,16 +1432,16 @@ impl MainView {
                     .border_color(p.stroke_weak)
                     .shadow_xl()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Log in to Nexus Mods"))
+                    .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t("Log in to Nexus Mods")))
                     .child(div().text_size(px(14.)).text_color(p.text_subdued).child(
-                        "Vortex RS logs in with your personal API key. Open the API keys page, copy the key from \"Personal API Key\" at the bottom, and paste it here. It is stored on this computer only.",
+                        t("Vortex RS logs in with your personal API key. Open the API keys page, copy the key from \"Personal API Key\" at the bottom, and paste it here. It is stored on this computer only."),
                     ))
                     .child(
                         nav::button("open-api-keys")
                             .outline()
                             .small()
                             .icon(gpui_kit::component::IconName::ExternalLink)
-                            .label("Open the API keys page")
+                            .label(t("Open the API keys page"))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(vortex_core::nexus::API_KEYS_PAGE))),
                     )
                     .child(nav::text_field(gpui_kit::component::input::Input::new(&self.api_key).mask_toggle()))
@@ -1431,14 +1452,14 @@ impl MainView {
                             .flex_row()
                             .justify_end()
                             .gap_2()
-                            .child(nav::button("login-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .child(nav::button("login-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.login_open = false;
                                 cx.notify();
                             })))
                             .child(
                                 nav::button("login-save")
                                     .primary()
-                                    .label(if busy { "Checking…" } else { "Log in" })
+                                    .label(if busy { t("Checking…") } else { t("Log in") })
                                     .loading(busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit_api_key(window, cx))),
                             ),
@@ -1484,6 +1505,9 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &ApplyChanges, _, _| this.engine.deploy()))
             .on_action(cx.listener(|this, _: &ToggleMenu, _, cx| this.toggle_menu(cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.page == Page::Browse {
+                    return this.focus_browse_search(window, cx);
+                }
                 this.go(Page::Mods, window, cx);
                 this.mod_search.update(cx, |s, cx| s.focus(window, cx));
             }))
@@ -1533,6 +1557,7 @@ impl Render for MainView {
                 }
                 this.conflicts_ui.close_all();
                 this.collection_ui.changelog = None;
+                this.close_workshop_overlays();
                 if this.collection_ui.removal.take().is_some() {
                     this.engine.cancel_collection_removal();
                 }
@@ -1610,6 +1635,7 @@ impl Render for MainView {
             // Over the override editor: its "Preview" asks which files to open.
             .when_some(question, |d, q| d.child(self.render_question(q, window, cx)))
             .children(self.render_collection_manage(cx))
+            .children(self.render_workshop_add(cx))
             .children(self.render_external_changes(cx))
             .children(self.render_categories_dialog(cx))
             .when(self.load_order_confirm.is_some(), |d| d.child(self.render_load_order_confirm(cx)))

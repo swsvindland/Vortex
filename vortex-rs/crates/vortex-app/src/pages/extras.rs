@@ -14,7 +14,7 @@ use gpui_kit::*;
 use vortex_core::engine::{Level, NoteCommand};
 
 use crate::app::MainView;
-use crate::i18n::t;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim};
 use crate::pages::settings::section;
@@ -62,7 +62,7 @@ impl MainView {
                         cx.open_with_system(dir);
                     }
                 }
-                Err(e) => self.engine.notify(Level::Error, format!("Failed to create mod report: {e:#}")),
+                Err(e) => self.engine.notify(Level::Error, tr("Failed to create mod report: {{error}}", &[("error", format!("{e:#}"))])),
             },
             NoteCommand::ShareModReport(key) => self.share_mod_report(key.clone(), cx),
             NoteCommand::SaveBackupCopy(path) => self.save_backup_copy(path.clone(), cx),
@@ -84,7 +84,7 @@ impl MainView {
                 view.extras.uploading = false;
                 match result {
                     Ok(url) => view.extras.uploaded = Some(url),
-                    Err(e) => view.engine.notify(Level::Error, format!("Failed to upload report: {e:#}")),
+                    Err(e) => view.engine.notify(Level::Error, tr("Failed to upload report: {{error}}", &[("error", format!("{e:#}"))])),
                 }
                 cx.notify();
             });
@@ -102,7 +102,7 @@ impl MainView {
             if let Ok(Ok(Some(path))) = rx.await
                 && let Err(e) = std::fs::copy(&backup, &path)
             {
-                engine.notify(Level::Error, format!("Failed to copy state backup: {e}"));
+                engine.notify(Level::Error, tr("Failed to copy state backup: {{error}}", &[("error", e.to_string())]));
             }
         })
         .detach();
@@ -323,7 +323,7 @@ impl MainView {
             .and_then(|exe| std::process::Command::new(exe).args(std::env::args().skip(1).filter(|a| !a.starts_with("nxm://"))).spawn());
         match restarted {
             Ok(_) => cx.quit(),
-            Err(e) => self.engine.notify(Level::Error, format!("Failed to restart: {e}")),
+            Err(e) => self.engine.notify(Level::Error, tr("Failed to restart: {{error}}", &[("error", e.to_string())])),
         }
     }
 }

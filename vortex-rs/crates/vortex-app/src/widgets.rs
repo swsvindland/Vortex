@@ -101,7 +101,7 @@ pub fn status_chip(enabled: bool) -> Div {
         .text_size(px(12.))
         .text_color(p.text_strong)
         .child(icon(ic).with_size(px(14.)))
-        .child(label)
+        .child(crate::i18n::t(label))
 }
 
 /// A Vortex "weak" icon button: transparent, hover tint.

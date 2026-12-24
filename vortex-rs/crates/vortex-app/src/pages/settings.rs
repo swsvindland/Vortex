@@ -21,6 +21,7 @@ use vortex_core::storage::{self, Validation};
 use vortex_core::storage_ops::StateProblem;
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
@@ -195,12 +196,12 @@ impl MainView {
 
         let account = section("Nexus Mods account", "Vortex RS uses a personal API key. It is stored on this computer only.").map(|d| match &user {
             Some(u) => d
-                .child(label_value("Logged in as", format!("{} ({})", u.name, if u.is_premium { "Premium" } else { "free account" })))
+                .child(label_value(t("Logged in as"), format!("{} ({})", u.name, if u.is_premium { t("Premium") } else { t("free account") })))
                 .child(
                     nav::button("logout")
                         .small()
                         .outline()
-                        .label("Log out")
+                        .label(t("Log out"))
                         .w(px(120.))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             let _ = this.engine.logout();
@@ -217,7 +218,7 @@ impl MainView {
                         .child(
                             nav::button("settings-login")
                                 .primary()
-                                .label("Log in")
+                                .label(t("Log in"))
                                 .loading(logging_in)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit_api_key(window, cx))),
                         )
@@ -225,7 +226,7 @@ impl MainView {
                             nav::button("settings-keys")
                                 .ghost()
                                 .icon(IconName::ExternalLink)
-                                .label("Get your API key")
+                                .label(t("Get your API key"))
                                 .on_click(|_, _, cx| cx.open_url(vortex_core::nexus::API_KEYS_PAGE)),
                         ),
                 )
@@ -236,7 +237,7 @@ impl MainView {
         let automation = section("Automation", "What happens after a mod is installed.")
             .child(
                 nav::control(Switch::new("auto-enable")
-                    .label("Enable Mods when installed (in current profile)")
+                    .label(t("Enable Mods when installed (in current profile)"))
                     .checked(settings.auto_enable)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         let v = *checked;
@@ -246,7 +247,7 @@ impl MainView {
             )
             .child(
                 nav::control(Switch::new("auto-deploy")
-                    .label("Deploy Mods when Enabled")
+                    .label(t("Deploy Mods when Enabled"))
                     .checked(settings.auto_deploy)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         let v = *checked;
@@ -255,7 +256,7 @@ impl MainView {
                     }))),
             )
             .child(hint(
-                "Deploys a mod as soon as it is installed and enabled. Turning mods on or off in the mod list waits for Apply either way.",
+                t("Deploys a mod as soon as it is installed and enabled. Turning mods on or off in the mod list waits for Apply either way."),
             ));
 
         // Upstream's plugin settings ("Sort automatically").
@@ -265,7 +266,7 @@ impl MainView {
         )
         .child(
             nav::control(Switch::new("loot-autosort")
-                .label("Sort plugins automatically after each deployment")
+                .label(t("Sort plugins automatically after each deployment"))
                 .checked(settings.plugins_auto_sort)
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     let v = *checked;
@@ -276,7 +277,7 @@ impl MainView {
         // Upstream `gamebryo_plugin_management/views/Settings.tsx`.
         .child(
             nav::control(Switch::new("plugins-auto-enable")
-                .label("Enable externally added plugins automatically")
+                .label(t("Enable externally added plugins automatically"))
                 .checked(settings.plugins_auto_enable)
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     let v = *checked;
@@ -285,29 +286,29 @@ impl MainView {
                 }))),
         )
         .child(div().text_size(px(12.)).text_color(p.text_subdued).child(
-            "If checked, plugins you add to the game directory outside Vortex RS \
-             (e.g. when you create one with the Creation Kit) will be enabled automatically.",
+            t("If checked, plugins you add to the game directory outside Vortex RS \
+             (e.g. when you create one with the Creation Kit) will be enabled automatically."),
         ));
 
         let links = section(
             "Mod manager links",
             "The website's \"Vortex\" and \"Mod manager download\" buttons open nxm:// links. Point them at Vortex RS to send downloads and collections here. This replaces Vortex as the handler; Vortex can take them back from its own settings.",
         )
-        .child(label_value("Opens with", handler.clone().unwrap_or_else(|| "Nothing registered".into())))
+        .child(label_value(t("Opens with"), handler.clone().unwrap_or_else(|| t("Nothing registered"))))
         .child(
             div().flex().flex_row().gap_2().child(
                 nav::button("register-nxm")
                     .small()
                     .map(|b| if handler_ours { b.outline() } else { b.primary() })
-                    .label(if handler_ours { "Vortex RS handles nxm links" } else { "Handle nxm links with Vortex RS" })
+                    .label(if handler_ours { t("Vortex RS handles nxm links") } else { t("Handle nxm links with Vortex RS") })
                     .disabled(handler_ours)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         let registered = crate::nxm_handler::register(cx);
                         let engine = this.engine.clone();
                         cx.spawn(async move |this, cx| {
                             match registered.await {
-                                Ok(()) => engine.notify(Level::Success, "Vortex RS now opens nxm:// links"),
-                                Err(e) => engine.notify(Level::Error, format!("Could not register the link handler: {e:#}")),
+                                Ok(()) => engine.notify(Level::Success, t("Vortex RS now opens nxm:// links")),
+                                Err(e) => engine.notify(Level::Error, tr("Could not register the link handler: {{error}}", &[("error", format!("{e:#}"))])),
                             }
                             let _ = this.update(cx, |_, cx| cx.notify());
                         })
@@ -322,21 +323,21 @@ impl MainView {
                 .flex()
                 .flex_row()
                 .gap_2()
-                .child(nav::button("menu-entry").small().outline().label("Add to the application menu").on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                .child(nav::button("menu-entry").small().outline().label(t("Add to the application menu")).on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                     match crate::desktop::install() {
-                        Ok(_) => this.engine.notify(Level::Success, "Vortex RS is in the application menu"),
-                        Err(e) => this.engine.notify(Level::Error, format!("Could not add it to the application menu: {e:#}")),
+                        Ok(_) => this.engine.notify(Level::Success, t("Vortex RS is in the application menu")),
+                        Err(e) => this.engine.notify(Level::Error, tr("Could not add it to the application menu: {{error}}", &[("error", format!("{e:#}"))])),
                     }
                 })))
                 .child(
                     nav::button("add-to-steam")
                         .small()
                         .outline()
-                        .label("Add to Steam")
-                        .tooltip("Shows Vortex RS in your Steam library, so it opens in Gaming Mode too")
+                        .label(t("Add to Steam"))
+                        .tooltip(t("Shows Vortex RS in your Steam library, so it opens in Gaming Mode too"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, _| match crate::desktop::add_to_steam() {
-                            Ok(()) => this.engine.notify(Level::Success, "Steam was asked to add Vortex RS to its library"),
-                            Err(e) => this.engine.notify(Level::Error, format!("Could not add it to Steam: {e:#}")),
+                            Ok(()) => this.engine.notify(Level::Success, t("Steam was asked to add Vortex RS to its library")),
+                            Err(e) => this.engine.notify(Level::Error, tr("Could not add it to Steam: {{error}}", &[("error", format!("{e:#}"))])),
                         })),
                 ),
         );
@@ -359,13 +360,13 @@ impl MainView {
                     ("Menu", "Options of the highlighted item"),
                 ]
                 .into_iter()
-                .map(|(k, v)| div().flex().flex_row().gap_3().child(div().w(px(200.)).text_color(p.text_strong).child(crate::app::shortcut(k))).child(v)),
+                .map(|(k, v)| div().flex().flex_row().gap_3().child(div().w(px(200.)).text_color(p.text_strong).child(crate::app::shortcut(k))).child(t(v))),
             ),
         );
 
         let about = section("About", "Vortex RS is a Rust port of Vortex (GPL-3.0). Not affiliated with Nexus Mods.")
-            .child(label_value("Version", env!("CARGO_PKG_VERSION")))
-            .child(label_value("Ported from upstream", include_str!("../../../../UPSTREAM_BASE").trim().chars().take(12).collect::<String>()))
+            .child(label_value(t("Version"), env!("CARGO_PKG_VERSION")))
+            .child(label_value(t("Ported from upstream"), include_str!("../../../../UPSTREAM_BASE").trim().chars().take(12).collect::<String>()))
             .child(self.render_about_buttons(cx));
 
         // Updates and Support live in `updates.rs` and `support.rs`.
@@ -406,7 +407,7 @@ impl MainView {
         )
         .child(
             nav::control(Switch::new("v2077-fallback-install-anyways")
-                .label("Don't prompt when reaching the fallback installer")
+                .label(t("Don't prompt when reaching the fallback installer"))
                 .checked(settings.installer_flags.get(fallback_key).copied().unwrap_or(false))
                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                     let v = *checked;
@@ -445,13 +446,13 @@ impl MainView {
                 .flex_row()
                 .gap_2()
                 .child(div().flex_1().max_w(px(560.)).child(nav::text_field(Input::new(&self.settings_ui.downloads_input))))
-                .child(nav::button("downloads-browse").outline().label("Browse...").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                .child(nav::button("downloads-browse").outline().label(t("Browse...")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.browse_into(false, window, cx);
                 })))
                 .child(
                     nav::button("downloads-apply")
                         .primary()
-                        .label("Apply")
+                        .label(t("Apply"))
                         .disabled(!changed || validation.is_error())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.change_download_folder(typed_or_default.clone());
@@ -459,7 +460,7 @@ impl MainView {
                         })),
                 ),
         )
-        .child(label_value("Folder", resolved.display().to_string()))
+        .child(label_value(t("Folder"), resolved.display().to_string()))
         .when_some(validation_line(&validation), |d, l| d.child(l));
 
         let n = settings.max_parallel_downloads;
@@ -473,7 +474,7 @@ impl MainView {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(200.)).text_size(px(12.)).child("Parallel downloads"))
+                .child(div().w(px(200.)).text_size(px(12.)).child(t("Parallel downloads")))
                 .child(nav::icon_button("dl-minus", 24.).small().outline().icon(IconName::Minus).disabled(n <= 1).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let _ = this.engine.update_settings(|s| s.max_parallel_downloads = n.saturating_sub(1).max(1));
                     cx.notify();
@@ -483,13 +484,13 @@ impl MainView {
                     let _ = this.engine.update_settings(|s| s.max_parallel_downloads = (n + 1).min(16));
                     cx.notify();
                 })))
-                .child(div().text_size(px(11.)).text_color(p.text_subdued).child("Lowering it takes effect after a restart.")),
+                .child(div().text_size(px(11.)).text_color(p.text_subdued).child(t("Lowering it takes effect after a restart."))),
         );
 
         let reuse = section("Vortex downloads", "Archives Vortex already downloaded are used instead of downloading them again.")
             .child(
                 nav::control(Switch::new("reuse-vortex")
-                    .label("Reuse archives already in Vortex's download folder (read-only, matched by MD5)")
+                    .label(t("Reuse archives already in Vortex's download folder (read-only, matched by MD5)"))
                     .checked(settings.reuse_vortex_downloads)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         let v = *checked;
@@ -498,8 +499,8 @@ impl MainView {
                     }))),
             )
             .child(label_value(
-                "Vortex downloads",
-                settings.vortex_downloads_root().map(|p| p.display().to_string()).unwrap_or_else(|| "Not found".into()),
+                t("Vortex downloads"),
+                settings.vortex_downloads_root().map(|p| p.display().to_string()).unwrap_or_else(|| t("Not found")),
             ));
 
         page_body("settings-body").child(folder).child(threads).child(reuse)
@@ -515,7 +516,7 @@ impl MainView {
         };
         let paths = self.engine.paths.clone();
         let Some(game) = game else {
-            return page_body("settings-body").child(hint("Pick a game on the Games page first: these settings are per game."));
+            return page_body("settings-body").child(hint(t("Pick a game on the Games page first: these settings are per game.")));
         };
         let id = game.id().to_string();
         let current = settings.staging_folders.get(&id).cloned().unwrap_or_else(storage::default_staging_pattern);
@@ -543,11 +544,11 @@ impl MainView {
                 .flex_row()
                 .gap_2()
                 .child(div().flex_1().max_w(px(560.)).child(nav::text_field(Input::new(&self.settings_ui.staging_input))))
-                .child(nav::button("staging-browse").outline().label("Browse...").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                .child(nav::button("staging-browse").outline().label(t("Browse...")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.browse_into(true, window, cx);
                 })))
                 .when_some(suggestion, |d, s| {
-                    d.child(nav::button("staging-suggest").outline().label("Suggest Path").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    d.child(nav::button("staging-suggest").outline().label(t("Suggest Path")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         let v = s.clone();
                         this.settings_ui.staging_input.update(cx, |st, cx| st.set_value(v, window, cx));
                         cx.notify();
@@ -556,7 +557,7 @@ impl MainView {
                 .child(
                     nav::button("staging-apply")
                         .primary()
-                        .label("Apply")
+                        .label(t("Apply"))
                         .disabled(!changed || validation.is_error() || deploying)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if this.engine.paths.staging(&id).is_dir() {
@@ -568,11 +569,11 @@ impl MainView {
                         })),
                 ),
         )
-        .child(label_value("Folder", resolved.display().to_string()))
+        .child(label_value(t("Folder"), resolved.display().to_string()))
         .when_some(validation_line(&validation), |d, l| d.child(l))
         .child(
             nav::control(Switch::new("suggest-staging")
-                .label("Automatically use suggested path for staging folder")
+                .label(t("Automatically use suggested path for staging folder"))
                 .checked(settings.suggest_staging_path)
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     let v = *checked;
@@ -580,16 +581,16 @@ impl MainView {
                     cx.notify();
                 }))),
         )
-        .child(hint("Games managed for the first time get a staging folder on their own drive, so hard links work."));
+        .child(hint(t("Games managed for the first time get a staging folder on their own drive, so hard links work.")));
 
         // Deployment method (upstream Settings → Mods → Deployment Method).
         let configured = settings.deploy_methods.get(game.id()).and_then(|m| DeployMethod::from_id(m));
         let choice = self.settings_ui.method_choice.or(configured);
         let mut list = div().flex().flex_col().gap_3();
         if methods.is_empty() {
-            list = list.child(hint(if game_dir.is_some() { "Checking which methods work here…" } else { "The game was not found: set its folder on the Games page." }));
+            list = list.child(hint(if game_dir.is_some() { t("Checking which methods work here…") } else { t("The game was not found: set its folder on the Games page.") }));
         } else if configured.is_none() {
-            list = list.child(hint("None chosen yet: the next deployment uses the first one that works here, and keeps it."));
+            list = list.child(hint(t("None chosen yet: the next deployment uses the first one that works here, and keeps it.")));
         }
         for v in &methods {
             let m = v.method;
@@ -601,7 +602,7 @@ impl MainView {
                     .gap_1()
                     .child(
                         nav::control(Radio::new(SharedString::from(format!("method-{}", m.id())))
-                            .label(format!("{}{}", m.name(), if configured == Some(m) { " (active)" } else { "" }))
+                            .label(if configured == Some(m) { tr("{{method}} (active)", &[("method", t(m.name()))]) } else { t(m.name()) })
                             .checked(choice == Some(m))
                             .disabled(!usable)
                             .on_click(cx.listener(move |this, _: &bool, _, cx| {
@@ -616,7 +617,7 @@ impl MainView {
                                 .pl_6()
                                 .text_size(px(12.))
                                 .text_color(p.warning)
-                                .child(format!("Not available: {}", prob.description)),
+                                .child(tr("Not available: {{description}}", &[("description", prob.description.to_string())])),
                         )
                         .when_some(prob.solution, |d, s| d.child(div().pl_6().child(hint(s))))
                     }),
@@ -636,7 +637,7 @@ impl MainView {
                 .child(
                     nav::button("method-apply")
                         .primary()
-                        .label("Apply")
+                        .label(t("Apply"))
                         .disabled(pending.is_none() || deploying)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(m) = pending {
@@ -650,7 +651,7 @@ impl MainView {
                             cx.notify();
                         })),
                 )
-                .child(nav::button("method-recheck").ghost().label("Check again").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(nav::button("method-recheck").ghost().label(t("Check again")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.engine.refresh_deploy_methods();
                     cx.notify();
                 }))),
@@ -675,11 +676,11 @@ impl MainView {
         let list = div().flex().flex_col().gap_1().children(backups.iter().map(|b| {
             label_value(
                 match b.kind {
-                    BackupKind::Startup => "Last startup",
-                    BackupKind::Hourly => "Hourly",
-                    BackupKind::Manual => "Manual",
+                    BackupKind::Startup => t("Last startup"),
+                    BackupKind::Hourly => t("Hourly"),
+                    BackupKind::Manual => t("Manual"),
                 },
-                format!("{} ({}), {} games", local_time(b.created), crate::fmt::ago(b.created), b.games.len()),
+                tr("{{time}} ({{ago}}), {{count}} game", &[("time", local_time(b.created)), ("ago", crate::fmt::ago(b.created)), ("count", b.games.len().to_string())]),
             )
         }));
         let caution = div()
@@ -690,26 +691,26 @@ impl MainView {
             .rounded(px(8.))
             .border_1()
             .border_color(p.danger)
-            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.danger).child("Caution"))
-            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child("Database backup"))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.danger).child(t("Caution")))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(t("Database backup")))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap_2()
-                    .child(nav::button("backup-restore").outline().label("Restore...").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("backup-restore").outline().label(t("Restore...")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_restore(cx);
                     })))
-                    .child(nav::button("backup-create").outline().label("Create Backup").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("backup-create").outline().label(t("Create Backup")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.engine.create_backup(BackupKind::Manual);
                         cx.notify();
                     }))),
             )
             .child(hint(
-                "Vortex RS keeps its settings and each game's mod list, profiles and collections in its data folder, and backs them up when it starts, every hour, and when you click Create Backup. Restoring one puts those back as they were then. It does not restore or delete mod files on disk, or undo deployments: deploy afterwards. Your staging folders, download folder and deployment methods stay as they are now.",
+                t("Vortex RS keeps its settings and each game's mod list, profiles and collections in its data folder, and backs them up when it starts, every hour, and when you click Create Backup. Restoring one puts those back as they were then. It does not restore or delete mod files on disk, or undo deployments: deploy afterwards. Your staging folders, download folder and deployment methods stay as they are now."),
             ))
             .child(list)
-            .when(backups.is_empty(), |d| d.child(hint("No backups yet.")));
+            .when(backups.is_empty(), |d| d.child(hint(t("No backups yet."))));
 
         let mut body = page_body("settings-body").child(caution);
         // Oblivion, Fallout 3 and New Vegas: BSA redirection (`bethesda_checks.rs`).
@@ -731,36 +732,36 @@ impl MainView {
             .gap_3()
             .children(problems.iter().map(|x| {
                 let what = match x {
-                    StateProblem::Settings(_) => "The settings".to_string(),
-                    StateProblem::Game { game, .. } => format!("The mod list of {}", vortex_core::games::by_id(game).map(|g| g.name().to_string()).unwrap_or(game.clone())),
+                    StateProblem::Settings(_) => t("The settings"),
+                    StateProblem::Game { game, .. } => tr("The mod list of {{game}}", &[("game", (vortex_core::games::by_id(game).map(|g| g.name().to_string()).unwrap_or(game.clone())).to_string())]),
                 };
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_size(px(13.)).text_color(p.text_strong).child(format!("{what} could not be read.")))
+                    .child(div().text_size(px(13.)).text_color(p.text_strong).child(tr("{{what}} could not be read.", &[("what", what.to_string())])))
                     .child(div().text_size(px(12.)).text_color(p.text_subdued).child(x.error().to_string()))
             }))
             .child(hint(
-                "Until this is fixed Vortex RS won't deploy or purge: with the list missing, that would remove every deployed file. The unreadable file was kept next to the original with the extension .corrupt.",
+                t("Until this is fixed Vortex RS won't deploy or purge: with the list missing, that would remove every deployed file. The unreadable file was kept next to the original with the extension .corrupt."),
             ))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap_2()
-                    .child(nav::button("problem-restore").primary().label("Restore a backup...").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("problem-restore").primary().label(t("Restore a backup...")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_restore(cx);
                     })))
                     .when(game_problem, |d| {
-                        d.child(nav::button("problem-rebuild").outline().label("Rebuild from staging folder").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        d.child(nav::button("problem-rebuild").outline().label(t("Rebuild from staging folder")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.engine.rebuild_game_state();
                             this.settings_ui.problems_dismissed = true;
                             cx.notify();
                         })))
                     })
                     .when(settings_problem, |d| {
-                        d.child(nav::button("problem-defaults").outline().label("Continue with default settings").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        d.child(nav::button("problem-defaults").outline().label(t("Continue with default settings")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.engine.continue_with_default_settings();
                             cx.notify();
                         })))
@@ -778,7 +779,7 @@ impl MainView {
 
     /// Browse for the staging folder (`staging`) or the download folder.
     fn browse_into(&mut self, staging: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use this folder".into()) }, cx);
+        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Use this folder").into()) }, cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut picked))) = rx.await
                 && let Some(dir) = picked.pop()
@@ -794,7 +795,7 @@ impl MainView {
     }
 
     fn pick_backup_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Restore".into()) }, cx);
+        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(t("Restore").into()) }, cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut picked))) = rx.await
                 && let Some(file) = picked.pop()
@@ -803,7 +804,7 @@ impl MainView {
                     let when = std::fs::metadata(&file)
                         .and_then(|m| m.modified())
                         .map(|t| local_time(chrono::DateTime::<chrono::Utc>::from(t)))
-                        .unwrap_or_else(|_| "an unknown time".into());
+                        .unwrap_or_else(|_| t("an unknown time"));
                     view.settings_ui.confirm_restore = Some((file, when));
                     cx.notify();
                 });
@@ -823,28 +824,28 @@ impl MainView {
             let s = self.engine.snapshot();
             (s.transfer.clone(), s.state_problems.clone())
         };
-        if let Some(t) = transfer {
+        if let Some(moving) = transfer {
             return Some(
-                modal(&t.title)
-                    .child(progress_bar(t.fraction, p.primary))
-                    .child(hint(format!("{:.0}%{}", t.fraction * 100.0, t.file.map(|f| format!(" · {f}")).unwrap_or_default())))
-                    .child(hint("Please wait: mods can't be changed until this is done."))
+                modal(&moving.title)
+                    .child(progress_bar(moving.fraction, p.primary))
+                    .child(hint(format!("{:.0}%{}", moving.fraction * 100.0, moving.file.map(|f| format!(" · {f}")).unwrap_or_default())))
+                    .child(hint(t("Please wait: mods can't be changed until this is done.")))
                     .into_any_element(),
             );
         }
         if let Some((path, when)) = self.settings_ui.confirm_restore.clone() {
             return Some(
                 modal("Confirm")
-                    .child(body_text(format!("This will reset Vortex RS settings and persistent data to a state from {when}.")))
-                    .child(body_text("Are you sure you want to proceed? Note that this option is not meant to be used lightly or in a haphazard attempt to fix an issue."))
-                    .child(body_text("This will not:\n • Restore or delete mods/files on disk\n • Undo deployments"))
-                    .child(body_text("Your mod staging folders, download folder and deployment methods stay as they are now. The files it replaces are kept in the backup folder (before_restore)."))
+                    .child(body_text(tr("This will reset Vortex RS settings and persistent data to a state from {{time}}.", &[("time", when.to_string())])))
+                    .child(body_text(t("Are you sure you want to proceed? Note that this option is not meant to be used lightly or in a haphazard attempt to fix an issue.")))
+                    .child(body_text(t("This will not:\n • Restore or delete mods/files on disk\n • Undo deployments")))
+                    .child(body_text(t("Your mod staging folders, download folder and deployment methods stay as they are now. The files it replaces are kept in the backup folder (before_restore).")))
                     .child(buttons(
-                        nav::button("restore-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        nav::button("restore-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.settings_ui.confirm_restore = None;
                             cx.notify();
                         })),
-                        nav::button("restore-confirm").danger().label("Confirm").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        nav::button("restore-confirm").danger().label(t("Confirm")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.restore_backup(path.clone());
                             this.settings_ui.confirm_restore = None;
                             cx.notify();
@@ -869,7 +870,7 @@ impl MainView {
                         }))),
                 );
             }
-            let from_file = nav::button("backup-from-file").ghost().label("From file (DANGEROUS!)...").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            let from_file = nav::button("backup-from-file").ghost().label(t("From file (DANGEROUS!)...")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.settings_ui.restore_choices = None;
                 this.pick_backup_file(window, cx);
                 cx.notify();
@@ -878,15 +879,15 @@ impl MainView {
             let picked = backups.iter().find(|b| Some(&b.path) == selected.as_ref()).map(|b| local_time(b.created));
             return Some(
                 modal("Select backup")
-                    .child(body_text(if backups.is_empty() { "Found no backup to restore" } else { "Please select the backup to restore" }))
+                    .child(body_text(if backups.is_empty() { t("Found no backup to restore") } else { t("Please select the backup to restore") }))
                     .child(choices)
                     .child(div().flex().flex_row().child(from_file))
                     .child(buttons(
-                        nav::button("restore-close").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        nav::button("restore-close").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.settings_ui.restore_choices = None;
                             cx.notify();
                         })),
-                        nav::button("restore-next").primary().label("Restore").disabled(pick.is_none()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        nav::button("restore-next").primary().label(t("Restore")).disabled(pick.is_none()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let (Some(path), Some(when)) = (pick.clone(), picked.clone()) {
                                 this.settings_ui.confirm_restore = Some((path, when));
                             }
@@ -900,14 +901,14 @@ impl MainView {
         if self.settings_ui.confirm_move {
             return Some(
                 modal("Move Deployment")
-                    .child(body_text("You're about to enable \"Move Deployment\".\nPlease note that move deployment is slightly slower, uses more disk space and is less robust regarding changes from external applications than \"Hardlink Deployment\".\nThere are no advantages compared to hardlink deployment except that it also works on exFAT/FAT32 formatted drives.\nSo please only use this if hardlink really is no option."))
+                    .child(body_text(t("You're about to enable \"Move Deployment\".\nPlease note that move deployment is slightly slower, uses more disk space and is less robust regarding changes from external applications than \"Hardlink Deployment\".\nThere are no advantages compared to hardlink deployment except that it also works on exFAT/FAT32 formatted drives.\nSo please only use this if hardlink really is no option.")))
                     .child(buttons(
-                        nav::button("move-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        nav::button("move-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.settings_ui.confirm_move = false;
                             this.settings_ui.method_choice = None;
                             cx.notify();
                         })),
-                        nav::button("move-continue").primary().label("Continue").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        nav::button("move-continue").primary().label(t("Continue")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.settings_ui.confirm_move = false;
                             this.settings_ui.method_choice = None;
                             this.engine.set_deploy_method(DeployMethod::Move);
@@ -921,16 +922,13 @@ impl MainView {
             let old = self.engine.game().map(|g| self.engine.paths.staging(g.id())).unwrap_or_default();
             return Some(
                 modal("Missing staging folder")
-                    .child(body_text(format!(
-                        "Vortex RS is unable to find your current mods staging folder:\n{}\n\nThis can happen when the folder was removed or renamed, or when the drive it is on is not connected. If it is on a drive that is not connected, cancel, connect it and try again.\n\nReinitialize starts a new, empty staging folder at the new place. Your mods there are lost to Vortex RS; files already deployed stay where they are.",
-                        old.display()
-                    )))
+                    .child(body_text(tr("Vortex RS is unable to find your current mods staging folder:\n{{path}}\n\nThis can happen when the folder was removed or renamed, or when the drive it is on is not connected. If it is on a drive that is not connected, cancel, connect it and try again.\n\nReinitialize starts a new, empty staging folder at the new place. Your mods there are lost to Vortex RS; files already deployed stay where they are.", &[("path", old.display().to_string())])))
                     .child(buttons(
-                        nav::button("missing-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        nav::button("missing-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.settings_ui.missing_staging = None;
                             cx.notify();
                         })),
-                        nav::button("missing-reinit").danger().label("Reinitialize").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        nav::button("missing-reinit").danger().label(t("Reinitialize")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.engine.change_staging_folder(pattern.clone(), true);
                             this.settings_ui.missing_staging = None;
                             cx.notify();
@@ -943,7 +941,7 @@ impl MainView {
             return Some(
                 modal("Data corrupted")
                     .child(self.problems_panel(&problems, cx))
-                    .child(div().flex().flex_row().child(div().flex_1()).child(nav::button("problems-later").ghost().label("Later").on_click(cx.listener(
+                    .child(div().flex().flex_row().child(div().flex_1()).child(nav::button("problems-later").ghost().label(t("Later")).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.settings_ui.problems_dismissed = true;
                             cx.notify();
@@ -970,7 +968,7 @@ fn modal(title: &str) -> Div {
         .border_1()
         .border_color(p.stroke_weak)
         .shadow_xl()
-        .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(title.to_string()))
+        .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t(title)))
 }
 
 fn body_text(text: impl Into<SharedString>) -> Div {
@@ -1005,7 +1003,7 @@ fn folder_row(label: &'static str, path: std::path::PathBuf, cx: &mut Context<Ma
         .items_center()
         .gap_3()
         .text_size(px(12.))
-        .child(div().w(px(120.)).text_color(p.text_subdued).child(label))
+        .child(div().w(px(120.)).text_color(p.text_subdued).child(t(label)))
         .child(div().flex_1().min_w_0().truncate().child(path.display().to_string()))
         .child(
             nav::icon_button(SharedString::from(format!("open-{label}")), 20.)

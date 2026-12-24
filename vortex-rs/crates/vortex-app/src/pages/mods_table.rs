@@ -11,6 +11,8 @@ use vortex_core::mod_meta::{self, TableSettings};
 use vortex_core::nexus::updates::{UpdateState, update_state};
 use vortex_core::state::{CollectionEntry, ModEntry};
 
+use crate::i18n::t;
+
 /// The quick filters beside the search box.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ModFilter {
@@ -86,24 +88,24 @@ const fn def(col: Col, id: &'static str, name: &'static str, width: f32, default
 /// Upstream's columns in upstream's order (`position`), with upstream's
 /// names and which are shown at first.
 pub const COLUMNS: [ColumnDef; 18] = [
-    ColumnDef { col: Col::Status, id: "enabled", name: "Status", width: 104., default_on: true, can_hide: false, groupable: true },
+    ColumnDef { col: Col::Status, id: "enabled", name: "modsTable::columns::status", width: 104., default_on: true, can_hide: false, groupable: true },
     ColumnDef { col: Col::Name, id: "name", name: "Mod Name", width: 240., default_on: true, can_hide: false, groupable: false },
-    def(Col::Version, "version", "Version", 110., true, true),
-    def(Col::Author, "author", "Author", 140., false, true),
-    def(Col::Archive, "fileName", "Archive Name", 200., false, false),
-    def(Col::Size, "modSize", "Mod Size", 90., false, false),
-    def(Col::Category, "category", "Category", 160., true, true),
-    def(Col::ModType, "modType", "Mod Type", 120., false, true),
-    def(Col::Source, "modSource", "Source", 110., false, true),
+    def(Col::Version, "version", "modsTable::columns::version", 110., true, true),
+    def(Col::Author, "author", "modsTable::columns::author", 140., false, true),
+    def(Col::Archive, "fileName", "modsTable::columns::archiveName", 200., false, false),
+    def(Col::Size, "modSize", "modsTable::columns::modSize", 90., false, false),
+    def(Col::Category, "category", "modsTable::columns::category", 160., true, true),
+    def(Col::ModType, "modType", "modsTable::columns::modType", 120., false, true),
+    def(Col::Source, "modSource", "modsTable::columns::source", 110., false, true),
     def(Col::Endorsed, "endorsed", "Endorsed", 120., true, true),
     def(Col::Tracked, "tracked", "Tracking", 80., false, true),
-    def(Col::Collection, "collection", "Collection", 160., false, true),
+    def(Col::Collection, "collection", "modsTable::columns::collection", 160., false, true),
     def(Col::Content, "content", "Content", 130., false, false),
     def(Col::Dependencies, "dependencies", "Dependencies", 96., true, false),
     def(Col::Highlight, "modHighlight", "Highlight", 80., false, false),
-    def(Col::Installed, "installTime", "Installation Time", 120., false, false),
-    def(Col::Enabled, "enabledTime", "Enabled Time", 120., false, false),
-    def(Col::Downloaded, "downloadTime", "Downloaded Time", 120., false, false),
+    def(Col::Installed, "installTime", "modsTable::columns::installTime", 120., false, false),
+    def(Col::Enabled, "enabledTime", "modsTable::columns::enabledTime", 120., false, false),
+    def(Col::Downloaded, "downloadTime", "modsTable::columns::downloadTime", 120., false, false),
 ];
 
 pub const MIN_WIDTH: f32 = 48.;
@@ -198,12 +200,13 @@ pub fn mod_type_name(m: &ModEntry) -> &str {
 /// The text a column sorts, groups and searches by.
 pub fn text_of(col: Col, m: &ModEntry, cx: &Ctx) -> String {
     match col {
-        Col::Status => if m.enabled { "Enabled" } else { "Disabled" }.into(),
+        Col::Status => if m.enabled { t("Enabled") } else { t("Disabled") },
         Col::Name => mod_meta::display_name(m).to_string(),
         Col::Version => m.version.clone().unwrap_or_default(),
         Col::Author => mod_meta::authors(m),
         Col::Archive => m.archive_name.clone().unwrap_or_default(),
         Col::Category => cx.category_name(m),
+        Col::ModType if m.mod_type.is_empty() => t(mod_type_name(m)),
         Col::ModType => mod_type_name(m).to_string(),
         Col::Source => mod_meta::source_name(m).to_string(),
         Col::Endorsed => mod_meta::endorsed(m).unwrap_or("").to_string(),
@@ -219,8 +222,8 @@ pub fn text_of(col: Col, m: &ModEntry, cx: &Ctx) -> String {
             format!("{} {}", get("color"), get("icon"))
         }
         Col::Tracked => match cx.tracked(m) {
-            Some(true) => "Tracked".into(),
-            Some(false) => "Not tracked".into(),
+            Some(true) => t("Tracked"),
+            Some(false) => t("Not tracked"),
             None => String::new(),
         },
         Col::Size | Col::Dependencies | Col::Installed | Col::Enabled | Col::Downloaded => String::new(),
@@ -289,20 +292,20 @@ fn natural_cmp_lower(a: &str, b: &str) -> Ordering {
 pub fn group_of(col: Col, m: &ModEntry, cx: &Ctx) -> (String, String) {
     let text = match col {
         Col::Version => match update_state(m) {
-            UpdateState::Current => "Up-to-date".to_string(),
-            _ => "Update available".to_string(),
+            UpdateState::Current => t("modsTable::groups::upToDate"),
+            _ => t("modsTable::groups::updateAvailable"),
         },
         Col::Category => {
             let name = cx.category_name(m);
             if name.is_empty() {
-                return (String::new(), "<No category>".into());
+                return (String::new(), t("modsTable::groups::noCategory"));
             }
             name
         }
         Col::Endorsed if mod_meta::endorsed(m).is_none() => "N/A".into(),
         _ => text_of(col, m, cx),
     };
-    if text.is_empty() { (String::new(), "<Unspecified>".into()) } else { (text.clone(), text) }
+    if text.is_empty() { (String::new(), t("<Unspecified>")) } else { (text.clone(), text) }
 }
 
 /// One line of the table.
@@ -539,7 +542,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(headers, [("Armour".into(), 2), ("Swords".into(), 2), ("Weapons".into(), 2), ("<No category>".into(), 2)]);
+        assert_eq!(headers, [("Armour".into(), 2), ("Swords".into(), 2), ("Weapons".into(), 2), ("No category".into(), 2)]);
         t.collapsed_groups.insert(collapsed_key(Col::Category, "Armour"));
         let rows = build_rows(&s, &t, "", ModFilter::All);
         assert_eq!(rows.mods.len(), 6);

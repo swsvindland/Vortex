@@ -150,7 +150,7 @@ impl MainView {
         };
         let gpui_kit_version = LIBRARIES.iter().find(|l| l.name == "gpui-kit").map(|l| l.version.clone()).unwrap_or_default();
         let fact = |label: &str, value: String| {
-            div().flex().flex_row().gap_2().text_size(px(13.)).child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text_strong).child(label.to_string())).child(div().text_color(p.text_moderate).child(value))
+            div().flex().flex_row().gap_2().text_size(px(13.)).child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text_strong).child(t(label))).child(div().text_color(p.text_moderate).child(value))
         };
         let heading = div()
             .flex()
@@ -166,7 +166,7 @@ impl MainView {
                     .child(div().text_size(px(20.)).font_weight(FontWeight::MEDIUM).text_color(p.text_strong).child(title))
                     .child(div().text_size(px(13.)).text_color(p.text_moderate).child(t("A Rust port of Vortex")))
                     // Upstream's line, for the Vortex this is ported from.
-                    .child(div().text_size(px(13.)).text_color(p.text_moderate).child("©2026 Black Tree Gaming Ltd."))
+                    .child(div().text_size(px(13.)).text_color(p.text_moderate).child(t("©2026 Black Tree Gaming Ltd.")))
                     .child(
                         div()
                             .flex()
@@ -181,7 +181,7 @@ impl MainView {
                                     .text_color(p.primary)
                                     .cursor_pointer()
                                     .hover(|s| s.underline())
-                                    .child("GPL-3")
+                                    .child(t("GPL-3"))
                                     .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if let Some(a) = this.extras.about.as_mut() {
                                             a.own_license = !a.own_license;

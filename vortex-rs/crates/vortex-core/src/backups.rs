@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::fsops::{read_json, write_json_atomic};
+use crate::fsops::{read_json, write_json_atomic, write_json_private};
 use crate::state::{AppPaths, DownloadIndex, GameState, Settings};
 
 /// Upstream `FULL_BACKUP_PATH`.
@@ -134,7 +134,7 @@ pub fn snapshot(paths: &AppPaths) -> Result<StateBackup> {
 pub fn create(paths: &AppPaths, kind: BackupKind) -> Result<PathBuf> {
     let backup = snapshot(paths).context("Failed to create state backup")?;
     let path = backup_path(paths, kind);
-    write_json_atomic(&path, &backup)?;
+    write_json_private(&path, &backup)?;
     tracing::info!(kind = kind.file_stem(), games = backup.games.len(), "state backup created");
     Ok(path)
 }
@@ -200,7 +200,7 @@ pub fn restore(paths: &AppPaths, backup: &StateBackup, keep_locations: bool) -> 
             }
         }
     }
-    write_json_atomic(&paths.settings(), &merged)?;
+    write_json_private(&paths.settings(), &merged)?;
     // The download folder of the restored settings decides where the lists go.
     crate::storage::apply_settings(paths, &settings);
     for (game, g) in &backup.games {
@@ -331,6 +331,20 @@ mod tests {
         let kept = backup_dir(&paths).join("before_restore");
         assert!(kept.join("skyrimse.state.json").is_file());
         assert!(kept.join("settings.json").is_file());
+    }
+
+    /// They hold the settings, and those may hold secrets.
+    #[cfg(unix)]
+    #[test]
+    fn backups_are_the_users_only() {
+        use crate::fsops::mode_of;
+        let (_d, paths) = setup();
+        Settings::default().save(&paths).unwrap();
+        let path = create(&paths, BackupKind::Manual).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        restore(&paths, &read(&path).unwrap(), true).unwrap();
+        assert_eq!(mode_of(&paths.settings()), 0o600);
+        assert_eq!(mode_of(&backup_dir(&paths).join("before_restore/settings.json")), 0o600);
     }
 
     #[test]

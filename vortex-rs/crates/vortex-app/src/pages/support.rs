@@ -13,6 +13,7 @@ use gpui_kit::*;
 use vortex_core::engine::Level;
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::settings::section;
@@ -70,11 +71,11 @@ impl MainView {
                         tracing::info!(bundle = %path.display(), "support bundle created");
                         // The name only: a whole path overflows a toast. Settings shows the path.
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        view.engine.notify(Level::Success, format!("Support bundle saved: {name}"));
+                        view.engine.notify(Level::Success, tr("Support bundle saved: {{name}}", &[("name", name.to_string())]));
                         view.support_bundle = SupportBundle::Done(path);
                     }
                     Err(e) => {
-                        view.engine.notify(Level::Error, format!("Could not create the support bundle: {e:#}"));
+                        view.engine.notify(Level::Error, tr("Could not create the support bundle: {{error}}", &[("error", format!("{e:#}"))]));
                         view.support_bundle = SupportBundle::Idle;
                     }
                 }
@@ -105,7 +106,7 @@ impl MainView {
                     nav::button("create-support-bundle")
                         .small()
                         .primary()
-                        .label(if working { "Creating support bundle..." } else { "Create support bundle" })
+                        .label(if working { t("Creating support bundle...") } else { t("Create support bundle") })
                         .loading(working)
                         .disabled(working)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.create_support_bundle(cx))),
@@ -118,7 +119,7 @@ impl MainView {
                     |d, path| {
                         let shown = path.display().to_string();
                         d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(p.text_subdued).child(shown)).child(
-                            nav::button("reveal-support-bundle").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(
+                            nav::button("reveal-support-bundle").xsmall().ghost().icon(IconName::FolderOpen).label(t("Open Folder")).on_click(
                                 move |_, _, cx| reveal(&path, cx),
                             ),
                         )
@@ -132,13 +133,12 @@ impl MainView {
                 .items_center()
                 .gap_3()
                 .text_size(px(12.))
-                .child(div().w(px(120.)).text_color(p.text_subdued).child("Crash reports"))
+                .child(div().w(px(120.)).text_color(p.text_subdued).child(t("Crash reports")))
                 .child(div().text_color(p.text_strong).child(match crashes {
-                    0 => "None".to_string(),
-                    1 => "1 in the logs folder".to_string(),
-                    n => format!("{n} in the logs folder"),
+                    0 => t("None"),
+                            n => tr("{{count}} in the logs folder", &[("count", n.to_string())]),
                 }))
-                .child(nav::button("open-crash-reports").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(
+                .child(nav::button("open-crash-reports").xsmall().ghost().icon(IconName::FolderOpen).label(t("Open Folder")).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.open_path(&logs, cx)),
                 )),
         )
@@ -164,7 +164,7 @@ impl MainView {
             .border_color(p.stroke_weak)
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Vortex RS ran into a problem last time"))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t("Vortex RS ran into a problem last time")))
             .child(
                 div()
                     .flex()
@@ -173,11 +173,11 @@ impl MainView {
                     .text_size(px(14.))
                     .text_color(p.text_moderate)
                     .child(if many {
-                        "It wrote crash reports to its logs folder. Nothing was sent anywhere."
+                        t("It wrote crash reports to its logs folder. Nothing was sent anywhere.")
                     } else {
-                        "It wrote a crash report to its logs folder. Nothing was sent anywhere."
+                        t("It wrote a crash report to its logs folder. Nothing was sent anywhere.")
                     })
-                    .child("If you report the problem, attach the report, or a support bundle (Settings → Support), which includes it."),
+                    .child(t("If you report the problem, attach the report, or a support bundle (Settings → Support), which includes it.")),
             )
             .child(
                 div()
@@ -196,7 +196,7 @@ impl MainView {
                             .p_2()
                             .rounded(px(4.))
                             .bg(p.panel_dark)
-                            .child(div().text_size(px(13.)).text_color(p.text_strong).truncate().child(if r.message.is_empty() { "(no message)".to_string() } else { r.message.clone() }))
+                            .child(div().text_size(px(13.)).text_color(p.text_strong).truncate().child(if r.message.is_empty() { t("(no message)") } else { r.message.clone() }))
                             .child(div().text_size(px(11.)).text_color(p.text_subdued).child(match &r.time {
                                 Some(t) => format!("{t} · {name}"),
                                 None => name,
@@ -208,7 +208,7 @@ impl MainView {
                     .flex()
                     .flex_row()
                     .gap_2()
-                    .child(nav::button("crash-open-folder").ghost().icon(IconName::FolderOpen).label("Open folder").on_click(cx.listener(
+                    .child(nav::button("crash-open-folder").ghost().icon(IconName::FolderOpen).label(t("Open Folder")).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             match &first {
                                 Some(path) if !many => reveal(path, cx),
@@ -217,13 +217,13 @@ impl MainView {
                         },
                     )))
                     .child(div().flex_1())
-                    .child(nav::button("crash-support-bundle").outline().label("Create support bundle").on_click(cx.listener(
+                    .child(nav::button("crash-support-bundle").outline().label(t("Create support bundle")).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.crash_reports.clear();
                             this.create_support_bundle(cx);
                         },
                     )))
-                    .child(nav::button("crash-close").primary().label("Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("crash-close").primary().label(t("Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.crash_reports.clear();
                         cx.notify();
                     }))),

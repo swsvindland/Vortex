@@ -1,6 +1,7 @@
 //! Pages of the content pane.
 
 pub mod bethesda_checks;
+pub mod browse;
 pub mod categories;
 pub mod collection_dialogs;
 pub mod collection_manage;
@@ -18,6 +19,7 @@ pub mod games;
 pub mod import_dialog;
 pub mod interface_settings;
 pub mod health_check;
+pub mod health_files;
 pub mod history_dialog;
 pub mod load_order;
 pub mod logs_dialog;
@@ -35,6 +37,7 @@ pub mod support;
 pub mod theme_settings;
 pub mod tools;
 pub mod updates;
+pub mod workshop;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;

@@ -150,7 +150,7 @@ struct ChangelogGql {
 
 impl Engine {
     /// The installed collections with their collection.json, read off disk.
-    fn installed_collections(&self) -> Vec<(String, Option<CollectionJson>)> {
+    pub(super) fn installed_collections(&self) -> Vec<(String, Option<CollectionJson>)> {
         let Some(game) = self.game() else { return Vec::new() };
         let staging = self.paths.staging(game.id());
         let entries: Vec<CollectionEntry> = self.snapshot().game_state.collections.values().cloned().collect();

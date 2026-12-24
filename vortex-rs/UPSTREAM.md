@@ -40,21 +40,24 @@ are under `vortex-rs/crates/`.
 | `download_management/` | `vortex-core/src/download.rs`, `download_queue.rs`, `vortex-app/src/pages/downloads.rs` | ported: queue, parallel chunked downloads, pause and resume across restarts, delete, redownload, install from the page, damaged-archive notices |
 | `mod_management/InstallManager.ts` | `vortex-core/src/install/pipeline.rs`, `mod_install.rs`, `collections/install.rs` | ported: install, reinstall with replayed choices, variants and the "mod exists" question, `determineModType` (`confirm_mod_type`), `processIniEdits` (INI tweaks), `hasCSScripts` and "Unsafe Mod Detected" (`install/csharp.rs`, with `util/cSharpScriptAllowList.ts`), `extractWithRetry` with `isCritical`, `isFileInUse`, `isDiskFull`, `queryContinue` and `queryPassword`, `processSubmodule`, override instructions (`install/overrides.rs`). Not ported: the "Installer reported errors" notice |
 | `installer_nested_fomod` | `vortex-core/src/install/nested_fomod.rs` | ported |
-| node-7z `extractFull` and its password handler | `vortex-core/src/archive.rs` (`extract_with`) | ported: zip, 7z and rar natively, with passwords; an installed 7-Zip for other formats |
+| node-7z `extractFull` and its password handler, `util/archives.ts` (`knownArchiveExt`) | `vortex-core/src/archive.rs` (`extract_with`), `archive/{tar,packed}.rs` | ported: zip, 7z and rar (with passwords), tar, gz, bz2, xz, lzma, zst and `.001` parts natively; an installed 7-Zip for other formats |
 | `mod_management/` update checks and "install newer version" | `vortex-core/src/mod_updates.rs` | ported |
 | `mod_management/LinkingDeployment.ts`, `deployment`, `hardlink_activator`, `symlink_activator`, `move_activator` | `vortex-core/src/deploy.rs`, `storage.rs`, `storage_ops.rs` | ported: hard link, symlink and move, the per-game choice with upstream's checks, staging and download folders per game, moving them, purge, `DEPLOY_BLACKLIST` |
 | `mod_management/util/sort` (rules), `BlacklistSet.ts`, `resolverInput.ts` (file overrides) | `vortex-core/src/deploy.rs` (`deployment_order`, `deploy_full`) | ported: before/after rules; `fileOverrides` as upstream's skip list (a mod steps aside for the listed files) |
 | `mod_management` external changes (`ExternalChangeDialog`) | `vortex-core/src/external_changes.rs`, `vortex-app/src/pages/external_changes.rs` | ported |
 | `mod_management` conflicts, `ModRules`, `OverrideEditor` | `vortex-core/src/conflicts.rs`, `vortex-app/src/pages/conflicts.rs` | ported |
 | `controls/table`, `mod_management/views/ModList.tsx` (and its attributes), `category_management`, `mod-highlight`, `mod-content` | `vortex-app/src/pages/{mods,mods_table,mod_details,categories}.rs`, `vortex-core/src/{categories,mod_meta}.rs` | ported: columns (show, resize, sort, group), filters, bulk actions, the details panel, categories with the Categories dialog, notes, highlights. Not ported: `meta-editor`, per-column filters |
+| `browse_nexus/`, `nexus_integration/queries/{collection_search,mod_search,mod,mod_categories}` | `vortex-core/src/browse/`, `nexus/browse.rs`, `vortex-app/src/pages/browse.rs` | ported: both tabs, the presets with their changes until a restart, sorts, date, adult and category filters, cursor paging, the details pane, the main file question, the empty states. Not ported: views of the user's own, feedback and analytics, the comments tab, the Premium offer (a free account gets the file's page, as everywhere in the port) |
 | `nexus_integration/util/endorseMod.ts`, `tracking.tsx` | `vortex-core/src/nexus/community.rs`, `mod_meta.rs` | ported |
-| `health_check` (`modRequirementsCheck`, `HealthCheckPage`) | `vortex-core/src/health_check.rs`, `vortex-app/src/pages/health_check.rs` | ported. Not ported: `fileRequirementsCheck` |
+| `health_check` (`modRequirementsCheck`, `HealthCheckPage`) | `vortex-core/src/health_check.rs`, `vortex-app/src/pages/health_check.rs` | ported. `dlcRequirements` are collected and logged; upstream shows them nowhere either. Not ported: `author_notes_modal`, `premium_modal`, `premium_banner`, feedback and tracking |
+| `health_check` (`fileRequirementsCheck`, `utils/fileRequirements`, `components/file_requirement`), `packages/file-dependency-resolver`, the v3 batch calls of `@vortex/nexus-api-v3` | `vortex-core/src/health_check/file_requirements.rs`, `vortex-core/src/nexus/file_versions.rs`, `vortex-app/src/pages/health_files.rs` | ported. Upstream's feature flag for the check isn't asked: the setting alone turns it off |
 | `installer_fomod*`, `fomod-installer` (C#) | `vortex-core/src/install/fomod*` | ported (native Rust). Collection replay follows the headless `XmlScriptExecutor` (`preselectOptions`, `fixSelected`): recorded options forced usable, Required always selected, no Recommended defaults or group limits while replaying |
 | `installer_fomod_shared/views/InstallerDialog.tsx`, `installer_fomod_native/installer.ts`, `controls/ZoomableImage.tsx` | `vortex-core/src/install/fomod/dialog.rs`, `install/fomod/validate.rs`, `vortex-core/src/installer_dialog.rs`, `vortex-app/src/pages/fomod_dialog.rs` | ported: the dialog, presets marked "(Preset)", image zoom, "Invalid fomod" (an XSD subset) with Cancel / Ignore |
-| `installer_fomod_ipc` | `vortex-core/src/install/csharp.rs` (`CSharpScriptInstaller`) | partial: C# isn't run; scripts that only call `PerformBasicInstall` install, others are refused |
+| `installer_fomod_ipc`, `CSharpBaseScript` of `fomod-installer` | `vortex-core/src/install/csharp.rs` (`CSharpScriptInstaller`), `install/csharp/` | partial: C# isn't run; a small interpreter acts out part of it. The functions are listed in `csharp/check.rs`. Left out: `CreateCustomForm`, `ImageSelect`, `ExtendedMessageBox`, `GenerateDataFile`, `GetFileFromMod`, `GetExistingDataFile(List)`, `GetIni*`; `DataFileExists` answers for plugins only |
 | `views/Dialog.tsx`, `api.showDialog` | `vortex-core/src/question.rs` with `vortex-app/src/pages/question_dialog.rs` (async callers), `installer_dialog.rs` with `vortex-app/src/pages/install_question.rs` (installer threads) | ported, twice: the two should become one |
 | `mod_management/util/extendAPI.ts` `awaitNextPhaseDeployment` | `collections/install.rs` (`deploy_before_dialog`) | ported |
-| `collections/` | `vortex-core/src/collections/`, `vortex-app/src/pages/collection_dialogs.rs`, `collection_manage.rs` | ported: install (phases, bundled, patches, file overrides, rules, load order with `fbLoadOrders`, tools as hidden tools, INI tweaks), the install dialogs, revision updates with changelog and cleanup of dropped mods, uninstall, per-mod instruction overlays. `collections/report.rs` (`vortex-cli inspect`) lists what a collection asks for that is not ported. Not ported: creating and uploading collections |
+| `collections/` | `vortex-core/src/collections/`, `vortex-app/src/pages/collection_dialogs.rs`, `collection_manage.rs` | ported: install (phases, bundled, patches, file overrides, rules, load order with `fbLoadOrders`, tools as hidden tools, INI tweaks), the install dialogs, revision updates with changelog and cleanup of dropped mods, uninstall, per-mod instruction overlays. `collections/report.rs` (`vortex-cli inspect`) lists what a collection asks for that is not ported |
+| `collections/` for curators (`CollectionPageEdit/`, `Workshop`, `collectionCreate.ts`, `collectionExport.ts`, `util/modToCollection.ts`, `util/profile.ts`), `nexus_integration`'s v3 uploads (`packages/nexus-api-v3`) | `vortex-core/src/collections/workshop/` (`mod.rs` data, `export.rs`, `upload.rs`, `dialogs.rs`), `vortex-core/src/nexus/v3.rs`, `vortex-app/src/pages/workshop.rs` | ported. Not ported: the Load Order tab (the order is exported as it is), `detach` of tools; the File Overrides tab is a switch per mod |
 | `collections/initweaks.ts`, `ini_prep` (tweaks), `InstallManager.processIniEdits` | `vortex-core/src/ini_tweaks.rs`, `game_settings::bake_with_tweaks`, the mod details panel | ported |
 | `games/game-cyberpunk2077` + [E1337Kat/cyberpunk2077_ext_redux](https://github.com/E1337Kat/cyberpunk2077_ext_redux) (v0.13.3) | `vortex-core/src/games/cyberpunk2077/` | ported: the installer pipeline and its 28 sub-installers, the prompts (`dialogs.rs`, `ui.dialogs.ts`, `installer.fallback.ts`, the layout descriptions), V2077 Settings (`views/settings.tsx`, a Settings tab), archive `modlist.txt`, REDmod load order and `redMod.exe` deploy. Not ported: REDmod autoconversion, the after-install info dialogs (shown as warnings) |
 | `games/game-skyrimse` and the other Bethesda game extensions | `vortex-core/src/games/bethesda.rs`, `games/gamebryo/`, `games/skyrimse.rs`, `games/starfield.rs` | ported: one table for Skyrim, Skyrim SE, Skyrim VR, Enderal, Enderal SE, Fallout 3, New Vegas, Fallout 4, Fallout 4 VR, Oblivion, Nehrim, Morrowind, Starfield. Not ported: Xbox |
@@ -74,7 +77,7 @@ are under `vortex-rs/crates/`.
 | `profile_management/` | `vortex-core/src/profiles.rs`, `state.rs` (`Profile`), Profiles page | ported, with the "Game Settings" and "Save Games" features and per-profile LOOT rules |
 | `gamemode_management/` (game picker, discovery, `setup`) | Games page, `engine.rs::locate_game`, `managed_games.rs`, `GameSupport::{discover, setup, after_purge}` | ported; several games can be managed, a game while it has saved state (upstream: a profile). Not ported: "Stop Managing"; the drive scan (`searchDiscovery`) is `vortex-core/src/discovery.rs` with `vortex-app/src/pages/scan.rs` |
 | `gamebryo-plugin-management` (`onModEnabled`, `PluginPersistor`, `autosort.ts`, `PluginList.tsx`, `UserlistEditor.tsx`, `GroupEditor.tsx`, `profileUserlist.ts`, `pluginFileConflict.ts`, `util/masterlist.ts`) | `vortex-core/src/games/gamebryo/{plugins,loot}.rs` (LOOT's `libloadorder`, `esplugin`, `libloot` crates), `plugin_list.rs`, `vortex-app/src/pages/plugins.rs` | ported: LOOT sort with the masterlist, messages and dirty info, the cycle-fix dialog, rules and groups editors, per-profile userlists, "Enable all", the "changed outside" Keep/Revert prompt, `autoEnable`, ghosting (`makeSetPluginGhost`, `util/ghost.ts`; `deploy.rs` renames a mod's plugin in staging with the deployed one). Not ported: `PluginHistory` |
-| `collections/util/gameSupport/gamebryo.tsx` `parser`, "Skip plugin rules" | `CollectionJson::plugin_setup`, `Profile::pending_plugin_setup`, `gamebryo::plugins::after_deploy` | ported. Generating `plugins`/`pluginRules` (curation) is not |
+| `collections/util/gameSupport/gamebryo.tsx` `parser`, "Skip plugin rules" | `CollectionJson::plugin_setup`, `Profile::pending_plugin_setup`, `gamebryo::plugins::after_deploy` | ported; exporting them is in `collections/workshop/export.rs` |
 | `load_order` (`registerLoadOrder`, `LoadOrderPage`) | `vortex-core/src/load_order/`, `vortex-app/src/pages/load_order.rs` | ported |
 | `types/ITool.ts`, `gamemode_management/util/discovery.ts`, `starter_dashlet`, `views/pages/Tools`, `ToolEditDialog.tsx`, `RemoveToolDialog` (LAZ-1764) | `vortex-core/src/games/tools.rs`, `tools.rs`, `starter.rs`, `vortex-app/src/pages/tools.rs` | ported; icons come from each exe (`vortex-core/src/exe_icon.rs`) |
 | `util/StarterInfo.ts`, `ProcessMonitor.ts`, `mod_management/preStartDeployHook.ts` | `vortex-core/src/starter.rs` | ported. Not ported: start hooks |
@@ -91,7 +94,7 @@ are under `vortex-rs/crates/`.
 | state backups (`util/backup`, `Restore` in settings) | `vortex-core/src/backups.rs` | ported |
 | `actions/notifications.ts`, `reducers/notifications.ts`, `views/NotificationButton.tsx`, `Notification.tsx` | `vortex-core/src/notifications.rs`, `vortex-app/src/pages/shell.rs` | ported |
 | `theme-switcher` | `vortex-app/src/{themes,theme}.rs`, `pages/theme_settings.rs` | ported: the variables (no SCSS); margins and titlebar rows are kept but not editable |
-| `src/main/src/TrayIcon.ts`, `settings_interface` (start-up, language), `util/i18n.ts` | `vortex-app/src/{tray,i18n}.rs`, `pages/interface_settings.rs` | ported; English only, and about 150 strings translated so far |
+| `src/main/src/TrayIcon.ts`, `settings_interface` (start-up, language), `util/i18n.ts` | `vortex-app/src/{tray,i18n}.rs`, `pages/interface_settings.rs` | ported; about 880 texts of the app go through the lookup (all but the Health Check page), English only. Own plural forms are in `vortex-app/locales/en/vortex_rs.json`; texts that say "Vortex RS" use upstream's translation of the same text with "Vortex". Messages from `vortex-core` are English |
 | `dashboard`, `firststeps_dashlet`, `onboarding_dashlet`, `news_dashlet`, `starter_dashlet`, `changelog-dashlet` | `vortex-core/src/{interface,feeds}.rs`, `vortex-app/src/pages/dashboard.rs` | ported; dashlets move with buttons, not by dragging |
 | `open-directory` | `vortex-core/src/interface.rs` (`open_folders`), `pages/shell.rs` | ported |
 | `src/main/src/store/` (state.v2), `activationStore.ts`, the state of each mod-related extension | `vortex-core/src/import/{vortex_db,vortex,session}.rs`, `vortex-app/src/pages/import_dialog.rs` | read for "Import from Vortex": a copy of the LevelDB, read with `rusty-leveldb` |
@@ -119,7 +122,19 @@ deploy hooks). A game with more of its own (a load order, a file format) impleme
   behind. Versions are compared as the exe's four-part product version.
 - **Collections can be added by pasting a link** on the Collections page, as well as
   from the website's "Add to Vortex" button, and installed from an unpacked
-  collection folder without the site (`vortex-cli install-local`, for tests).
+  collection folder or an exported collection file without the site
+  (`vortex-cli install-local`). Installing a newer export of the same collection
+  turns off the mods that only the earlier one had.
+- **Browsing:** works without a login; installing, adding a collection and the adult
+  filter need one. The site preference that hides adult content isn't known with an API
+  key, so adult mods show their blurred picture and there is no "Adult content warning"
+  before adding a collection (nor in upstream with a key). The categories fall back to
+  the v1 API, as the v3 one answered 404 when this was written.
+- **Creating collections:** updating a collection from its profile keeps each mod's
+  settings (upstream resets some of them), and file overrides are written relative to
+  the mod, not as paths on the curator's PC (both forms are read). A collection
+  uploaded by another account becomes a new collection. Uploads start from the edit
+  page only, after a question that lists what is sent, where and as whom.
 - **Staging folder names** are cut to 100 characters of the mod's name (some
   collection mods have names of several hundred, past Windows' 255-character limit).
 - **A full disk pauses a collection install** until you click Resume or Cancel.
@@ -156,8 +171,16 @@ deploy hooks). A game with more of its own (a load order, a file format) impleme
 - **The native Mac version of Cyberpunk 2077** is supported; upstream only knows the
   Windows one. Mods keep their Windows paths in staging and get their Mac place when they
   are deployed (`games::Port`, [design](docs/specs/macos-cyberpunk.md)).
-- **C# installer scripts are never run.** The command line takes installers'
-  defaults instead of asking.
+- **C# installer scripts are never run.** For the games whose scripts upstream runs,
+  `install/csharp/` reads the script and acts out a harmless part of it: a script that
+  uses anything else is refused before it asks a question, and one that goes wrong
+  installs nothing. It sees the names of the archive's files, the user's answers, the
+  plugins, and the versions of the game and its script extender. Unlike upstream, paths
+  are relative to the folder that has `fomod`, `GetFoseVersion` and the like give the
+  extender's version (upstream: the game's), `Select` shows a list (upstream: always
+  null), and a file that isn't in the archive ends the install.
+- **The command line** takes installers' defaults instead of asking. A C# script that
+  asks something is refused there.
 - **State** is JSON under the data folder (`%APPDATA%\vortex-rs` on Windows,
   `~/.local/share/vortex-rs` on Linux, `~/Library/Application Support/vortex-rs` on macOS),
   not a LevelDB store.

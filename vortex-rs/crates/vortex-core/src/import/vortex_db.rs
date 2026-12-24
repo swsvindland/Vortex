@@ -69,9 +69,14 @@ fn parse_value(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
-/// Copy the database folder's files (not its `LOCK`) into `to`.
+/// Copy the database folder's files (not its `LOCK`) into `to`, a new folder.
+/// They hold Vortex's login too: on Unix only the user can open the folder.
 fn copy_db(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    let mut folder = fs::DirBuilder::new();
+    folder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(to).with_context(|| format!("creating {}", to.display()))?;
     let entries = fs::read_dir(from).with_context(|| format!("reading {}", from.display()))?;
     for e in entries {
         let e = e?;
@@ -186,6 +191,18 @@ mod tests {
         // The copy is gone, the original is still there.
         assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         assert!(db.join("CURRENT").is_file());
+    }
+
+    /// The database holds Vortex's login too.
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_is_the_users_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, copy) = (tmp.path().join("state.v2"), tmp.path().join("scratch/copy"));
+        write_dir(&db, &json!({ "confidential": { "account": { "nexus": { "APIKey": "key" } } } })).unwrap();
+        copy_db(&db, &copy).unwrap();
+        assert!(copy.join("CURRENT").is_file());
+        assert_eq!(crate::fsops::mode_of(&copy), 0o700);
     }
 
     #[test]

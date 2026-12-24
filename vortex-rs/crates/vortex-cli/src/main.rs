@@ -41,10 +41,11 @@ enum Command {
     /// Download a collection's manifest (no mods) and list what it needs and
     /// what Vortex RS doesn't handle. A later install reuses the download.
     Inspect { url: String },
-    /// Install a collection from its unpacked folder (the one holding
-    /// collection.json) without Nexus Mods: nothing is downloaded, so its
-    /// archives must already be in the download folder.
+    /// Install a collection from its exported archive (.7z) or its unpacked
+    /// folder (the one holding collection.json) without Nexus Mods: nothing is
+    /// downloaded, so its archives must already be in the download folder.
     InstallLocal {
+        /// The archive or folder.
         folder: std::path::PathBuf,
         /// Also install the collection's optional mods.
         #[arg(long)]
@@ -52,6 +53,27 @@ enum Command {
         /// Which profile: auto, current or new (as for install).
         #[arg(long, default_value = "auto")]
         profile: String,
+    },
+    /// List the collections made here (the app's Workshop).
+    Workshop,
+    /// Make a collection of the mods enabled in a profile, or bring the one
+    /// made from it up to date. Its settings are edited in the app.
+    MakeCollection {
+        /// 3 to 36 characters. An existing collection keeps its name.
+        name: String,
+        /// The profile, by name or id; the active one if not given.
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Write a collection from the Workshop to a .7z file that Vortex and
+    /// `install-local` install. Nothing is sent anywhere.
+    ExportCollection {
+        /// Its name or id.
+        collection: String,
+        file: std::path::PathBuf,
+        /// Leave out what can't be packed instead of stopping.
+        #[arg(long)]
+        ignore_problems: bool,
     },
     /// Try a collection without touching the game: download its mods into the
     /// game's download folder (a later install reuses them), run every
@@ -114,6 +136,8 @@ fn main() -> Result<()> {
         engine.select_game("cyberpunk2077");
     }
     let _guard = init_logging(&engine.paths.log_dir());
+    // Done when the folder was opened; what failed then fails again, now with a log.
+    engine.paths.protect_secrets();
     match cli.command {
         Command::Status => status(&engine),
         Command::Login => {
@@ -216,6 +240,37 @@ fn main() -> Result<()> {
             engine.flush();
             print_failures(&engine);
             result
+        }
+        Command::Workshop => {
+            for c in engine.snapshot().workshop.collections.values() {
+                let uploaded = c.uploaded.as_ref().map(|u| format!("  {} revision {}", u.slug, u.revision)).unwrap_or_default();
+                println!("{:<38} {:>5} mods  id {}{uploaded}", c.name, c.members.len(), c.id);
+            }
+            Ok(())
+        }
+        Command::MakeCollection { name, profile } => {
+            let profile = match profile {
+                Some(p) => engine.find_profile(&p).ok_or_else(|| anyhow::anyhow!("no profile called \"{p}\""))?,
+                None => engine.snapshot().game_state.active_profile.clone(),
+            };
+            let made = engine.create_collection_from_profile(&profile, &name)?;
+            let mods = engine.snapshot().workshop.collections[&made.id].members.len();
+            println!("{} \"{}\": {mods} mods, id {}", if made.updated { "Updated" } else { "Made" }, made.name, made.id);
+            Ok(())
+        }
+        Command::ExportCollection { collection, file, ignore_problems } => {
+            let id = {
+                let s = engine.snapshot();
+                let all = &s.workshop.collections;
+                let found = all.values().find(|c| c.id == collection || c.name.eq_ignore_ascii_case(&collection));
+                found.map(|c| c.id.clone()).ok_or_else(|| anyhow::anyhow!("no collection called \"{collection}\""))?
+            };
+            let done = engine.block_on(engine.export_collection_now(&id, &file, ignore_problems))?;
+            for p in &done.problems {
+                println!("Left out: {p}");
+            }
+            println!("Exported to {}", done.path.display());
+            Ok(())
         }
         Command::Inspect { url } => {
             let report = engine.block_on(engine.inspect_collection(&url))?;

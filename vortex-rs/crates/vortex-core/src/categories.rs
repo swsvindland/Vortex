@@ -73,7 +73,7 @@ pub struct NexusCategory {
 }
 
 impl NexusCategory {
-    fn parent(&self) -> Option<String> {
+    pub(crate) fn parent(&self) -> Option<String> {
         match &self.parent_category {
             Value::Number(n) => n.as_u64().map(|n| n.to_string()),
             Value::String(s) if !s.is_empty() => Some(s.clone()),

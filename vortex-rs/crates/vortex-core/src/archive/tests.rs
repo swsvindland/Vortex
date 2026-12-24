@@ -242,10 +242,11 @@ fn cut_short_and_foreign_archives() {
     assert_eq!(out.unwrap().errors, ["Cannot open the file as [zip] archive", "Is not archive"]);
 
     // Something only 7-Zip could read, and no 7-Zip.
-    let tar = dir.path().join("mod.tar.gz");
-    fs::write(&tar, b"\x1f\x8b not really").unwrap();
-    let (out, _) = run(&tar, &dir.path().join("out-tar"), None);
-    assert!(out.unwrap_err().to_string().contains("unsupported archive format"));
+    let cab = dir.path().join("mod.cab");
+    fs::write(&cab, b"MSCF\0\0\0\0 not really").unwrap();
+    let (out, _) = run(&cab, &dir.path().join("out-cab"), None);
+    let e = out.unwrap_err().to_string();
+    assert!(e.contains("unsupported archive format") && e.contains("7-Zip"), "{e}");
 }
 
 #[test]
@@ -324,4 +325,303 @@ fn a_file_unrar_could_not_write_for_lack_of_space() {
     out = Extraction::default();
     out.write_failed(write_error_line(false, &"Could not create file", "a.esp"));
     assert!(!out.disk_full);
+}
+
+// ----- tar, compressed files and split archives ---------------------------------------
+
+/// A tar entry: type, name, link target, data.
+fn tar_entry(kind: u8, name: &str, link: &str, data: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    h[156] = kind;
+    h[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    h[257..265].copy_from_slice(b"ustar\x0000");
+    seal(&mut h);
+    let mut out = h.to_vec();
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(512), 0);
+    out
+}
+
+/// Put the checksum in.
+fn seal(header: &mut [u8]) {
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header[..512].iter().map(|b| u32::from(*b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = entries.concat();
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+fn two_files() -> Vec<u8> {
+    tar(&[tar_entry(b'5', "sub/", "", b""), tar_entry(b'0', "a.txt", "", A), tar_entry(b'0', "sub/b.txt", "", B)])
+}
+
+fn gz(data: &[u8]) -> Vec<u8> {
+    let mut w = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
+}
+
+fn bz2(data: &[u8]) -> Vec<u8> {
+    let mut w = bzip2::write::BzEncoder::new(Vec::new(), Default::default());
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
+}
+
+fn xz(data: &[u8]) -> Vec<u8> {
+    let mut w = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
+}
+
+fn lzma(data: &[u8]) -> Vec<u8> {
+    let mut w = lzma_rust2::LzmaWriter::new_use_header(Vec::new(), &lzma_rust2::LzmaOptions::with_preset(1), None).unwrap();
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
+}
+
+fn zst(data: &[u8]) -> Vec<u8> {
+    let mut w = zstd::Encoder::new(Vec::new(), 3).unwrap();
+    w.include_checksum(true).unwrap();
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
+}
+
+/// Write `bytes` as `name` and extract it natively.
+fn unpack(dir: &Path, name: &str, bytes: &[u8]) -> (Extraction, PathBuf) {
+    let archive = dir.join(name);
+    fs::write(&archive, bytes).unwrap();
+    let dest = dir.join(format!("out-{name}"));
+    let (out, asked) = run(&archive, &dest, None);
+    assert_eq!(asked, 0);
+    (out.unwrap_or_else(|e| panic!("{name}: {e:#}")), dest)
+}
+
+fn clean(files: usize) -> Extraction {
+    Extraction { files, ..Default::default() }
+}
+
+type Pack = fn(&[u8]) -> Vec<u8>;
+const PACKERS: [(&str, &str, Pack); 5] = [("gz", "tgz", gz), ("bz2", "tbz2", bz2), ("xz", "txz", xz), ("lzma", "lzma", lzma), ("zst", "zstd", zst)];
+
+#[test]
+fn tars_come_out_whole_however_compressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = two_files();
+    let mut all = vec![("mod.tar".to_string(), plain.clone())];
+    for (ext, short, pack) in PACKERS {
+        all.push((format!("mod.tar.{ext}"), pack(&plain)));
+        all.push((format!("mod.{short}"), pack(&plain)));
+    }
+    for (name, bytes) in all {
+        let (out, dest) = unpack(dir.path(), &name, &bytes);
+        assert_eq!(out, clean(2), "{name}");
+        assert_eq!((read(&dest.join("a.txt")), read(&dest.join("sub/b.txt"))), (A.to_vec(), B.to_vec()), "{name}");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 2, "{name}: no .tar left");
+    }
+}
+
+#[test]
+fn a_single_compressed_file_comes_out_under_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, _, pack) in PACKERS {
+        let (out, dest) = unpack(dir.path(), &format!("Plugin.esp.{ext}"), &pack(A));
+        assert_eq!(out, clean(1), "{ext}");
+        assert_eq!(read(&dest.join("Plugin.esp")), A, "{ext}");
+    }
+    // Shorter than a tar header, and empty.
+    let (out, dest) = unpack(dir.path(), "empty.txt.gz", &gz(b""));
+    assert_eq!((out, read(&dest.join("empty.txt"))), (clean(1), Vec::new()));
+
+    // gzip remembers the name; a path in it is no way out.
+    for (inside, expected) in [("Real.esp", "Real.esp"), ("../../evil.esp", "evil.esp"), ("C:\\x\\evil.esp", "evil.esp"), ("..", "renamed")] {
+        let mut w = flate2::GzBuilder::new().filename(inside).extra(vec![1, 2, 3]).write(Vec::new(), Default::default());
+        w.write_all(B).unwrap();
+        let (out, dest) = unpack(dir.path(), "renamed.gz", &w.finish().unwrap());
+        assert_eq!((out, read(&dest.join(expected))), (clean(1), B.to_vec()), "{inside}");
+        fs::remove_dir_all(dest).unwrap();
+    }
+}
+
+/// Long names and large sizes, in GNU's way and in pax headers.
+#[test]
+fn tar_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("{}/{}.txt", "d".repeat(120), "n".repeat(120));
+    let gnu = [tar_entry(b'L', "././@LongLink", "", format!("{long}\0").as_bytes()), tar_entry(b'0', "cut", "", A)];
+    let record = |key: &str, value: &str| {
+        let body = format!(" {key}={value}\n");
+        // The length counts its own digits.
+        let length = (1..).find(|n: &usize| n.to_string().len() + body.len() == *n).unwrap();
+        format!("{length}{body}")
+    };
+    let pax = [tar_entry(b'x', "pax", "", (record("mtime", "1.5") + &record("path", &long)).as_bytes()), tar_entry(b'0', "cut", "", A)];
+    for (name, entries) in [("gnu.tar", gnu), ("pax.tar", pax)] {
+        let [extra, file] = entries;
+        // The next entry has its own name again.
+        let (out, dest) = unpack(dir.path(), name, &tar(&[extra, file, tar_entry(b'0', "b.txt", "", B)]));
+        assert_eq!(out, clean(2), "{name}");
+        assert_eq!((read(&dest.join(&long)), read(&dest.join("b.txt"))), (A.to_vec(), B.to_vec()), "{name}");
+    }
+    // A name split over the ustar prefix, and a size as a binary number.
+    let mut split = tar_entry(b'0', "file.txt", "", A);
+    split[345..353].copy_from_slice(b"deep/dir");
+    split[124..136].copy_from_slice(&[&[0x80, 0, 0, 0][..], &(A.len() as u64).to_be_bytes()].concat());
+    seal(&mut split);
+    let (out, dest) = unpack(dir.path(), "prefix.tar", &tar(&[split]));
+    assert_eq!((out, read(&dest.join("deep/dir/file.txt"))), (clean(1), A.to_vec()));
+}
+
+#[test]
+fn tar_paths_and_links_stay_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"mine").unwrap();
+    let (out, dest) = unpack(
+        dir.path(),
+        "evil.tar",
+        &tar(&[
+            tar_entry(b'0', "../outside.txt", "", A),
+            tar_entry(b'0', "/abs.txt", "", A),
+            tar_entry(b'0', "ok/a.txt", "", A),
+            // To a folder outside, and a file through it.
+            tar_entry(b'2', "way", "..", b""),
+            tar_entry(b'0', "way/outside.txt", "", A),
+            tar_entry(b'2', "secret", "/etc/hosts", b""),
+            tar_entry(b'2', "up", "../outside.txt", b""),
+            tar_entry(b'1', "hard", "../outside.txt", b""),
+            // Links to the archive's own files are copies of them.
+            tar_entry(b'2', "ok/same.txt", "a.txt", b""),
+            tar_entry(b'1', "copy.txt", "ok/a.txt", b""),
+            tar_entry(b'2', "ok/later.txt", "../b.txt", b""),
+            tar_entry(b'0', "b.txt", "", B),
+            tar_entry(b'2', "gone", "nowhere", b""),
+            tar_entry(b'3', "device", "", b""),
+        ]),
+    );
+    assert_eq!(read(&outside), b"mine");
+    let link = |kind: &str, name: &str| format!("ERROR: Cannot create {kind} link : {name}");
+    assert_eq!(out.errors, [link("symbolic", "way"), link("symbolic", "secret"), link("symbolic", "up"), link("hard", "hard"), link("symbolic", "gone")]);
+    assert_eq!(out.files, 6);
+    for (name, data) in [("ok/same.txt", A), ("copy.txt", A), ("ok/later.txt", B), ("way/outside.txt", A)] {
+        assert_eq!(read(&dest.join(name)), data, "{name}");
+    }
+    for e in walkdir::WalkDir::new(&dest) {
+        assert!(!e.unwrap().file_type().is_symlink());
+    }
+    assert!(!dest.join("device").exists() && !dest.join("abs.txt").exists());
+}
+
+#[test]
+fn damaged_tars_and_compressed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = two_files();
+    // Cut within the second file: the first is there.
+    let cut = &plain[..512 * 4 + 10];
+    let (out, dest) = unpack(dir.path(), "cut.tar", cut);
+    assert_eq!(out, Extraction { files: 1, errors: vec!["Unexpected end of archive".into()], ..Default::default() });
+    assert_eq!(read(&dest.join("a.txt")), A);
+    // A broken header in the middle.
+    let mut broken = plain.clone();
+    broken[512 * 3 + 5] ^= 0xFF;
+    assert_eq!(unpack(dir.path(), "header.tar", &broken).0.errors, ["Headers Error"]);
+    // No end mark: old programs leave it out.
+    assert_eq!(unpack(dir.path(), "open.tar", &plain[..plain.len() - 1024]).0, clean(2));
+    // A size that can't be, a long name that is far too long.
+    let mut huge = tar_entry(b'0', "huge.txt", "", b"");
+    huge[124..136].copy_from_slice(&[&[0x80, 0, 0, 0][..], &u64::MAX.to_be_bytes()].concat());
+    seal(&mut huge);
+    assert_eq!(unpack(dir.path(), "huge.tar", &huge).0.errors, ["Unexpected end of archive"]);
+    huge[156] = b'L';
+    seal(&mut huge);
+    assert_eq!(unpack(dir.path(), "name.tar", &huge).0.errors, ["Headers Error"]);
+    // The checksum field as a binary number.
+    let mut odd = tar_entry(b'0', "a.txt", "", A);
+    odd[148] = 0xFF;
+    assert_eq!(unpack(dir.path(), "odd.tar", &odd).0.errors, ["Cannot open the file as [tar] archive", "Is not archive"]);
+    let sparse = tar(&[tar_entry(b'S', "holes.bin", "", A)]);
+    assert_eq!(unpack(dir.path(), "sparse.tar", &sparse).0.errors, ["ERROR: Unsupported Method : holes.bin"]);
+    assert_eq!(unpack(dir.path(), "junk.tar", &[b'x'; 2000]).0.errors, ["Cannot open the file as [tar] archive", "Is not archive"]);
+
+    for (ext, _, pack) in PACKERS {
+        // Not compressible, so half of it is really missing.
+        let noise: Vec<u8> = (0..40_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let packed = pack(&noise);
+        let (out, _) = unpack(dir.path(), &format!("cut.bin.{ext}"), &packed[..packed.len() / 2]);
+        assert_eq!((out.files, &out.errors[..]), (0, &["Unexpected end of archive".to_string()][..]), "{ext}");
+        let mut bad = packed.clone();
+        let at = bad.len() / 2;
+        bad[at..at + 8].iter_mut().for_each(|b| *b ^= 0xFF);
+        let (out, _) = unpack(dir.path(), &format!("bad.bin.{ext}"), &bad);
+        assert!(out.files == 0 && out.errors.len() == 1 && out.errors[0].ends_with(" : bad.bin"), "{ext}: {out:?}");
+        let (out, _) = unpack(dir.path(), &format!("junk.txt.{ext}"), b"\xF7this is not an archive at all, just some text");
+        assert_eq!(out.errors[1..], ["Is not archive"], "{ext}");
+    }
+    // The files are fine and the checksum behind them isn't.
+    let mut bad = gz(&plain);
+    let at = bad.len() - 8;
+    bad[at] ^= 0xFF;
+    let (out, _) = unpack(dir.path(), "sum.tar.gz", &bad);
+    assert_eq!(out, Extraction { files: 2, errors: vec!["ERROR: CRC Failed : sum.tar".into()], ..Default::default() });
+}
+
+/// `name.7z.001`, `.002`…: the parts are read as one file.
+#[test]
+fn split_archives_are_read_from_their_first_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("whole");
+    let write = |name: &str, bytes: &[u8], parts: usize| {
+        let size = bytes.len().div_ceil(parts);
+        for (i, part) in bytes.chunks(size).enumerate() {
+            fs::write(dir.path().join(format!("{name}.{:03}", i + 1)), part).unwrap();
+        }
+        dir.path().join(format!("{name}.001"))
+    };
+    write_7z(&whole, &[("a.txt", A), ("b.txt", B)], None, false);
+    let mut archives = vec![write("mod.7z", &read(&whole), 3)];
+    write_zip(&whole, &[("a.txt", A), ("b.txt", B)], None, false);
+    archives.push(write("mod.zip", &read(&whole), 12));
+    archives.push(write("mod.tar.gz", &gz(&tar(&[tar_entry(b'0', "a.txt", "", A), tar_entry(b'0', "b.txt", "", B)])), 2));
+    for archive in &archives {
+        let dest = archive.with_extension("out");
+        assert_eq!(run(archive, &dest, None).0.unwrap(), clean(2), "{}", archive.display());
+        assert_eq!((read(&dest.join("a.txt")), read(&dest.join("b.txt"))), (A.to_vec(), B.to_vec()));
+    }
+    // The last part isn't there.
+    fs::remove_file(dir.path().join("mod.7z.003")).unwrap();
+    let (out, _) = run(&archives[0], &dir.path().join("short"), None);
+    assert_eq!(out.unwrap().errors, ["Unexpected end of archive"]);
+}
+
+#[test]
+fn unpacking_a_tar_stops_when_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("a.tar", two_files()), ("a.tar.xz", xz(&two_files())), ("a.txt.gz", gz(A))] {
+        let archive = dir.path().join(name);
+        fs::write(&archive, bytes).unwrap();
+        let looked = Cell::new(0);
+        let stop = || {
+            looked.set(looked.get() + 1);
+            looked.get() > 1
+        };
+        let e = extract_using(&archive, &dir.path().join(format!("out-{name}")), &mut || bail!("no password"), &stop, None).unwrap_err();
+        assert!(Cancelled::caused(&e), "{name}: {e:#}");
+    }
+}
+
+/// Upstream's `knownArchiveExt`: the last extension decides.
+#[test]
+fn names_upstream_takes_for_archives() {
+    for name in ["a.zip", "A.7Z", "b.rar", "c.tar", "c.tar.gz", "c.TGZ", "d.bz2", "e.txz", "f.lzma", "g.zst", "h.cab", "i.7z.001", "j.fomod", "k.dazip", "l.z01"] {
+        assert!(is_archive_name(name), "{name}");
+    }
+    for name in ["zip", "a.exe", "b.esp", "c.zip.txt", ".zip", "d.002", ""] {
+        assert!(!is_archive_name(name), "{name}");
+    }
 }

@@ -1,10 +1,12 @@
 //! Archive extraction.
 //!
 //! Upstream Vortex shells out to 7-Zip for everything (`node-7z`'s
-//! `extractFull`). Here zip, 7z and rar are extracted natively (no process
-//! spawn, no console window). When a native extractor can't read an
-//! archive's directory or one of its compression methods, or the format is
-//! something else (e.g. .tar.gz, .exe self-extractors), we fall back to an
+//! `extractFull`). Here zip, 7z, rar, tar and single files compressed with
+//! gzip, bzip2, xz, lzma or Zstandard are extracted natively (no process
+//! spawn, no console window), also when split into `.001`, `.002`… When a
+//! native extractor can't read an archive's directory or one of its
+//! compression methods, or the format is something else (.cab, .lzh, .arj,
+//! .Z, zips split into .z01…, .exe self-extractors), we fall back to an
 //! external 7-Zip binary when one can be found.
 //!
 //! Like 7-Zip, an extraction goes on past damaged entries and reports them
@@ -22,11 +24,19 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::install::Cancelled;
 
+mod packed;
+mod tar;
+
+use packed::{Packing, Volumes};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveKind {
     Zip,
     SevenZ,
     Rar,
+    Tar,
+    /// One compressed file, or a compressed tar.
+    Packed(Packing),
     Other,
 }
 
@@ -35,10 +45,15 @@ const ZIP_EMPTY_MAGIC: &[u8] = b"PK\x05\x06";
 const SEVEN_Z_MAGIC: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const RAR_MAGIC: &[u8] = b"Rar!\x1A\x07";
 
+fn first_bytes(path: &Path, count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    // What can't be read is no archive we know.
+    let _ = File::open(path).and_then(|f| f.take(count as u64).read_to_end(&mut out));
+    out
+}
+
 fn magic(path: &Path) -> Vec<u8> {
-    let mut magic = [0u8; 8];
-    let read = File::open(path).and_then(|mut f| f.read(&mut magic)).unwrap_or(0);
-    magic[..read].to_vec()
+    first_bytes(path, 8)
 }
 
 /// Sniff the archive type from its magic bytes (falls back to the extension).
@@ -53,24 +68,39 @@ pub fn detect(path: &Path) -> ArchiveKind {
     if magic.starts_with(RAR_MAGIC) {
         return ArchiveKind::Rar;
     }
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("zip") => ArchiveKind::Zip,
-        Some("7z") => ArchiveKind::SevenZ,
-        Some("rar") => ArchiveKind::Rar,
-        _ => ArchiveKind::Other,
+    if let Some(packing) = Packing::by_magic(&magic) {
+        return ArchiveKind::Packed(packing);
+    }
+    if tar::is_header(&first_bytes(path, tar::BLOCK)) {
+        return ArchiveKind::Tar;
+    }
+    let extension = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    match extension.as_str() {
+        "zip" => ArchiveKind::Zip,
+        "7z" => ArchiveKind::SevenZ,
+        "rar" => ArchiveKind::Rar,
+        "tar" => ArchiveKind::Tar,
+        other => Packing::by_extension(other).map_or(ArchiveKind::Other, ArchiveKind::Packed),
     }
 }
 
-/// Is this file name something we would try to extract (used for nested archives)?
+/// Upstream's list (`util/archives.ts`): zip, 7z, rar and what is split or
+/// packed otherwise, then the mod formats that are one of these.
+const ARCHIVE_EXTENSIONS: &[&str] = &[
+    "zip", "7z", "rar", "tar", "gz", "gzip", "tgz", "bz2", "bzip2", "tbz2", "xz", "txz", "lzma", "lzh", "z", "zst", "zstd", "cab", "arj",
+    "z01", "r00", "001", "fomod", "dazip",
+];
+
+/// Whether a file of this name is taken for an archive (upstream `knownArchiveExt`).
 pub fn is_archive_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".zip", ".7z", ".rar"].iter().any(|ext| lower.ends_with(ext))
+    let extension = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, e)| e.to_ascii_lowercase());
+    extension.is_some_and(|e| ARCHIVE_EXTENSIONS.contains(&e.as_str()))
 }
+
+/// A format only 7-Zip reads, and there is none. The archive isn't damaged.
+#[derive(Debug, thiserror::Error)]
+#[error("\"{0}\": unsupported archive format. With 7-Zip installed, Vortex RS can open it.")]
+pub struct Needs7Zip(String);
 
 /// What an extraction did (upstream node-7z's `{ code, errors }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -170,7 +200,11 @@ fn extract_using(
     let native = match detect(archive) {
         ArchiveKind::Zip => extract_zip(archive, dest, &mut passwords)?,
         ArchiveKind::SevenZ => extract_7z(archive, dest, &mut passwords)?,
+        // UnRAR reads RAR's own volumes, not a file cut into pieces.
+        ArchiveKind::Rar if packed::is_split(archive) => Native::failed(Vec::new(), true),
         ArchiveKind::Rar => extract_rar(archive, dest, &mut passwords)?,
+        ArchiveKind::Tar => extract_tar(archive, dest, stop)?,
+        ArchiveKind::Packed(packing) => packed::extract(archive, dest, packing, stop)?,
         ArchiveKind::Other => Native::failed(Vec::new(), true),
     };
     if !native.try_seven_zip || native.extraction.disk_full {
@@ -178,7 +212,7 @@ fn extract_using(
     }
     let Some(seven_zip) = seven_zip else {
         if native.extraction.errors.is_empty() {
-            bail!("extracting {}: unsupported archive format", archive.display());
+            bail!(Needs7Zip(archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         }
         return Ok(native.extraction);
     };
@@ -302,11 +336,23 @@ fn unreadable(kind: &str, archive: &Path, signature: &[u8]) -> Vec<String> {
     }
 }
 
+fn extract_tar(archive: &Path, dest: &Path, stop: &dyn Fn() -> bool) -> Result<Native> {
+    let mut reader = match Volumes::open(archive) {
+        Ok(volumes) => BufReader::with_capacity(COPY_BUFFER, volumes),
+        Err(e) => return Ok(Native::failed(vec![open_error(archive, &e)], false)),
+    };
+    let first = first_bytes(archive, tar::BLOCK);
+    if !tar::is_header(&first) && first.iter().any(|b| *b != 0) {
+        return Ok(Native::failed(vec!["Cannot open the file as [tar] archive".to_string(), "Is not archive".to_string()], true));
+    }
+    tar::extract(&mut reader, dest, stop)
+}
+
 /// What 7-Zip says when the password opens no header.
 const WRONG_PASSWORD_HEADERS: &str = "Cannot open encrypted archive. Wrong password?";
 
 fn extract_zip(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result<Native> {
-    let file = match File::open(archive) {
+    let file = match Volumes::open(archive) {
         Ok(f) => f,
         Err(e) => return Ok(Native::failed(vec![open_error(archive, &e)], false)),
     };
@@ -407,7 +453,7 @@ fn extract_7z(archive: &Path, dest: &Path, passwords: &mut Passwords) -> Result<
     loop {
         let encrypted = passwords.known().is_some();
         let password = passwords.known().map(sevenz_rust2::Password::from).unwrap_or_else(sevenz_rust2::Password::empty);
-        let mut source = match File::open(archive) {
+        let mut source = match Volumes::open(archive) {
             Ok(f) => BufReader::with_capacity(COPY_BUFFER, f),
             Err(e) => return Ok(Native::failed(vec![open_error(archive, &e)], false)),
         };

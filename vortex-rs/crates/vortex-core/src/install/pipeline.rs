@@ -306,7 +306,7 @@ fn extract_archive(req: &InstallRequest, archive: &Path, extract_dir: &Path, top
         let extraction = match crate::archive::extract_with(archive, extract_dir, &mut ask, &stop) {
             Ok(extraction) => extraction,
             Err(e) if DiskFull::caused(&e) => return Err(e.context(DiskFull::at(extract_dir))),
-            Err(e) if Cancelled::caused(&e) || e.is::<NoPassword>() => return Err(e),
+            Err(e) if Cancelled::caused(&e) || e.is::<NoPassword>() || e.is::<crate::archive::Needs7Zip>() => return Err(e),
             Err(e) => return Err(e.context(ArchiveBroken)),
         };
         if extraction.errors.is_empty() {
@@ -894,6 +894,17 @@ mod tests {
         assert!(format!("{err:#}").contains("Unexpected end of archive"), "{err:#}");
         assert!(answers.titles().is_empty());
 
+        // Not damaged, only not for us: it isn't to be deleted or downloaded again.
+        if crate::archive::find_external_7z().is_none() {
+            let cab = tmp.path().join("old.cab");
+            fs::write(&cab, b"MSCF\0\0\0\0 a cabinet").unwrap();
+            let answers = Answers::default();
+            let err = install_archive(tmp.path(), &cab, Some(&answers), false).unwrap_err();
+            assert!(err.downcast_ref::<ArchiveBroken>().is_none(), "{err:#}");
+            assert!(format!("{err:#}").contains("With 7-Zip installed"), "{err:#}");
+            assert!(answers.titles().is_empty());
+        }
+
         // Upstream's avoid list.
         let dll = tmp.path().join("x.dll");
         fs::write(&dll, b"MZ").unwrap();
@@ -934,8 +945,61 @@ mod tests {
         let anyway = Click(super::super::csharp::INSTALL_ANYWAY, Default::default());
         let out = install_files("skyrimse", &files, Some(&anyway)).unwrap();
         assert_eq!(out.installer, "gamebryo-basic");
-        // New Vegas would run the script, which Vortex RS can't.
+        // New Vegas would run the script, which Vortex RS can't (it isn't C#).
         let err = install_files("falloutnv", &files, Some(&anyway)).unwrap_err();
         assert!(format!("{err:#}").contains("C# script"), "{err:#}");
+    }
+
+    #[test]
+    fn csharp_scripts_are_acted_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Glow-7-1-0");
+        for (file, text) in [
+            ("Glow/fomod/script.cs", concat!(
+                "using System;\nusing fomm.Scripting;\nclass Script : FalloutNewVegasBaseScript {\n",
+                "  static bool OnActivate() {\n",
+                "    CopyDataFile(\"core/Glow.esp\", \"Glow.esp\");\n",
+                "    if (MessageBox(\"Brighter?\", \"Glow\", MessageBoxButtons.YesNo) == DialogResult.Yes)\n",
+                "      CopyDataFile(\"bright\\\\glow.DDS\", \"Data\\\\textures\\\\glow.dds\");\n",
+                "    return true;\n  }\n}\n",
+            )),
+            ("Glow/core/Glow.esp", "esp"),
+            ("Glow/bright/Glow.dds", "bright"),
+            ("Glow/unused.txt", "x"),
+        ] {
+            let path = src.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let game = crate::games::by_id("falloutnv").unwrap();
+        let (game_dir, staging) = (tmp.path().join("game"), tmp.path().join("staging"));
+        fs::create_dir_all(&game_dir).unwrap();
+        let run = |prompt: &dyn FomodPrompt| {
+            install(&InstallRequest {
+                archive: &src,
+                game: game.as_ref(),
+                game_dir: &game_dir,
+                staging_root: &staging,
+                folder: "m",
+                mod_name: "Glow",
+                choices: None,
+                file_list: None,
+                unattended: false,
+                prompt: Some(prompt),
+                nexus_mod_id: None,
+            })
+        };
+        let user = Answers::new(&[(super::super::csharp::INSTALL_ANYWAY, ""), ("Yes", "")]);
+        let out = run(&user).unwrap();
+        assert_eq!((out.installer.as_str(), out.file_count), ("fomod-csharp", 2));
+        assert_eq!(user.titles(), ["Unsafe Mod Detected", "Glow"]);
+        assert_eq!(fs::read_to_string(staging.join("m/textures/glow.dds")).unwrap(), "bright");
+        assert_eq!(list_files(&staging.join("m")), ["Glow.esp", "textures/", "textures/glow.dds"]);
+
+        // The question goes unanswered: cancelled, and nothing is left behind.
+        fs::remove_dir_all(staging.join("m")).unwrap();
+        let err = run(&Answers::new(&[(super::super::csharp::INSTALL_ANYWAY, "")])).unwrap_err();
+        assert!(super::super::Cancelled::caused(&err), "{err:#}");
+        assert_eq!(list_files(&staging), Vec::<String>::new());
     }
 }

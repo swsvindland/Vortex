@@ -12,6 +12,7 @@ use gpui_kit::*;
 use vortex_core::categories::{self, CategoryMap, Drop as Place};
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::theme::palette;
@@ -33,8 +34,8 @@ pub struct CategoriesUi {
 
 impl CategoriesUi {
     pub fn new(window: &mut Window, cx: &mut Context<MainView>, subs: &mut Vec<Subscription>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter categories..."));
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add category name..."));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter categories...")));
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Add category name...")));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         subs.push(cx.subscribe_in(&filter, window, |_, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
@@ -247,7 +248,7 @@ impl MainView {
                     .small()
                     .ghost()
                     .icon(icon(if all_expanded { "chevrons-down-up" } else { "chevrons-up-down" }))
-                    .label(if all_expanded { "Collapse All" } else { "Expand All" })
+                    .label(if all_expanded { t("Collapse All") } else { t("Expand All") })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mods_ui.categories.expanded = if all_expanded { HashSet::new() } else { with_children.iter().cloned().collect() };
                         cx.notify();
@@ -258,16 +259,16 @@ impl MainView {
                     .small()
                     .ghost()
                     .icon(icon(if show_empty { "eye-off" } else { "eye" }))
-                    .label(if show_empty { "Hide Empty" } else { "Show Empty" })
+                    .label(if show_empty { t("Hide Empty") } else { t("Show Empty") })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.mods_ui.categories.show_empty = !this.mods_ui.categories.show_empty;
                         cx.notify();
                     })),
             )
-            .child(nav::button("cat-add-top").small().ghost().icon(icon("folder-plus")).label("Add Top Level").on_click(cx.listener(
+            .child(nav::button("cat-add-top").small().ghost().icon(icon("folder-plus")).label(t("Add Top Level")).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.start_adding_category(None, window, cx),
             )))
-            .child(nav::button("cat-sort").small().ghost().icon(icon("arrow-up-a-z")).label("Sort A-Z").on_click(cx.listener(
+            .child(nav::button("cat-sort").small().ghost().icon(icon("arrow-up-a-z")).label(t("Sort A-Z")).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     let _ = this.engine.edit_categories(categories::sort_alphabetically);
                     cx.notify();
@@ -278,10 +279,10 @@ impl MainView {
                     .small()
                     .ghost()
                     .icon(icon("download"))
-                    .label("Fetch from Nexus Mods")
+                    .label(t("Fetch from Nexus Mods"))
                     .loading(fetching)
                     .disabled(!logged_in || fetching)
-                    .tooltip(if logged_in { "Replace the Nexus Mods categories with the current ones (your own stay)" } else { "You must be logged in to use this feature." })
+                    .tooltip(if logged_in { t("Replace the Nexus Mods categories with the current ones (your own stay)") } else { t("You must be logged in to use this feature.") })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                         let engine = this.engine.clone();
                         this.engine.spawn(async move { engine.fetch_categories(true).await });
@@ -298,7 +299,7 @@ impl MainView {
                 .bg(p.danger_weak)
                 .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(title))
                 .child(div().text_size(px(12.)).text_color(p.text_moderate).child(detail))
-                .child(div().child(nav::button("cat-retry").xsmall().outline().label("Try again").on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                .child(div().child(nav::button("cat-retry").xsmall().outline().label(t("Try again")).on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                     let engine = this.engine.clone();
                     this.engine.spawn(async move { engine.fetch_categories(true).await });
                 }))))
@@ -306,8 +307,8 @@ impl MainView {
 
         let add_form = adding.map(|parent| {
             let title = match parent.as_ref().and_then(|p| cats.get(p)) {
-                Some(c) => format!("Add subcategory to {}", c.name),
-                None => "Category name".to_string(),
+                Some(c) => tr("Add subcategory to {{category}}", &[("category", c.name.to_string())]),
+                None => t("Category name"),
             };
             div()
                 .flex()
@@ -320,10 +321,10 @@ impl MainView {
                         .flex_row()
                         .gap_2()
                         .child(div().flex_1().child(nav::text_field(Input::new(&self.mods_ui.categories.name_input).small())))
-                        .child(nav::button("cat-create").small().primary().label("Create").disabled(name_len < 2).on_click(cx.listener(
+                        .child(nav::button("cat-create").small().primary().label(t("Create")).disabled(name_len < 2).on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.create_category(window, cx),
                         )))
-                        .child(nav::button("cat-create-cancel").small().ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(nav::button("cat-create-cancel").small().ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.mods_ui.categories.adding = None;
                             cx.notify();
                         }))),
@@ -339,19 +340,19 @@ impl MainView {
                 .py_8()
                 .child(icon("folder-tree").with_size(px(32.)).text_color(p.text_weak))
                 .child(div().text_size(px(14.)).text_color(p.text_moderate).child(if filter.trim().is_empty() {
-                    "No categories".to_string()
+                    t("No categories")
                 } else {
-                    format!("No categories matching \"{}\"", filter.trim())
+                    tr("No categories matching \"{{searchTerm}}\"", &[("searchTerm", filter.trim().to_string())])
                 }))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(nav::button("cat-empty-create").small().outline().label("Create Category").on_click(cx.listener(
+                        .child(nav::button("cat-empty-create").small().outline().label(t("Create Category")).on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.start_adding_category(None, window, cx),
                         )))
-                        .child(nav::button("cat-empty-sync").small().outline().label("Sync with Nexus Mods").disabled(!logged_in || fetching).on_click(
+                        .child(nav::button("cat-empty-sync").small().outline().label(t("Sync with Nexus Mods")).disabled(!logged_in || fetching).on_click(
                             cx.listener(|this, _: &ClickEvent, _, _| {
                                 let engine = this.engine.clone();
                                 this.engine.spawn(async move { engine.fetch_categories(true).await });
@@ -368,12 +369,12 @@ impl MainView {
                 let descendants = categories::descendants(&cats, &id);
                 let sub = descendants.len().saturating_sub(1);
                 let nested_mods = nested.get(&id).copied().unwrap_or(0).saturating_sub(count);
-                let mut subtitle = if count == 0 { "Empty".to_string() } else { format!("{count} mod(s)") };
+                let mut subtitle = if count == 0 { t("Empty") } else { tr("{{ count }} mod(s)", &[("count", count.to_string())]) };
                 if sub > 0 {
-                    subtitle.push_str(&format!(" ({sub} sub-categories with {nested_mods} mod(s))"));
+                    subtitle.push_str(&tr(" ({{ sub }} sub-categories with {{ nested }} mod(s))", &[("sub", sub.to_string()), ("nested", nested_mods.to_string())]));
                 }
                 let expanded = self.mods_ui.categories.expanded.contains(&id);
-                let tip: SharedString = format!("Category ID: {id} - Order {}", cat.order).into();
+                let tip: SharedString = tr("Category ID: {{id}} - Order {{order}}", &[("id", id.to_string()), ("order", cat.order.to_string())]).into();
                 let zone = |which: &'static str, drop: Place| {
                     let target = id.clone();
                     div()
@@ -391,10 +392,10 @@ impl MainView {
                         .gap_2()
                         .h(px(30.))
                         .child(div().w(px(240.)).child(nav::text_field(Input::new(&self.mods_ui.categories.rename_input).xsmall())))
-                        .child(nav::button(SharedString::from(format!("cat-rename-save-{k}"))).xsmall().primary().label("Save").on_click(cx.listener(
+                        .child(nav::button(SharedString::from(format!("cat-rename-save-{k}"))).xsmall().primary().label(t("Save")).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| this.save_category_rename(cx),
                         )))
-                        .child(nav::button(SharedString::from(format!("cat-rename-cancel-{k}"))).xsmall().ghost().label("Cancel").on_click(
+                        .child(nav::button(SharedString::from(format!("cat-rename-cancel-{k}"))).xsmall().ghost().label(t("Cancel")).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.mods_ui.categories.renaming = None;
                                 cx.notify();
@@ -436,7 +437,7 @@ impl MainView {
                         .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(p.text_subdued).child(subtitle))
                         .child(
                             icon_button(SharedString::from(format!("cat-edit-{k}")), "pencil", 22.)
-                                .tooltip(|window, cx| Tooltip::new("Edit").build(window, cx))
+                                .tooltip(|window, cx| Tooltip::new(t("Edit")).build(window, cx))
                                 .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.mods_ui.categories.renaming = Some(edit_id.clone());
                                     let name = name.clone();
@@ -449,12 +450,12 @@ impl MainView {
                         )
                         .child(
                             icon_button(SharedString::from(format!("cat-sub-{k}")), "folder-plus", 22.)
-                                .tooltip(|window, cx| Tooltip::new("New Sub-Category").build(window, cx))
+                                .tooltip(|window, cx| Tooltip::new(t("New Sub-Category")).build(window, cx))
                                 .nav().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.start_adding_category(Some(add_id.clone()), window, cx))),
                         )
                         .child(
                             icon_button(SharedString::from(format!("cat-delete-{k}")), "trash", 22.)
-                                .tooltip(|window, cx| Tooltip::new("Delete").build(window, cx))
+                                .tooltip(|window, cx| Tooltip::new(t("Delete")).build(window, cx))
                                 .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let _ = this.engine.edit_categories(|c| categories::remove(c, &delete_id));
                                     cx.notify();
@@ -494,7 +495,7 @@ impl MainView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Categories"))
+                    .child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t("Categories")))
                     .child(icon_button("categories-close", "x", 24.).nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.mods_ui.categories.close();
                         cx.notify();
@@ -507,7 +508,7 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_size(px(12.)).text_color(p.text_subdued).child("Filter categories"))
+                    .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("Filter categories")))
                     .child(nav::text_field(Input::new(&self.mods_ui.categories.filter).small().cleanable(true).prefix(icon("search").with_size(px(14.))))),
             )
             .children(add_form)

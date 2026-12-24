@@ -87,7 +87,7 @@ impl MainView {
             let _ = this.update(cx, |view, cx| {
                 if let Some(d) = view.extras.logs.as_mut() {
                     d.sessions = Some(result.map_err(|e| {
-                        view.engine.notify(vortex_core::engine::Level::Error, format!("Failed to read Vortex logs: {e:#}"));
+                        view.engine.notify(vortex_core::engine::Level::Error, tr("Failed to read Vortex logs: {{error}}", &[("error", format!("{e:#}"))]));
                         format!("{e:#}")
                     }));
                 }

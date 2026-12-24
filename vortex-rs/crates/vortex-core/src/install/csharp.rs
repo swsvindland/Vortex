@@ -8,23 +8,36 @@
 //! sandboxed .NET process); every other game installs such an archive like
 //! any other (its XML installer if it has one, else the basic install).
 //!
-//! Vortex RS runs no C# code. For those three games a script that does
-//! nothing but `PerformBasicInstall()` installs with the basic install,
-//! which is what the script would do; any other script is refused with a
-//! message, rather than installing every file of the archive.
+//! Vortex RS runs no C# code: nothing is compiled, and there is no .NET. For
+//! those three games it reads the script and acts out the common, harmless
+//! part of the language and of the script API itself (`parse`, `check`, `run`):
+//! questions, lists to pick from, plugin and version checks, and files copied
+//! out of the archive. A script that uses anything else is refused as a whole,
+//! before it asks or installs something. One that does nothing but
+//! `PerformBasicInstall()` is left to the basic install.
 
+mod check;
+mod parse;
+mod run;
+#[cfg(test)]
+#[path = "csharp/tests.rs"]
+mod script_tests;
+
+use std::io::Read as _;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::{Cancelled, FomodPrompt, InstallContext, Installer, Instruction, Question, QuestionKind, Supported, paths};
+use run::{Game, Job, Loader, Stop, run};
 
 /// Mods whose scripts upstream trusts, by game: no warning for these
 /// (upstream's allow list: the Mod Configuration Menu for New Vegas).
 const ALLOW_LIST: &[(&str, &[u64])] = &[("falloutnv", &[42507, 67870]), ("fallout3", &[]), ("oblivion", &[])];
 
-/// The games whose C# scripts upstream runs.
-const SCRIPT_GAMES: &[&str] = &["oblivion", "fallout3", "falloutnv"];
+/// The games whose C# scripts upstream runs, with their script extender
+/// (upstream `extenderForGame`).
+const SCRIPT_GAMES: &[(&str, &str)] = &[("oblivion", "obse"), ("fallout3", "fose"), ("falloutnv", "nvse")];
 
 /// Upstream's dialog buttons.
 pub const CANCEL: &str = "Cancel installation";
@@ -64,7 +77,7 @@ pub fn unsafe_mod_question(mod_name: &str) -> Question {
 
 /// Before an installer runs: warn about C# scripts as upstream does.
 /// `Err(Cancelled)` when the user cancels. Without anyone to ask, the
-/// install goes on: Vortex RS never runs the script.
+/// install goes on: no C# is ever run here.
 pub fn confirm(
     files: &[String],
     game_id: &str,
@@ -76,7 +89,7 @@ pub fn confirm(
         return Ok(());
     }
     let Some(prompt) = prompt else {
-        tracing::warn!(shown_name, "the archive has C# scripts; installing without asking (no one to ask, scripts are not run)");
+        tracing::warn!(shown_name, "the archive has C# scripts; installing without asking (no one to ask, no C# is run)");
         return Ok(());
     };
     // Upstream continues on anything but Cancel; a dialog closed unanswered cancels here.
@@ -114,7 +127,7 @@ impl Installer for CSharpScriptInstaller {
     }
 
     fn test(&self, files: &[String], ctx: &InstallContext) -> Result<Supported> {
-        if !SCRIPT_GAMES.contains(&ctx.game_id) {
+        if !SCRIPT_GAMES.iter().any(|(game, _)| *game == ctx.game_id) {
             return Ok(Supported::no());
         }
         let Some(script) = Self::script(files) else { return Ok(Supported::no()) };
@@ -125,22 +138,84 @@ impl Installer for CSharpScriptInstaller {
         Ok(Supported { supported: true, required_files: vec![script.clone()] })
     }
 
-    fn install(&self, _files: &[String], ctx: &InstallContext) -> Result<Vec<Instruction>> {
-        Ok(vec![Instruction::Error {
-            message: format!(
-                "\"{}\" installs through a C# script (fomod/script.cs), which Vortex RS can't run. \
-                 Install it with Vortex, or install its files by hand.",
-                ctx.mod_name
-            ),
-            fatal: true,
-        }])
+    fn install(&self, files: &[String], ctx: &InstallContext) -> Result<Vec<Instruction>> {
+        let script = Self::script(files).context("the archive has no fomod/script.cs")?;
+        let path = crate::spelling::on_disk(ctx.extracted, script);
+        let source = read_script(&path).with_context(|| format!("reading {}", path.display()))?;
+        let job = Job {
+            files,
+            root: &script[..script.len() - "fomod/script.cs".len()],
+            extracted: ctx.extracted,
+            mod_name: ctx.mod_name,
+            prompt: ctx.prompt,
+            game: &Installed { game_id: ctx.game_id, game_dir: ctx.game_dir },
+        };
+        tracing::info!(mod_name = ctx.mod_name, script = script.as_str(), "acting out the C# installer script");
+        match run(&source, &job) {
+            Ok(instructions) => Ok(instructions),
+            Err(Stop::Cancelled) => Err(Cancelled.into()),
+            Err(Stop::Refused(why)) => {
+                let line = if why.line > 0 { format!("line {}: ", why.line) } else { String::new() };
+                let message = format!(
+                    "\"{}\" installs through a C# script (fomod/script.cs), which Vortex RS can't run ({line}{}). \
+                     Install it with Vortex, or install its files by hand.",
+                    ctx.mod_name, why.what
+                );
+                Ok(vec![Instruction::Error { message, fatal: true }])
+            }
+        }
     }
+}
+
+/// The game as it is installed.
+struct Installed<'a> {
+    game_id: &'a str,
+    game_dir: &'a Path,
+}
+
+impl Installed<'_> {
+    fn loader_file(&self, extender: &str) -> Option<std::path::PathBuf> {
+        Some(crate::spelling::on_disk(self.game_dir, &format!("{extender}_loader.exe"))).filter(|p| p.is_file())
+    }
+}
+
+impl Game for Installed<'_> {
+    fn version(&self) -> Option<String> {
+        let version = crate::games::by_id(self.game_id)?.installed_version(self.game_dir)?;
+        version.split('-').next().map(String::from)
+    }
+
+    fn loader(&self, extender: &str) -> Loader {
+        match self.loader_file(extender) {
+            None => Loader::Missing,
+            Some(path) => crate::games::exe_product_version(&path).map_or(Loader::Unreadable, Loader::Version),
+        }
+    }
+
+    fn extender_present(&self) -> bool {
+        SCRIPT_GAMES.iter().any(|(game, extender)| *game == self.game_id && self.loader_file(extender).is_some())
+    }
+
+    fn plugins(&self) -> Result<Vec<(String, bool)>> {
+        let loot = crate::games::by_id(self.game_id).and_then(|g| g.loot()).context("the game has no plugins")?;
+        let rows = crate::games::gamebryo::plugins::list(&loot, self.game_dir, None, &Default::default())?;
+        Ok(rows.into_iter().map(|r| (r.name, r.enabled || r.native)).collect())
+    }
+}
+
+/// As much of a script as is ever looked at: a longer one is refused.
+const MAX_FILE: u64 = 4 << 20;
+
+fn read_script(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_FILE).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Does the script's `OnActivate` do nothing but `PerformBasicInstall()`?
 /// (The FOMM template many old scripts never changed.)
 fn only_basic_install(script: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(script) else { return false };
+    let Ok(bytes) = read_script(script) else { return false };
     let text = String::from_utf8_lossy(&bytes);
     let code: String = strip_comments(&text).chars().filter(|c| !c.is_whitespace()).collect();
     let Some(start) = code.find("OnActivate()") else { return false };
@@ -243,12 +318,29 @@ mod tests {
         std::fs::write(dir.path().join("fomod/script.cs"), basic).unwrap();
         assert!(!CSharpScriptInstaller.test(&list, &ctx("falloutnv")).unwrap().supported);
 
-        let custom = basic.replace("PerformBasicInstall();", "if (GetFoseVersion() == null) return false;\n PerformBasicInstall();");
+        // Needs the script extender, which isn't there: the script ends itself.
+        let custom = basic.replace("PerformBasicInstall();", "if (GetNvseVersion() == null || !ScriptExtenderPresent()) return false;\n PerformBasicInstall();");
         std::fs::write(dir.path().join("fomod/script.cs"), custom).unwrap();
         assert!(CSharpScriptInstaller.test(&list, &ctx("falloutnv")).unwrap().supported);
         assert!(!CSharpScriptInstaller.test(&list, &ctx("skyrimse")).unwrap().supported, "other games: basic install");
+        assert!(Cancelled::caused(&CSharpScriptInstaller.install(&list, &ctx("falloutnv")).unwrap_err()));
+
+        // Far too long: refused without reading it all.
+        let path = dir.path().join("fomod/script.cs");
+        std::fs::File::create(&path).unwrap().set_len(20 << 20).unwrap();
+        assert_eq!(read_script(&path).unwrap().len() as u64, MAX_FILE);
         let out = CSharpScriptInstaller.install(&list, &ctx("falloutnv")).unwrap();
-        assert!(matches!(&out[..], [Instruction::Error { fatal: true, message }] if message.contains("can't run")));
+        assert!(matches!(&out[..], [Instruction::Error { fatal: true, message }] if message.contains("too long")), "{out:?}");
+
+        let deletes = basic.replace("PerformBasicInstall();", "System.IO.File.Delete(\"a\");\n PerformBasicInstall();");
+        std::fs::write(dir.path().join("fomod/script.cs"), deletes).unwrap();
+        let out = CSharpScriptInstaller.install(&list, &ctx("falloutnv")).unwrap();
+        let [Instruction::Error { fatal: true, message }] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(
+            message,
+            "\"My Mod\" installs through a C# script (fomod/script.cs), which Vortex RS can't run (line 7: \
+             \"System.IO.File.Delete\" isn't supported). Install it with Vortex, or install its files by hand."
+        );
     }
 
     #[test]

@@ -105,6 +105,7 @@ pub fn show(engine: &Arc<Engine>, kind: &str) {
         error: (kind == "failed").then(|| "2 mods could not be installed".into()),
         current_phase: None,
         paused: (kind == "paused").then(|| "C:\\".into()),
+        resumes: 0,
         cancel: Arc::new(AtomicBool::new(false)),
         instructions: Some(
             "Install on a clean game.\n\nAfter installing, launch the game once, then enable the HUD preset in the mod settings menu."

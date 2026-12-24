@@ -17,6 +17,7 @@ use vortex_core::download_queue::state_label;
 use vortex_core::state::{AfterDownload, DownloadOrigin, QueueState};
 
 use crate::app::{MainView, Page};
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::page_header;
 use crate::theme::palette;
@@ -40,7 +41,7 @@ struct QueueRow {
 }
 
 fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| Tooltip::new(text).build(window, cx)
+    move |window, cx| Tooltip::new(t(text)).build(window, cx)
 }
 
 impl MainView {
@@ -98,7 +99,7 @@ impl MainView {
             .flex_wrap()
             .justify_end()
             .gap_1()
-            .child(nav::button("download-url").ghost().small().icon(IconName::Plus).label("Download from URL").on_click(cx.listener(
+            .child(nav::button("download-url").ghost().small().icon(IconName::Plus).label(t("Download from URL")).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| {
                     this.download_url_open = !this.download_url_open;
                     if this.download_url_open {
@@ -112,13 +113,13 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(IconName::Eye)
-                    .label(if show_all { "View not-yet-installed Downloads" } else { "View All Downloads" })
+                    .label(if show_all { t("View not-yet-installed Downloads") } else { t("View All Downloads") })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.downloads_show_all = !this.downloads_show_all;
                         cx.notify();
                     })),
             )
-            .child(nav::button("open-downloads").ghost().small().icon(IconName::FolderOpen).label("Open Folder").on_click(cx.listener(
+            .child(nav::button("open-downloads").ghost().small().icon(IconName::FolderOpen).label(t("Open Folder")).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     if let Some(g) = this.engine.game() {
                         let path = this.engine.paths.downloads(g.id());
@@ -166,13 +167,13 @@ impl MainView {
                 .py_2()
                 .border_b_1()
                 .border_color(p.stroke_weak)
-                .child(div().text_size(px(12.)).text_color(p.text_subdued).child("Enter download URL"))
+                .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("Enter download URL")))
                 .child(div().flex_1().child(nav::text_field(Input::new(&self.download_url).small())))
-                .child(nav::button("download-url-cancel").ghost().small().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(nav::button("download-url-cancel").ghost().small().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.download_url_open = false;
                     cx.notify();
                 })))
-                .child(nav::button("download-url-go").primary().small().label("Download").on_click(cx.listener(
+                .child(nav::button("download-url-go").primary().small().label(t("Download")).on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| this.add_download_url(window, cx),
                 )))
         });
@@ -230,8 +231,8 @@ impl MainView {
                 if !has_any {
                     return d.child(empty_state(
                         "download",
-                        "No downloads yet",
-                        "Downloads from collections and the website show up here. Drop archives or links here to add them.",
+                        t("No downloads yet"),
+                        t("Downloads from collections and the website show up here. Drop archives or links here to add them."),
                     ));
                 }
                 d.child(
@@ -244,10 +245,10 @@ impl MainView {
                         .gap_3()
                         .border_b_1()
                         .border_color(p.stroke_weak)
-                        .child(th("Filename").flex_1().min_w_0())
-                        .child(th("Downloaded").w(px(130.)).flex_none())
-                        .child(th("File Size").w(px(100.)).flex_none())
-                        .child(th("Status").w(px(110.)).flex_none())
+                        .child(th(t("Filename")).flex_1().min_w_0())
+                        .child(th(t("Downloaded")).w(px(130.)).flex_none())
+                        .child(th(t("File Size")).w(px(100.)).flex_none())
+                        .child(th(t("Status")).w(px(110.)).flex_none())
                         .child(th("").w(px(150.)).flex_none()),
                 )
                 .child(
@@ -270,11 +271,11 @@ impl MainView {
             } else {
                 "…".into()
             };
-            format!("{:.0}% · {eta} left", frac * 100.)
+            tr("{{percent}}% · {{time}} left", &[("percent", format!("{:.0}", frac * 100.)), ("time", eta.to_string())])
         } else if q.size > 0 {
-            format!("{:.0}% · {}", frac * 100., q.label)
+            format!("{:.0}% · {}", frac * 100., t(q.label))
         } else {
-            q.label.to_string()
+            t(q.label)
         };
         let can_pause = q.running && !q.locked;
         let can_resume = !q.running && !q.locked && matches!(q.state, QueueState::Paused | QueueState::Downloading | QueueState::Pending);
@@ -390,7 +391,7 @@ impl MainView {
                     .child(div().flex_1().min_w_0().truncate().child(d.file_name.clone()))
                     .child(div().w(px(130.)).flex_none().text_color(p.text_subdued).child(crate::fmt::ago(d.finished_at)))
                     .child(div().w(px(100.)).flex_none().text_color(p.text_subdued).child(crate::fmt::bytes(d.size)))
-                    .child(div().w(px(110.)).flex_none().text_color(color).child(status))
+                    .child(div().w(px(110.)).flex_none().text_color(color).child(t(status)))
                     .child(
                         div()
                             .w(px(150.))

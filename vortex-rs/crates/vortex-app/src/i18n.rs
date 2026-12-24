@@ -42,6 +42,9 @@ const ENGLISH: &[&str] = &[
     include_str!("../../../../locales/en/support_bundle.json"),
 ];
 
+/// Plural forms of the texts only the port has.
+const OWN_ENGLISH: &str = include_str!("../locales/en/vortex_rs.json");
+
 /// The folders locale files are read from, the user's first.
 pub fn locale_dirs(data_root: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![data_root.join("locales")];
@@ -86,7 +89,7 @@ pub fn load(dirs: &[PathBuf], lang: &str) -> HashMap<String, String> {
         }
     }
     if lang == "en" {
-        for text in ENGLISH {
+        for text in ENGLISH.iter().chain([&OWN_ENGLISH]) {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
                 flatten("", &json, &mut out);
             }
@@ -171,8 +174,15 @@ impl Catalog {
     pub fn translate(&self, key: &str, args: &[(&str, String)]) -> String {
         let count = args.iter().find(|(k, _)| *k == "count").and_then(|(_, v)| v.parse::<i64>().ok());
         let plural = count.filter(|c| *c != 1).and_then(|_| self.lookup(&format!("{key}_plural")));
-        let text = plural.or_else(|| self.lookup(key)).map(String::as_str).unwrap_or(key);
-        interpolate(text, args)
+        let text = plural.or_else(|| self.lookup(key));
+        // Upstream's texts name "Vortex", ours "Vortex RS".
+        if text.is_none()
+            && key.contains("Vortex RS")
+            && let Some(theirs) = self.lookup(&key.replace("Vortex RS", "Vortex"))
+        {
+            return interpolate(&theirs.replace("Vortex", "Vortex RS"), args);
+        }
+        interpolate(text.map(String::as_str).unwrap_or(key), args)
     }
 }
 
@@ -240,6 +250,16 @@ mod tests {
         assert_eq!(interpolate("open {{", &[]), "open {{");
     }
 
+    /// Texts that differ from upstream's only in the app's name use
+    /// upstream's translation.
+    #[test]
+    fn upstreams_name_in_translations() {
+        let strings = HashMap::from([("Hide Vortex".to_string(), "Vortex ausblenden".to_string())]);
+        let c = Catalog { strings, english: HashMap::new() };
+        assert_eq!(c.translate("Hide Vortex RS", &[]), "Vortex RS ausblenden");
+        assert_eq!(c.translate("Close Vortex RS", &[]), "Close Vortex RS");
+    }
+
     #[test]
     fn reads_upstream_locale_folders() {
         let tmp = tempfile::tempdir().unwrap();
@@ -259,5 +279,85 @@ mod tests {
         // Upstream's English files are built in.
         let english = load(&[], "en");
         assert_eq!(english.get("{{ count }} comments_plural").map(String::as_str), Some("{{ count }} comments"));
+        // And the plurals only the port needs.
+        let c = Catalog { strings: HashMap::new(), english };
+        assert_eq!(c.translate("{{count}} mod needs attention", &[("count", "1".into())]), "1 mod needs attention");
+        assert_eq!(c.translate("{{count}} mod needs attention", &[("count", "2".into())]), "2 mods need attention");
+    }
+
+    /// The app's sources, without their tests: `(file, text)`.
+    fn sources() -> Vec<(String, String)> {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files = |dir: &Path| std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs"));
+        let mut out: Vec<(String, String)> = files(&src)
+            .chain(files(&src.join("pages")))
+            .map(|p| {
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("#[cfg(test)]\nmod tests").next().unwrap().to_string();
+                (p.file_name().unwrap().to_string_lossy().to_string(), code)
+            })
+            // Pretend states for screenshots; this file's own docs.
+            .filter(|(name, _)| !["demo.rs", "i18n.rs"].contains(&name.as_str()))
+            .collect();
+        out.sort();
+        assert!(out.len() > 40);
+        out
+    }
+
+    /// Texts put on the screen without a lookup.
+    #[test]
+    fn every_text_goes_through_the_lookup() {
+        let put = r#"(?:child|label|tooltip|placeholder|search_placeholder|Tooltip::new|PopupMenuItem::new|section_title|pill|th|label_value)"#;
+        let literal = regex::Regex::new(&format!(r#"\b{put}\(\s*(?:format!\(\s*)?"((?:[^"\\]|\\.)*)""#)).unwrap();
+        let word = regex::Regex::new("[A-Za-z]{2}").unwrap();
+        let value = regex::Regex::new(r"\{[^}]*\}").unwrap();
+        // Addresses and the app's name are no texts.
+        let ours = |text: &str| !word.is_match(&value.replace_all(text, "")) || text.starts_with("https://") || text.starts_with("Vortex RS");
+        let plain: Vec<String> = sources()
+            .iter()
+            // Plain so far: its rewrite is under way elsewhere.
+            .filter(|(name, _)| name != "health_check.rs")
+            .flat_map(|(name, code)| literal.captures_iter(code).filter(|c| !ours(&c[1])).map(|c| format!("{name}: {}", &c[1])).collect::<Vec<_>>())
+            .collect();
+        assert!(plain.is_empty(), "{} texts without t(..):\n{}", plain.len(), plain.join("\n"));
+    }
+
+    /// A key like `browse::refresh` has a text of its own, and every
+    /// placeholder of a text gets a value.
+    #[test]
+    fn keys_have_texts_and_values() {
+        let english = load(&[], "en");
+        let call = regex::Regex::new(r#"\b(tr?)\(\s*"((?:[^"\\]|\\.)*)"(?:,\s*&\[([^\]]*))?"#).unwrap();
+        let nested = regex::Regex::new(r"^[A-Za-z_]+(::[A-Za-z_]+)+$").unwrap();
+        let hole = regex::Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap();
+        let mut wrong = Vec::new();
+        for (name, code) in sources() {
+            for c in call.captures_iter(&code) {
+                let key = c[2].replace("\\\"", "\"").replace("\\n", "\n");
+                let text = english.get(&key).cloned();
+                if nested.is_match(&key) && text.is_none() {
+                    wrong.push(format!("{name}: no English for {key}"));
+                }
+                let args = c.get(3).map_or("", |m| m.as_str());
+                for hole in hole.captures_iter(&text.unwrap_or(key.clone())) {
+                    // Values from a variable can't be seen here.
+                    if &c[1] == "t" || (c.get(3).is_some() && !args.contains(&format!("(\"{}\"", &hole[1])) && !args.contains("..")) {
+                        wrong.push(format!("{name}: nothing for {} in {key:?}", &hole[1]));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The port's own plurals belong to texts the app has.
+    #[test]
+    fn own_plurals_are_used() {
+        let own: serde_json::Map<String, serde_json::Value> = serde_json::from_str(OWN_ENGLISH).unwrap();
+        let code: String = sources().into_iter().map(|(_, code)| code.replace("\\\"", "\"").replace("\\n", "\n")).collect();
+        for key in own.keys() {
+            let singular = key.strip_suffix("_plural").unwrap_or(key);
+            assert!(code.contains(singular), "{key}: not in the app");
+        }
     }
 }

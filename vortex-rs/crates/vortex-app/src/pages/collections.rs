@@ -12,6 +12,7 @@ use vortex_core::engine::{CollectionInstall, InstallStage, MemberStatus, MemberV
 use vortex_core::progress::{RemovalProgress, RemovalStep};
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::MemberFilter;
 use crate::pages::{page_body, page_header};
@@ -84,21 +85,27 @@ pub(crate) fn tile_art(slug: &str, name: &str, author: &str, revision: u32, mods
                         .flex()
                         .flex_row()
                         .gap_1()
-                        .when_some(status, |d, (label, color)| d.child(pill(label.to_string(), color, p.text_strong)))
-                        .child(pill(format!("Rev {revision}"), p.panel_dark, p.text_moderate)),
+                        .when_some(status, |d, (label, color)| d.child(pill(t(label), color, p.text_strong)))
+                        .child(pill(tr("Rev {{revision}}", &[("revision", revision.to_string())]), p.panel_dark, p.text_moderate)),
                 )
                 .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).line_clamp(2).child(name.to_string()))
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(p.text_disabled)
-                        .child(format!("BY {} · {mods} MODS", author.to_uppercase())),
+                        .child(tr("BY {{author}} · {{mods}} MODS", &[("author", author.to_uppercase()), ("mods", mods.to_string())])),
                 ),
         )
 }
 
 impl MainView {
     pub fn render_collections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(id) = self.workshop.editing.clone().filter(|_| self.workshop.shown && self.selected_collection.is_none()) {
+            if let Some(page) = self.render_workshop_edit(&id, window, cx) {
+                return page;
+            }
+            self.workshop.editing = None;
+        }
         if let Some(slug) = self.selected_collection.clone() {
             let exists = {
                 let s = self.engine.snapshot();
@@ -123,9 +130,9 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child("Add a collection"))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(t("Add a collection")))
             .child(div().text_size(px(12.)).text_color(p.text_subdued).child(
-                "Paste a collection link from nexusmods.com. With link handling turned on (Settings), the website's \"Add to Vortex\" button works too. Once it is downloaded you choose the profile it installs into.",
+                t("Paste a collection link from nexusmods.com. With link handling turned on (Settings), the website's \"Add to Vortex\" button works too. Once it is downloaded you choose the profile it installs into."),
             ))
             .child(
                 div()
@@ -138,16 +145,16 @@ impl MainView {
                         nav::button("add-collection")
                             .primary()
                             .icon(IconName::Plus)
-                            .label("Add")
+                            .label(t("Add"))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_collection_from_input(window, cx))),
                     ),
             )
-            .when(!logged_in, |d| d.child(div().text_size(px(12.)).text_color(p.warning).child("Log in to Nexus Mods first (top right).")));
+            .when(!logged_in, |d| d.child(div().text_size(px(12.)).text_color(p.warning).child(t("Log in to Nexus Mods first (top right)."))));
 
         let grid = if tiles.is_empty() {
             div()
                 .h(px(260.))
-                .child(empty_state("library", "No collections yet", "Collections you add show up here, with their install progress."))
+                .child(empty_state("library", t("No collections yet"), t("Collections you add show up here, with their install progress.")))
         } else {
             let mut grid = div().flex().flex_row().flex_wrap().gap_3();
             for t in tiles {
@@ -168,13 +175,18 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(IconName::ExternalLink)
-                    .label("Browse collections")
+                    .label(t("Browse collections"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         let domain = this.engine.game().map(|g| g.nexus_domain().to_string()).unwrap_or_default();
                         cx.open_url(&format!("https://next.nexusmods.com/{domain}/collections"));
                     })),
             ))
-            .child(page_body("collections-body").children(removal).child(add_panel).child(grid))
+            .child(self.collection_tabs(cx))
+            .child(if self.workshop.shown {
+                self.render_workshop(cx)
+            } else {
+                page_body("collections-body").children(removal).child(add_panel).child(grid).into_any_element()
+            })
             .into_any_element()
     }
 
@@ -283,7 +295,7 @@ impl MainView {
                         optional: false,
                         source: if m.nexus.is_some() { "Nexus Mods" } else { "Bundled" },
                         status: MemberStatus::Installed,
-                        message: if m.enabled { m.partly_usable().map(String::from) } else { Some("Disabled".to_string()) },
+                        message: if m.enabled { m.partly_usable().map(String::from) } else { Some(t("Disabled")) },
                         size: m.archive_size,
                         progress: None,
                         mod_id: Some(m.id.clone()),
@@ -363,10 +375,10 @@ impl MainView {
             .flex_wrap()
             .justify_end()
             .gap_1()
-            .child(nav::button("collection-web").ghost().small().icon(IconName::ExternalLink).label("View on Nexus Mods").on_click(move |_, _, cx| cx.open_url(&page_url)))
+            .child(nav::button("collection-web").ghost().small().icon(IconName::ExternalLink).label(t("View on Nexus Mods")).on_click(move |_, _, cx| cx.open_url(&page_url)))
             .child(manage)
             .when(running, |d| {
-                let label = if cancelling { "Cancelling…" } else { "Cancel" };
+                let label = if cancelling { t("Cancelling…") } else { t("Cancel") };
                 d.child(nav::button("collection-cancel").ghost().small().icon(IconName::Close).label(label).disabled(cancelling).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, _, cx| {
@@ -376,13 +388,13 @@ impl MainView {
                 })))
             })
             .when(stage == Some(InstallStage::Added), |d| {
-                d.child(nav::button("collection-install").primary().small().icon(IconName::ArrowDown).label("Install").on_click(cx.listener({
+                d.child(nav::button("collection-install").primary().small().icon(IconName::ArrowDown).label(t("Install")).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, window, cx| this.open_collection_query(&slug, window, cx)
                 })))
             })
             .when(resumable, |d| {
-                let label = if retry { "Retry failed mods" } else { "Resume install" };
+                let label = if retry { t("Retry failed mods") } else { t("Resume install") };
                 d.child(nav::button("collection-resume").primary().small().icon(IconName::RefreshCw).label(label).on_click(cx.listener({
                     let slug = slug_owned.clone();
                     move |this, _: &ClickEvent, _, cx| {
@@ -407,7 +419,7 @@ impl MainView {
             .cursor_pointer()
             .hover(|s| s.text_color(p.primary_hover))
             .child(icon("chevron-left").with_size(px(14.)))
-            .child("View all collections")
+            .child(t("View All Collections"))
             .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.selected_collection = None;
                 cx.notify();
@@ -437,18 +449,14 @@ impl MainView {
                 .py_2()
                 .text_size(px(12.))
                 .text_color(p.text_subdued)
-                .child(format!(
-                    "Showing {} of {total_members} mods: {}",
-                    self.detail_members.len(),
-                    if filter == MemberFilter::Failed { "failed" } else { "optional" }
-                ))
+                .child(tr("Showing {{shown}} of {{total}} mods: {{kind}}", &[("shown", self.detail_members.len().to_string()), ("total", total_members.to_string()), ("kind", if filter == MemberFilter::Failed { t("failed") } else { t("optional") })]))
                 .child(
                     div()
                         .id("member-filter-clear")
                         .text_color(p.primary)
                         .cursor_pointer()
                         .hover(|s| s.text_color(p.primary_hover))
-                        .child("Show all")
+                        .child(t("Show all"))
                         .nav().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.member_filter = MemberFilter::All;
                             cx.notify();
@@ -464,7 +472,7 @@ impl MainView {
             .px_6()
             .border_b_1()
             .border_color(p.stroke_weak)
-            .children([(Tab::Mods, format!("Mods ({})", self.detail_members.len())), (Tab::Instructions, "Instructions".to_string())].into_iter().map(|(t, label)| {
+            .children([(Tab::Mods, tr("Mods ({{count}})", &[("count", self.detail_members.len().to_string())])), (Tab::Instructions, t("Instructions"))].into_iter().map(|(t, label)| {
                 let active = tab == t;
                 div()
                     .id(SharedString::from(format!("tab-{label}")))
@@ -493,7 +501,7 @@ impl MainView {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(instructions.unwrap_or_else(|| "This collection has no install instructions.".into()))
+                .child(instructions.unwrap_or_else(|| t("This collection has no install instructions.")))
                 .children(mod_instructions)
                 .into_any_element(),
             // The reasons are long: each gets the room it needs.
@@ -513,13 +521,13 @@ impl MainView {
                         .gap_3()
                         .border_b_1()
                         .border_color(p.stroke_weak)
-                        .child(th("Status").w(px(150.)).flex_none())
-                        .child(th("Required").w(px(70.)).flex_none())
-                        .child(th("Name").flex_1().min_w_0())
-                        .child(th("Version").w(px(100.)).flex_none())
-                        .child(th("Source").w(px(90.)).flex_none())
-                        .child(th("Phase").w(px(50.)).flex_none())
-                        .child(th("Details").w(px(260.)).flex_none()),
+                        .child(th(t("Status")).w(px(150.)).flex_none())
+                        .child(th(t("Required")).w(px(70.)).flex_none())
+                        .child(th(t("Name")).flex_1().min_w_0())
+                        .child(th(t("Version")).w(px(100.)).flex_none())
+                        .child(th(t("Source")).w(px(90.)).flex_none())
+                        .child(th(t("Phase")).w(px(50.)).flex_none())
+                        .child(th(t("Details")).w(px(260.)).flex_none()),
                 )
                 .child(
                     div().flex_1().min_h_0().child(
@@ -540,7 +548,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(back)
-            .child(page_header("library", name, format!("By {author} · revision {revision}"), actions))
+            .child(page_header("library", name, tr("By {{author}} · revision {{revision}}", &[("author", author.to_string()), ("revision", revision.to_string())]), actions))
             .when_some(progress, |d, pr| d.child(pr))
             .child(tabs)
             .when_some(filter_bar.filter(|_| tab == Tab::Mods), |d, bar| d.child(bar))
@@ -551,7 +559,7 @@ impl MainView {
     /// "N mods need attention": shows those mods, with what went wrong.
     fn render_failed_link(&self, failed: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette();
-        let text = if failed == 1 { "1 mod needs attention".to_string() } else { format!("{failed} mods need attention") };
+        let text = tr("{{count}} mod needs attention", &[("count", failed.to_string())]);
         let showing = self.member_filter == MemberFilter::Failed && self.collection_tab == Tab::Mods;
         div().flex().child(
             div()
@@ -609,13 +617,13 @@ impl MainView {
                                 .gap_2()
                                 .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(m.name.clone()))
                                 .child(div().flex_none().text_size(px(12.)).text_color(p.text_subdued).child(m.version.clone()))
-                                .when(m.optional, |d| d.child(pill("Optional", p.surface_high, p.text_moderate))),
+                                .when(m.optional, |d| d.child(pill(t("Optional"), p.surface_high, p.text_moderate))),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(p.text_moderate)
-                                .child(m.message.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "The reason is in the log.".into())),
+                                .child(m.message.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| t("The reason is in the log."))),
                         ),
                 )
         });
@@ -625,7 +633,7 @@ impl MainView {
             .min_h_0()
             .overflow_y_scroll().nav_scroll()
             .children(rows)
-            .when(self.detail_members.is_empty(), |d| d.child(empty_state("circle-check", "No mods failed", "Every mod of this collection is in order.")))
+            .when(self.detail_members.is_empty(), |d| d.child(empty_state("circle-check", t("No mods failed"), t("Every mod of this collection is in order."))))
     }
 
     /// How far the removal of a collection is.
@@ -640,8 +648,8 @@ impl MainView {
         let fraction = if total > 0 { done as f32 / total as f32 } else { 0. };
         let doing = match r.step {
             // The files are out; the load order and the game's own steps follow.
-            RemovalStep::Undeploying if total > 0 && done >= total => "Updating the load order",
-            step => step.label(),
+            RemovalStep::Undeploying if total > 0 && done >= total => t("Updating the load order"),
+            step => t(step.label()),
         };
         div()
             .flex()
@@ -654,14 +662,14 @@ impl MainView {
                     .items_center()
                     .gap_3()
                     .child(div().size(px(8.)).flex_none().rounded_full().bg(p.info))
-                    .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(format!("Removing {}", r.name)))
+                    .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(tr("Removing {{name}}", &[("name", r.name.to_string())])))
                     .child(div().flex_1())
                     .child(
                         div()
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(p.text_subdued)
-                            .child(format!("{} elapsed", crate::fmt::duration(r.started.elapsed()))),
+                            .child(tr("{{time}} elapsed", &[("time", crate::fmt::duration(r.started.elapsed()))])),
                     ),
             )
             .child(
@@ -670,8 +678,8 @@ impl MainView {
                     .flex_row()
                     .justify_between()
                     .text_size(px(12.))
-                    .child(div().text_color(p.text_moderate).child(format!("Step {} of {steps}: {doing}", r.step.number())))
-                    .child(div().text_color(p.text_subdued).child(if total > 0 { format!("{done} of {total}") } else { String::new() })),
+                    .child(div().text_color(p.text_moderate).child(tr("Step {{step}} of {{steps}}: {{doing}}", &[("step", r.step.number().to_string()), ("steps", steps.to_string()), ("doing", doing)])))
+                    .child(div().text_color(p.text_subdued).child(if total > 0 { tr("{{ pos }} of {{ total }}", &[("pos", done.to_string()), ("total", total.to_string())]) } else { String::new() })),
             )
             .child(progress_bar(((r.step.number() - 1) as f32 + fraction.min(1.)) / steps as f32, p.legacy_orange))
     }
@@ -717,10 +725,8 @@ impl MainView {
                 .border_1()
                 .border_color(p.warning)
                 .child(div().flex_none().text_color(p.warning).child(icon("triangle-alert").with_size(px(16.))))
-                .child(div().flex_1().min_w_0().text_size(px(13.)).child(format!(
-                    "There is not enough space on {volume}. Free up some space, then click Resume: the install goes on where it stopped."
-                )))
-                .child(nav::button("collection-continue").primary().small().label("Resume").on_click(cx.listener(
+                .child(div().flex_1().min_w_0().text_size(px(13.)).child(tr("There is not enough space on {{volume}}. Free up some space, then click Resume: the install goes on where it stopped.", &[("volume", volume.to_string())])))
+                .child(nav::button("collection-continue").primary().small().label(t("Resume")).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.engine.continue_collection_install(&slug);
                         cx.notify();
@@ -745,14 +751,16 @@ impl MainView {
                     .child(div().size(px(8.)).rounded_full().bg(stage_color))
                     .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(i.status_label()))
                     .when_some(i.current_phase.filter(|_| i.stage.is_running()), |d, ph| {
-                        d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("phase {ph}")))
+                        d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(tr("Phase {{phase}}", &[("phase", ph.to_string())])))
                     })
                     .child(div().flex_1())
-                    .child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!(
-                        "{} elapsed{}",
-                        crate::fmt::duration(elapsed),
-                        if reused > 0 { format!(" · {reused} reused, not downloaded") } else { String::new() }
-                    ))),
+                    .child(div().text_size(px(12.)).text_color(p.text_subdued).child({
+                        let time = tr("{{time}} elapsed", &[("time", crate::fmt::duration(elapsed))]);
+                        match reused {
+                            0 => time,
+                            n => format!("{time} · {}", tr("{{count}} reused, not downloaded", &[("count", n.to_string())])),
+                        }
+                    })),
             )
             .children(paused)
             .when_some(i.error.clone(), |d, e| d.child(div().text_size(px(12.)).text_color(p.danger).child(e)))
@@ -773,9 +781,9 @@ impl MainView {
                                     .flex_row()
                                     .justify_between()
                                     .text_size(px(12.))
-                                    .child(div().text_color(p.text_moderate).child(format!("Downloading {downloaded}/{n}")))
+                                    .child(div().text_color(p.text_moderate).child(tr("Downloading {{done}}/{{total}}", &[("done", downloaded.to_string()), ("total", n.to_string())])))
                                     .child(div().text_color(p.text_subdued).child(if downloading > 0 {
-                                        format!("{downloading} active · {} / {} · {}", crate::fmt::bytes(received), crate::fmt::bytes(total), crate::fmt::speed(self.speed_now))
+                                        tr("{{count}} active · {{received}} / {{total}} · {{speed}}", &[("count", downloading.to_string()), ("received", crate::fmt::bytes(received)), ("total", crate::fmt::bytes(total)), ("speed", crate::fmt::speed(self.speed_now))])
                                     } else {
                                         String::new()
                                     })),
@@ -794,7 +802,7 @@ impl MainView {
                                     .flex_row()
                                     .justify_between()
                                     .text_size(px(12.))
-                                    .child(div().text_color(p.text_moderate).child(format!("Installing {installed}/{n}")))
+                                    .child(div().text_color(p.text_moderate).child(tr("Installing {{done}}/{{total}}", &[("done", installed.to_string()), ("total", n.to_string())])))
                                     .child(div().text_color(p.text_subdued).truncate().child(installing.join(", "))),
                             )
                             .child(progress_bar(installed as f32 / n as f32, p.success)),
@@ -836,7 +844,7 @@ impl MainView {
                         .into_any_element()
                 }
                 _ => {
-                    let text = SharedString::from(m.message.clone().or(m.reused.map(|r| format!("Reused: {r}"))).unwrap_or_default());
+                    let text = SharedString::from(m.message.clone().or(m.reused.map(|r| tr("Reused: {{reason}}", &[("reason", r.to_string())]))).unwrap_or_default());
                     div()
                         .id(("member-detail", ix))
                         .truncate()
@@ -871,9 +879,9 @@ impl MainView {
                             .gap_2()
                             .text_color(color)
                             .child(icon(ic).with_size(px(14.)))
-                            .child(m.status.label()),
+                            .child(t(m.status.label())),
                     )
-                    .child(div().w(px(70.)).flex_none().text_color(p.text_subdued).child(if m.optional { "Optional" } else { "Required" }))
+                    .child(div().w(px(70.)).flex_none().text_color(p.text_subdued).child(if m.optional { t("Optional") } else { t("Required") }))
                     .child(
                         div()
                             .flex_1()
@@ -887,13 +895,13 @@ impl MainView {
                                 let (slug, name) = (slug.clone(), m.name.clone());
                                 d.child(
                                     crate::widgets::icon_button(("member-instructions", ix), "book-open", 20.)
-                                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Instructions").build(window, cx))
+                                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Instructions")).build(window, cx))
                                         .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reopen_instructions(&slug, &name, &text, cx))),
                                 )
                             }),
                     )
                     .child(div().w(px(100.)).flex_none().truncate().text_color(p.text_moderate).child(m.version.clone()))
-                    .child(div().w(px(90.)).flex_none().truncate().text_color(p.text_subdued).child(m.source))
+                    .child(div().w(px(90.)).flex_none().truncate().text_color(p.text_subdued).child(t(m.source)))
                     .child(div().w(px(50.)).flex_none().text_color(p.text_subdued).child(m.phase.to_string()))
                     .child(div().w(px(260.)).flex_none().min_w_0().child(detail))
                     .into_any_element(),

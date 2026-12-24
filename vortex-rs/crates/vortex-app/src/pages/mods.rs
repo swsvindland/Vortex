@@ -3,7 +3,7 @@
 //! grouping, the category filter, multi-selection and the bulk bar; the
 //! details pane is in `mod_details.rs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use vortex_core::nexus::updates::{UpdateState, update_state};
 use vortex_core::state::ModEntry;
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::mods_table::{self, COLUMNS, Col, Ctx, Line, Rows, UNASSIGNED};
 use crate::pages::page_header;
@@ -67,6 +68,8 @@ pub struct ModsUi {
     pub category_select: Option<crate::pages::mod_details::CategorySelect>,
     /// The Health Check page shows hidden suggestions.
     pub health_hidden_tab: bool,
+    /// Its file requirements shown in full: by file and kind.
+    pub health_open: HashSet<(String, vortex_core::health_check::file_requirements::Category)>,
     /// The Categories dialog.
     pub categories: crate::pages::categories::CategoriesUi,
     _subs: Vec<Subscription>,
@@ -74,7 +77,7 @@ pub struct ModsUi {
 
 impl ModsUi {
     pub fn new(window: &mut Window, cx: &mut Context<MainView>) -> Self {
-        let notes = cx.new(|cx| TextareaState::new(window, cx).rows(5).placeholder("Write your own notes on this mod"));
+        let notes = cx.new(|cx| TextareaState::new(window, cx).rows(5).placeholder(t("Write your own notes on this mod")));
         let edit_input = cx.new(|cx| InputState::new(window, cx));
         let description = cx.new(|cx| TextareaState::new(window, cx).rows(10));
         let mut subs = Vec::new();
@@ -110,6 +113,7 @@ impl ModsUi {
             category_select: None,
             categories,
             health_hidden_tab: false,
+            health_open: HashSet::new(),
             _subs: subs,
         }
     }
@@ -308,7 +312,7 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
-                    .label("Install From File")
+                    .label(t("Install From File"))
                     .disabled(!has_dir)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_and_install(cx))),
             )
@@ -317,8 +321,8 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("folder-tree"))
-                    .label("Categories")
-                    .tooltip("Manage categories")
+                    .label(t("Categories"))
+                    .tooltip(t("modsTable::properties::manageCategories"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_categories_dialog(window, cx))),
             )
             // Upstream's "Open" menu of game folders (`pages/shell.rs`).
@@ -330,9 +334,9 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("refresh-cw"))
-                    .label(if checking { "Checking for mod updates" } else { "Check for Updates" })
+                    .label(if checking { t("Checking for mod updates") } else { t("modsTable::actions::checkForUpdates") })
                     .loading(checking)
-                    .tooltip("Check every mod for a newer version on Nexus Mods")
+                    .tooltip(t("Check every mod for a newer version on Nexus Mods"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.check_for_updates(None))),
             )
             // Upstream's mod-icons "History" (pinned) and recovery's "Reset to manifest".
@@ -357,8 +361,8 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(icon("eraser"))
-                    .label("Purge")
-                    .tooltip("Remove all deployed files from the game folder")
+                    .label(t("Purge"))
+                    .tooltip(t("Remove all deployed files from the game folder"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.purge())),
             )
             .child(
@@ -366,8 +370,8 @@ impl MainView {
                     .ghost()
                     .small()
                     .icon(IconName::RefreshCw)
-                    .label("Apply")
-                    .tooltip(format!("Deploy enabled mods into the game folder ({})", crate::app::shortcut("Ctrl+D")))
+                    .label(t("Apply"))
+                    .tooltip(tr("Deploy enabled mods into the game folder ({{shortcut}})", &[("shortcut", crate::app::shortcut("Ctrl+D"))]))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.deploy())),
             );
 
@@ -381,10 +385,10 @@ impl MainView {
                 .flex_col()
                 .child(header)
                 .child(
-                    empty_state("puzzle", "You don't have any installed mods", "Install a collection, or drop in an archive with Install From File.").child(
+                    empty_state("puzzle", t("You don't have any installed mods"), t("Install a collection, or drop in an archive with Install From File.")).child(
                         nav::button("goto-collections")
                             .primary()
-                            .label(format!("Get {game_name} collections"))
+                            .label(tr("Get {{game}} collections", &[("game", game_name.to_string())]))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go(crate::app::Page::Collections, window, cx))),
                     ),
                 )
@@ -489,17 +493,17 @@ impl MainView {
         let choices = mods_table::filter_choices(&self.engine.snapshot());
         let chosen = table.category_filter.clone();
         let label = match chosen.len() {
-            0 => "Category: All".to_string(),
+            0 => t("Category: All"),
             1 => {
                 let id = chosen.iter().next().cloned().unwrap_or_default();
                 let name = if id == UNASSIGNED {
-                    "<Unassigned>".to_string()
+                    t("<Unassigned>")
                 } else {
                     choices.iter().find(|(c, _)| *c == id).map(|(_, p)| p.rsplit(" --> ").next().unwrap_or(p).to_string()).unwrap_or(id)
                 };
-                format!("Category: {name}")
+                tr("Category: {{name}}", &[("name", name.to_string())])
             }
-            n => format!("Category: {n} selected"),
+            n => tr("Category: {{count}} selected", &[("count", n.to_string())]),
         };
         let view = cx.entity().downgrade();
         let category_filter = nav::button("category-filter")
@@ -522,12 +526,12 @@ impl MainView {
                         });
                     }
                 };
-                menu = menu.item(PopupMenuItem::new("<Unassigned>").checked(chosen.contains(UNASSIGNED)).on_click(toggle(UNASSIGNED.into())));
+                menu = menu.item(PopupMenuItem::new(t("<Unassigned>")).checked(chosen.contains(UNASSIGNED)).on_click(toggle(UNASSIGNED.into())));
                 for (id, path) in &choices {
                     menu = menu.item(PopupMenuItem::new(path.clone()).checked(chosen.contains(id)).on_click(toggle(id.clone())));
                 }
                 let view = view.clone();
-                menu.separator().item(PopupMenuItem::new("Show all").on_click(move |_, _, cx| {
+                menu.separator().item(PopupMenuItem::new(t("Show all")).on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.update_table(|t| t.category_filter.clear());
                         cx.notify();
@@ -555,7 +559,7 @@ impl MainView {
                     .text_color(if active { p.text_strong } else { p.text_subdued })
                     .when(active, |d| d.bg(p.surface_high))
                     .hover(|s| s.bg(p.surface_mid))
-                    .child(f.label())
+                    .child(t(f.label()))
                     .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mod_filter = f;
                         cx.notify();
@@ -564,8 +568,8 @@ impl MainView {
             .child(category_filter)
             .child(div().flex_1())
             .when(filtered, |d| {
-                d.child(div().text_size(px(12.)).text_color(p.warning).child(format!("This table is filtered, showing {shown}/{total} items.")))
-                    .child(nav::button("clear-filters").ghost().xsmall().label("Clear all filters").on_click(cx.listener(
+                d.child(div().text_size(px(12.)).text_color(p.warning).child(tr("This table is filtered, showing {{shown}}/{{hidden}} items.", &[("shown", shown.to_string()), ("hidden", total.to_string())])))
+                    .child(nav::button("clear-filters").ghost().xsmall().label(t("Clear all filters")).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| {
                             this.mod_filter = ModFilter::All;
                             this.mod_search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -574,7 +578,7 @@ impl MainView {
                         },
                     )))
             })
-            .when(!filtered, |d| d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("{enabled} of {total} enabled"))))
+            .when(!filtered, |d| d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(tr("{{enabled}} of {{total}} enabled", &[("enabled", enabled.to_string()), ("total", total.to_string())]))))
     }
 
     fn render_mods_header(&mut self, columns: &[Col], table: &mod_meta::TableSettings, cx: &mut Context<Self>) -> Div {
@@ -614,7 +618,7 @@ impl MainView {
                         .gap_1()
                         .min_w_0()
                         .cursor_pointer()
-                        .child(th(d.name).when(sorted, |t| t.text_color(p.text_strong)))
+                        .child(th(t(d.name)).when(sorted, |t| t.text_color(p.text_strong)))
                         .when(sorted, |c| c.child(icon(if table.sort_desc { "arrow-down" } else { "arrow-up" }).with_size(px(12.)).text_color(p.text_strong)))
                         .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.sort_by(col, cx))),
                 )
@@ -622,7 +626,7 @@ impl MainView {
                     c.child(
                         icon_button(("mods-th-group", i), "group", 18.)
                             .when(grouped, |b| b.text_color(p.primary))
-                            .tooltip(|window, cx| Tooltip::new("Group the table by this attribute").build(window, cx))
+                            .tooltip(|window, cx| Tooltip::new(t("Group the table by this attribute")).build(window, cx))
                             .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_group(col, cx);
@@ -668,11 +672,11 @@ impl MainView {
         let hide_top = self.engine.snapshot().settings.hide_top_level_category;
         let engine = self.engine.clone();
         div().w(px(32.)).flex_none().child(
-            nav::icon_button("mods-columns", 20.).ghost().xsmall().icon(icon("settings")).tooltip("Toggle Columns").dropdown_menu(move |mut menu, _, _| {
-                menu = menu.max_h(px(520.)).scrollable(true).item(PopupMenuItem::label("Toggle Columns"));
+            nav::icon_button("mods-columns", 20.).ghost().xsmall().icon(icon("settings")).tooltip(t("modsTable::displayOptions::toggleColumns")).dropdown_menu(move |mut menu, _, _| {
+                menu = menu.max_h(px(520.)).scrollable(true).item(PopupMenuItem::label(t("modsTable::displayOptions::toggleColumns")));
                 for d in COLUMNS.iter().filter(|d| d.can_hide) {
                     let (view, id, on) = (view.clone(), d.id.to_string(), d.col.visible(&table));
-                    menu = menu.item(PopupMenuItem::new(d.name).checked(on).on_click(move |_, _, cx| {
+                    menu = menu.item(PopupMenuItem::new(t(d.name)).checked(on).on_click(move |_, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.update_table(|t| t.columns.entry(id.clone()).or_default().enabled = Some(!on));
                             cx.notify();
@@ -681,13 +685,13 @@ impl MainView {
                 }
                 let (view, engine) = (view.clone(), engine.clone());
                 menu.separator()
-                    .item(PopupMenuItem::new("Reset columns").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(t("Reset columns")).on_click(move |_, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.update_table(|t| t.columns.clear());
                             cx.notify();
                         });
                     }))
-                    .item(PopupMenuItem::new("Hide Top-Level Category").checked(hide_top).on_click(move |_, _, _| {
+                    .item(PopupMenuItem::new(t("Hide Top-Level Category")).checked(hide_top).on_click(move |_, _, _| {
                         let _ = engine.update_settings(|s| s.hide_top_level_category = !hide_top);
                     }))
             }),
@@ -794,10 +798,10 @@ impl MainView {
             }))
             .context_menu(move |menu, _, _| {
                 let (expand, collapse) = (view.clone(), view.clone());
-                menu.item(PopupMenuItem::new("Expand all").on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(t("Expand all")).on_click(move |_, _, cx| {
                     let _ = expand.update(cx, |this, cx| this.set_all_groups_collapsed(false, cx));
                 }))
-                .item(PopupMenuItem::new("Collapse all").on_click(move |_, _, cx| {
+                .item(PopupMenuItem::new(t("Collapse all")).on_click(move |_, _, cx| {
                     let _ = collapse.update(cx, |this, cx| this.set_all_groups_collapsed(true, cx));
                 }))
             })
@@ -868,8 +872,8 @@ impl MainView {
                         .text_color(p.info)
                         .cursor_pointer()
                         .hover(|s| s.text_color(p.text_strong))
-                        .child("Calculate")
-                        .tooltip(|window, cx| Tooltip::new("Click to calculate").build(window, cx))
+                        .child(t("Calculate"))
+                        .tooltip(|window, cx| Tooltip::new(t("Click to calculate")).build(window, cx))
                         .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.engine.calculate_mod_size(&id);
@@ -883,8 +887,8 @@ impl MainView {
             Col::Collection => subdued(ctx.collection_name(m)),
             Col::Dependencies => self.render_dependency_cell(m, ix, cx),
             Col::Installed => subdued(crate::fmt::ago(m.installed_at)),
-            Col::Enabled => subdued(mod_meta::time_attr(m, "enabledTime").map(crate::fmt::ago).unwrap_or_else(|| "Never".into())),
-            Col::Downloaded => subdued(ctx.downloaded_at(m).map(crate::fmt::ago).unwrap_or_else(|| "Unknown".into())),
+            Col::Enabled => subdued(mod_meta::time_attr(m, "enabledTime").map(crate::fmt::ago).unwrap_or_else(|| t("modsTable::values::never"))),
+            Col::Downloaded => subdued(ctx.downloaded_at(m).map(crate::fmt::ago).unwrap_or_else(|| t("modsTable::values::unknown"))),
             Col::Endorsed => self.render_endorse_cell(cell_id("endorse"), m, logged_in, user, cx),
             Col::Tracked => match ctx.tracked(m) {
                 None => div().into_any_element(),
@@ -892,7 +896,7 @@ impl MainView {
                     let id = m.id.clone();
                     icon_button(cell_id("track"), if tracked { "eye" } else { "eye-off" }, 22.)
                         .when(tracked, |b| b.text_color(p.text_strong))
-                        .tooltip(move |window, cx| Tooltip::new(if tracked { "Mod Tracked" } else { "Mod not tracked" }).build(window, cx))
+                        .tooltip(move |window, cx| Tooltip::new(if tracked { t("Mod Tracked") } else { t("Mod not tracked") }).build(window, cx))
                         .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.engine.set_tracked(std::slice::from_ref(&id), !tracked);
@@ -902,7 +906,7 @@ impl MainView {
             },
             Col::Content => {
                 if m.attributes.get("noContent").and_then(|v| v.as_bool()) == Some(true) {
-                    return subdued("Empty".into());
+                    return subdued(t("Empty"));
                 }
                 let types: Vec<String> = m
                     .attributes
@@ -945,8 +949,8 @@ impl MainView {
         let state = update_state(m);
         let newest = m.attributes.get("newestVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let tooltip: SharedString = match state {
-            UpdateState::Update => format!("Mod can be updated (Current version: {newest})").into(),
-            _ => "Mod can be updated (but you will have to pick the file yourself)".into(),
+            UpdateState::Update => tr("Mod can be updated (Current version: {{newVersion}})", &[("newVersion", newest.to_string())]).into(),
+            _ => t("Mod can be updated (but you will have to pick the file yourself)").into(),
         };
         let id = m.id.clone();
         div()
@@ -987,16 +991,16 @@ impl MainView {
             "pending" => ("loader-circle", p.text_subdued),
             _ => ("thumbs-up", p.text_weak),
         };
-        let tip: SharedString = if !logged_in {
-            "Log in to endorse".into()
+        let tip = if !logged_in {
+            t("Log in to endorse")
         } else if !allowed {
-            "Endorsement disabled by author".into()
+            t("Endorsement disabled by author")
         } else {
             match status {
-                "Endorsed" => "Endorsed (click to abstain)".into(),
-                "Abstained" => "Abstained (click to endorse)".into(),
-                "pending" => "Endorsing…".into(),
-                _ => "Endorse".into(),
+                "Endorsed" => t("Endorsed (click to abstain)"),
+                "Abstained" => t("Abstained (click to endorse)"),
+                "pending" => t("Endorsing…"),
+                _ => t("Endorse"),
             }
         };
         let mod_id = m.id.clone();
@@ -1025,7 +1029,7 @@ impl MainView {
             let s = self.engine.snapshot();
             s.categories.as_ref().map(|c| vortex_core::categories::choices(&c.categories, s.settings.hide_top_level_category)).unwrap_or_default()
         };
-        let category = nav::button("bulk-category").small().outline().icon(icon("tag")).label("Category").dropdown_menu(move |mut menu, _, _| {
+        let category = nav::button("bulk-category").small().outline().icon(icon("tag")).label(t("modsTable::columns::category")).dropdown_menu(move |mut menu, _, _| {
             menu = menu.max_h(px(420.)).scrollable(true);
             let set = |c: Option<String>| {
                 let view = view.clone();
@@ -1037,13 +1041,13 @@ impl MainView {
                     });
                 }
             };
-            menu = menu.item(PopupMenuItem::new("<None>").on_click(set(None)));
+            menu = menu.item(PopupMenuItem::new(t("<None>")).on_click(set(None)));
             for (id, path) in &choices {
                 menu = menu.item(PopupMenuItem::new(path.clone()).on_click(set(Some(id.clone()))));
             }
             menu
         });
-        let button = |id: &'static str, label: &'static str| nav::button(id).small().outline().label(label);
+        let button = |id: &'static str, label: &'static str| nav::button(id).small().outline().label(t(label));
         div()
             .flex()
             .flex_row()
@@ -1055,7 +1059,7 @@ impl MainView {
             .border_t_1()
             .border_color(p.stroke_weak)
             .bg(p.surface_mid)
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(format!("{n} items selected")))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tr("modsTable::selection::count", &[("count", n.to_string())])))
             .child(button("bulk-enable", "Enable").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 for id in this.mod_targets() {
                     this.engine.set_mod_enabled(&id, true);
@@ -1068,20 +1072,20 @@ impl MainView {
                 }
                 cx.notify();
             })))
-            .child(button("bulk-check", "Check for Update").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(button("bulk-check", "modsTable::actions::checkForUpdates").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.engine.check_for_updates(Some(this.mod_targets()));
                 cx.notify();
             })))
             .child(category)
-            .child(button("bulk-track", "Track").on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.set_tracked(&this.mod_targets(), true))))
-            .child(button("bulk-untrack", "Untrack").on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.set_tracked(&this.mod_targets(), false))))
-            .child(button("bulk-content", "Refresh Content").on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.refresh_mod_content(this.mod_targets()))))
-            .child(nav::button("bulk-remove").small().danger().label("Remove").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(button("bulk-track", "modsTable::actions::track").on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.set_tracked(&this.mod_targets(), true))))
+            .child(button("bulk-untrack", "modsTable::actions::untrack").on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.set_tracked(&this.mod_targets(), false))))
+            .child(button("bulk-content", "modsTable::actions::refreshContent").on_click(cx.listener(|this, _: &ClickEvent, _, _| this.engine.refresh_mod_content(this.mod_targets()))))
+            .child(nav::button("bulk-remove").small().danger().label(t("Remove")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.engine.confirm_remove_mods(this.mod_targets());
                 cx.notify();
             })))
             .child(div().flex_1())
-            .child(nav::button("bulk-deselect").small().ghost().label("Deselect All").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(nav::button("bulk-deselect").small().ghost().label(t("Deselect All")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.mods_ui.selected.clear();
                 this.selected_mod = None;
                 cx.notify();
@@ -1092,7 +1096,7 @@ impl MainView {
     /// "Install From File": the archives become downloads and are installed
     /// (upstream imports them into the download folder first, too).
     pub fn pick_and_install(&mut self, cx: &mut Context<Self>) {
-        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Install".into()) }, cx);
+        let rx = self.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t("Install").into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1140,43 +1144,52 @@ fn mod_context_menu(menu: PopupMenu, view: &WeakEntity<MainView>, row: &str, _: 
         }
     };
     let mut menu = menu
-        .item(PopupMenuItem::new("Enable").icon(icon("toggle-right")).on_click(act(|this, ids, _| {
+        .item(PopupMenuItem::new(t("Enable")).icon(icon("toggle-right")).on_click(act(|this, ids, _| {
             for id in ids {
                 this.engine.set_mod_enabled(&id, true);
             }
         })))
-        .item(PopupMenuItem::new("Disable").icon(icon("toggle-left")).on_click(act(|this, ids, _| {
+        .item(PopupMenuItem::new(t("Disable")).icon(icon("toggle-left")).on_click(act(|this, ids, _| {
             for id in ids {
                 this.engine.set_mod_enabled(&id, false);
             }
         })))
         .separator()
-        .item(PopupMenuItem::new("Check for Update").icon(icon("refresh-cw")).on_click(act(|this, ids, _| this.engine.check_for_updates(Some(ids)))));
+        .item(PopupMenuItem::new(t("modsTable::actions::checkForUpdates")).icon(icon("refresh-cw")).on_click(act(|this, ids, _| this.engine.check_for_updates(Some(ids)))));
     if single {
         menu = menu
-            .item(PopupMenuItem::new("Reinstall").icon(icon("rotate-ccw")).disabled(!can_reinstall).on_click(act(|this, ids, _| {
+            .item(PopupMenuItem::new(t("modsTable::actions::reinstall")).icon(icon("rotate-ccw")).disabled(!can_reinstall).on_click(act(|this, ids, _| {
                 let (engine, id) = (this.engine.clone(), ids[0].clone());
                 this.engine.spawn(async move { engine.reinstall_mod(&id).await.map(|_| ()) });
             })))
             // Upstream `mod-report`'s "Create Report".
-            .item(PopupMenuItem::new("Create Report").icon(icon("file-text")).on_click(act(|this, ids, _| this.engine.create_mod_report(&ids[0]))))
-            .item(PopupMenuItem::new("Open in File Manager").icon(icon("folder-open")).on_click(act(|this, ids, cx| {
+            .item(PopupMenuItem::new(t("Create Report")).icon(icon("file-text")).on_click(act(|this, ids, _| this.engine.create_mod_report(&ids[0]))))
+            .item(PopupMenuItem::new(t("modsTable::actions::openInFileManager")).icon(icon("folder-open")).on_click(act(|this, ids, cx| {
                 if let Some(g) = this.engine.game() {
                     let path = this.engine.paths.staging(g.id()).join(&ids[0]);
                     this.open_path(&path, cx);
                 }
             })));
         if let Some(url) = from_nexus {
-            menu = menu.item(PopupMenuItem::new("Open on Nexus Mods").icon(icon("external-link")).on_click(move |_, _, cx| cx.open_url(&url)));
+            menu = menu.item(PopupMenuItem::new(t("modsTable::actions::openOnNexusMods")).icon(icon("external-link")).on_click(move |_, _, cx| cx.open_url(&url)));
         }
     }
-    menu = menu.item(PopupMenuItem::new("Refresh Content").icon(icon("refresh-cw")).on_click(act(|this, ids, _| this.engine.refresh_mod_content(ids))));
+    menu = menu.item(PopupMenuItem::new(t("modsTable::actions::refreshContent")).icon(icon("refresh-cw")).on_click(act(|this, ids, _| this.engine.refresh_mod_content(ids))));
     if tracked.is_some() || !single {
         menu = menu
-            .item(PopupMenuItem::new("Track").icon(icon("eye")).disabled(single && tracked == Some(true)).on_click(act(|this, ids, _| this.engine.set_tracked(&ids, true))))
-            .item(PopupMenuItem::new("Untrack").icon(icon("eye-off")).disabled(single && tracked == Some(false)).on_click(act(|this, ids, _| this.engine.set_tracked(&ids, false))));
+            .item(PopupMenuItem::new(t("modsTable::actions::track")).icon(icon("eye")).disabled(single && tracked == Some(true)).on_click(act(|this, ids, _| this.engine.set_tracked(&ids, true))))
+            .item(PopupMenuItem::new(t("modsTable::actions::untrack")).icon(icon("eye-off")).disabled(single && tracked == Some(false)).on_click(act(|this, ids, _| this.engine.set_tracked(&ids, false))));
     }
-    menu.separator().item(PopupMenuItem::new("Remove").icon(icon("trash")).on_click(act(|this, ids, _| this.engine.confirm_remove_mods(ids))))
+    // Upstream's `collection` actions, while there is a collection in the making.
+    let (can_add, can_remove) = view.upgrade().map_or((false, false), |v| v.read(cx).engine.collection_actions(&targets));
+    if can_add {
+        menu = menu.item(PopupMenuItem::new(crate::i18n::t("Add to Collection...")).icon(icon("layers")).on_click(act(|this, ids, _| this.engine.ask_change_collection(ids, true))));
+    }
+    if can_remove {
+        menu = menu
+            .item(PopupMenuItem::new(crate::i18n::t("Remove from Collection...")).icon(icon("layers")).on_click(act(|this, ids, _| this.engine.ask_change_collection(ids, false))));
+    }
+    menu.separator().item(PopupMenuItem::new(t("Remove")).icon(icon("trash")).on_click(act(|this, ids, _| this.engine.confirm_remove_mods(ids))))
 }
 
 /// Lucide stand-ins for upstream's content icons.

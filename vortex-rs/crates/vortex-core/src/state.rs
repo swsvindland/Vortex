@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::fsops::{read_json, write_json_atomic};
+use crate::fsops::{make_private, read_json, write_json_atomic, write_json_private};
 use crate::install::FomodChoices;
 
 /// Where the app keeps its data.
@@ -82,6 +82,23 @@ impl AppPaths {
     /// Support bundles ("Create support bundle").
     pub fn support(&self) -> PathBuf {
         self.root.join("support")
+    }
+
+    /// Keep what holds secrets from the other users of the computer: the API
+    /// key, the settings (a tool's environment variables may hold tokens) with
+    /// their backups, and copies of Vortex's database (its login). They are
+    /// made that way; older versions left them open to everyone.
+    pub fn protect_secrets(&self) {
+        // How their names start: `settings.json.corrupt` and temp files too.
+        const NAMES: [&str; 6] = ["credentials.json", "settings.json", "startup.json", "hourly.json", "manual.json", "vortex-state-"];
+        let backups = crate::backups::backup_dir(self);
+        for dir in [&self.root, &backups, &backups.join("before_restore"), &self.root.join("tmp")] {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if NAMES.iter().any(|f| e.file_name().to_string_lossy().starts_with(f)) {
+                    make_private(&e.path());
+                }
+            }
+        }
     }
 }
 
@@ -219,7 +236,7 @@ impl Settings {
         }
     }
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
-        write_json_atomic(&paths.settings(), self)
+        write_json_private(&paths.settings(), self)
     }
     pub fn vortex_downloads_root(&self) -> Option<PathBuf> {
         self.vortex_downloads_path
@@ -238,7 +255,7 @@ impl Credentials {
         read_json(&paths.credentials()).ok().flatten().unwrap_or_default()
     }
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
-        write_json_atomic(&paths.credentials(), self)
+        write_json_private(&paths.credentials(), self)
     }
 }
 
@@ -987,5 +1004,75 @@ mod tests {
         let none = s.create_profile("None", None, None);
         s.switch_profile(&none).unwrap();
         assert_eq!(order(&s), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_secrets_are_the_users_only() {
+        use crate::fsops::{mode_of, set_mode};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths { root: dir.path().to_path_buf() };
+        let creds = Credentials { nexus_api_key: Some("key".into()) };
+        creds.save(&paths).unwrap();
+        assert_eq!(mode_of(&paths.credentials()), 0o600, "a new file");
+        set_mode(&paths.credentials(), 0o644);
+        creds.save(&paths).unwrap();
+        assert_eq!(mode_of(&paths.credentials()), 0o600, "over a file others could read");
+        assert_eq!(Credentials::load(&paths).nexus_api_key.as_deref(), Some("key"));
+        // A tool's environment variables may hold tokens.
+        Settings::default().save(&paths).unwrap();
+        assert_eq!(mode_of(&paths.settings()), 0o600);
+    }
+
+    /// What older versions left open to others is closed when the app or the
+    /// CLI opens the data folder; the rest stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn opening_the_data_folder_closes_its_secrets() {
+        use crate::fsops::{mode_of, set_mode};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let write = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            set_mode(&path, 0o644);
+            path
+        };
+        let secret = [
+            "credentials.json",
+            "credentials.json.0-1.tmp",
+            "settings.json.corrupt",
+            "state_backups_full/hourly.json",
+            "state_backups_full/before_restore/settings.json",
+        ]
+        .map(write);
+        let other = ["g/state.json", "g/mods/m/credentials.json", "downloads/g/downloads.json", "state_backups_full/before_restore/g.state.json"].map(write);
+        let paths = AppPaths { root: root.clone() };
+        Settings { reuse_vortex_downloads: false, ..Default::default() }.save(&paths).unwrap();
+        set_mode(&paths.settings(), 0o644);
+        let import = root.join("tmp/vortex-state-1");
+        std::fs::create_dir_all(&import).unwrap();
+        set_mode(&import, 0o755);
+
+        let _engine = crate::engine::Engine::with_paths(paths.clone()).unwrap();
+        for p in secret.iter().chain([&paths.settings()]) {
+            assert_eq!(mode_of(p), 0o600, "{}", p.display());
+        }
+        assert_eq!(mode_of(&import), 0o700, "a copy of Vortex's database a cut-off import left");
+        for p in &other {
+            assert_eq!(mode_of(p), 0o644, "{}", p.display());
+        }
+    }
+
+    /// (A link to itself: nobody can change its permissions.)
+    #[cfg(unix)]
+    #[test]
+    fn secrets_that_cant_be_closed_dont_stop_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths { root: dir.path().to_path_buf() };
+        Settings { reuse_vortex_downloads: false, ..Default::default() }.save(&paths).unwrap();
+        std::os::unix::fs::symlink(paths.credentials(), paths.credentials()).unwrap();
+        crate::engine::Engine::with_paths(paths).unwrap();
     }
 }

@@ -9,6 +9,7 @@ use gpui_kit::*;
 use vortex_core::engine::Level;
 
 use crate::app::{MENU_WIDTH, MENU_WIDTH_COLLAPSED, MainView, Page, SPINE_WIDTH};
+use crate::i18n::t;
 use crate::nav::{self, Nav as _};
 use crate::pages::{page_body, page_header};
 use crate::theme::palette;
@@ -80,7 +81,7 @@ impl MainView {
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(name))
-                        .when(managed, |d| d.child(pill("Managed", p.success_weak, p.text_strong)))
+                        .when(managed, |d| d.child(pill(t("Managed"), p.success_weak, p.text_strong)))
                         .child(open.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_game(&id_open, managed, window, cx)))),
                 )
                 .child(card_line(
@@ -101,7 +102,7 @@ impl MainView {
                                 .small()
                                 .outline()
                                 .icon(IconName::FolderOpen)
-                                .label("Set game folder…")
+                                .label(t("Set game folder…"))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_game_folder_for(id_browse.clone(), false, cx))),
                         )
                         .when_some(dir, |d, dir| {
@@ -161,7 +162,7 @@ impl MainView {
 
     /// Asks where the game is; `manage` starts managing it there.
     pub fn pick_game_folder_for(&mut self, id: String, manage: bool, cx: &mut Context<Self>) {
-        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use this folder".into()) }, cx);
+        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Use this folder").into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await

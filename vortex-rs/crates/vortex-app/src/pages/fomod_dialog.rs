@@ -15,6 +15,7 @@ use vortex_core::install::fomod::{FomodView, GroupView, OptionView};
 use vortex_core::installer_dialog::InstallerDialog;
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::theme::palette;
@@ -55,7 +56,7 @@ impl MainView {
         let Some(InstallerDialog { mod_name, view }) = self.engine.snapshot().installer_dialog.clone() else {
             return div().into_any_element();
         };
-        let title = if view.module_name.is_empty() { "FOMOD Installer".to_string() } else { view.module_name.clone() };
+        let title = if view.module_name.is_empty() { t("FOMOD Installer") } else { view.module_name.clone() };
         let shown = self.described(&mod_name, &view);
         let (image, description) = match shown {
             Some(option) => (option.image.clone(), option.description.clone()),
@@ -103,7 +104,7 @@ impl MainView {
                             .ghost()
                             .small()
                             .icon(IconName::Close)
-                            .tooltip("Cancel")
+                            .tooltip(t("Cancel"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.engine.dialog_cancel();
                                 cx.notify();
@@ -206,7 +207,7 @@ impl MainView {
             let locked = group.options.iter().any(|o| o.locked && o.selected);
             rows.push(
                 nav::control(Radio::new(SharedString::from(format!("fomod-{step}-{g}-none")))
-                    .label("None")
+                    .label(t("None"))
                     .checked(none)
                     .disabled(locked)
                     .on_click(cx.listener(move |this, _: &bool, _, cx| {
@@ -217,7 +218,7 @@ impl MainView {
             );
         }
         for (o, option) in group.options.iter().enumerate() {
-            let label = if option.preset { format!("{} (Preset)", option.name) } else { option.name.clone() };
+            let label = if option.preset { tr("{{name}} (Preset)", &[("name", option.name.to_string())]) } else { option.name.clone() };
             let id = SharedString::from(format!("fomod-{step}-{g}-{o}"));
             let click = cx.listener(move |this, _: &bool, _, cx| {
                 this.engine.dialog_select(g, o);
@@ -243,7 +244,7 @@ impl MainView {
                     .into_any_element(),
             );
         }
-        let name = if group.name.is_empty() { "<Missing group name>".to_string() } else { group.name.clone() };
+        let name = if group.name.is_empty() { t("<Missing group name>") } else { group.name.clone() };
         div()
             .flex()
             .flex_col()
@@ -267,8 +268,8 @@ impl MainView {
         let progress = if view.last == 0 { 1.0 } else { view.step as f32 / view.last as f32 };
         let next_label = match &view.next {
             Some(name) if !name.is_empty() => name.clone(),
-            Some(_) => "Next".to_string(),
-            None => "Finish".to_string(),
+            Some(_) => t("Next"),
+            None => t("Finish"),
         };
         div()
             .flex()
@@ -280,7 +281,7 @@ impl MainView {
             .border_t_1()
             .border_color(p.stroke_weak)
             .child(div().w(px(220.)).flex().flex_row().when_some(view.previous.clone(), |d, previous| {
-                let label = if previous.is_empty() { "Previous".to_string() } else { previous };
+                let label = if previous.is_empty() { t("Previous") } else { previous };
                 d.child(nav::button("fomod-previous").ghost().label(label).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         this.engine.dialog_back();

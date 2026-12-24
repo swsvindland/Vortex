@@ -15,6 +15,7 @@ use vortex_core::engine::Level;
 use vortex_core::updater::{CURRENT_VERSION, Offer, TAG_PREFIX, UpdateChannel, UpdateState, UpdateStatus};
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::scrim;
 use crate::pages::settings::section;
@@ -91,22 +92,22 @@ impl MainView {
             _ => ("download", p.primary),
         };
         let title = match &n {
-            Notice::Checking => "Checking for updates...".to_string(),
-            Notice::Available(o) => format!("Vortex RS {} is available to download", o.version),
-            Notice::Downloading(o, f) => format!("Downloading Vortex RS {} ({}%)", o.version, (f * 100.0).floor() as u32),
-            Notice::Ready(o) => format!("Vortex RS {} is ready to install", o.version),
-            Notice::Failed(..) => "Vortex RS update failed".to_string(),
-            Notice::Updated => format!("Vortex RS was updated to {CURRENT_VERSION}"),
+            Notice::Checking => t("Checking for updates..."),
+            Notice::Available(o) => tr("Vortex RS {{version}} is available to download", &[("version", o.version.to_string())]),
+            Notice::Downloading(o, f) => tr("Downloading Vortex RS {{version}} ({{percent}}%)", &[("version", o.version.to_string()), ("percent", ((f * 100.0).floor() as u32).to_string())]),
+            Notice::Ready(o) => tr("Vortex RS {{version}} is ready to install", &[("version", o.version.to_string())]),
+            Notice::Failed(..) => t("Vortex RS update failed"),
+            Notice::Updated => tr("Vortex RS was updated to {{version}}", &[("version", CURRENT_VERSION.to_string())]),
         };
         let whats_new = |offer: &Arc<Offer>| {
             let offer = offer.clone();
-            nav::button("update-whats-new").small().ghost().label("What's New").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            nav::button("update-whats-new").small().ghost().label(t("What's New")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.whats_new = Some(offer.clone());
                 cx.notify();
             }))
         };
         let download = || {
-            nav::button("update-download").small().primary().label("Download").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            nav::button("update-download").small().primary().label(t("Download")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.engine.download_update();
                 cx.notify();
             }))
@@ -122,7 +123,7 @@ impl MainView {
                     nav::button("update-restart")
                         .small()
                         .primary()
-                        .label("Restart Now")
+                        .label(t("Restart Now"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restart_and_install(cx))),
                 )
             }
@@ -133,7 +134,7 @@ impl MainView {
                 }
             }
             Notice::Updated => {
-                buttons = buttons.child(nav::button("update-view-changes").small().ghost().label("View changes").on_click(cx.listener(
+                buttons = buttons.child(nav::button("update-view-changes").small().ghost().label(t("View changes")).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         cx.open_url(&own_release_page());
                         this.engine.dismiss_updated_notice();
@@ -146,7 +147,7 @@ impl MainView {
         let is_updated = matches!(n, Notice::Updated);
         // Closing a running download cancels it (upstream: the one control while it runs).
         let close = icon_button("update-close", "x", 22.)
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if is_download { "Cancel the download" } else { "Close" }).build(window, cx))
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(if is_download { t("Cancel the download") } else { t("Close") }).build(window, cx))
             .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if is_download {
                     this.engine.cancel_update_download();
@@ -223,7 +224,7 @@ impl MainView {
             .border_color(p.stroke_weak)
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(format!("What's New in {}", offer.version)))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(tr("What's New in {{version}}", &[("version", offer.version.to_string())])))
             .child(
                 div()
                     .id("whats-new-notes")
@@ -244,13 +245,13 @@ impl MainView {
                         nav::button("whats-new-page")
                             .ghost()
                             .icon(IconName::ExternalLink)
-                            .label("Release page")
+                            .label(t("Release page"))
                             .on_click(move |_, _, cx| cx.open_url(&page)),
                     )
                     .child(div().flex_1())
-                    .child(nav::button("whats-new-close").map(|b| if action.is_some() { b.ghost() } else { b.outline() }).label("Close").on_click(cx.listener(close)))
+                    .child(nav::button("whats-new-close").map(|b| if action.is_some() { b.ghost() } else { b.outline() }).label(t("Close")).on_click(cx.listener(close)))
                     .when_some(action, |d, label| {
-                        d.child(nav::button("whats-new-confirm").primary().label(label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        d.child(nav::button("whats-new-confirm").primary().label(t(label)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.whats_new = None;
                             if label == "Restart Now" {
                                 this.restart_and_install(cx);
@@ -301,19 +302,19 @@ impl MainView {
             .border_color(p.stroke_weak)
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(title))
-            .child(div().flex().flex_col().gap_2().text_size(px(14.)).text_color(p.text_moderate).children(text.iter().map(|t| div().child(*t))))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t(title)))
+            .child(div().flex().flex_col().gap_2().text_size(px(14.)).text_color(p.text_moderate).children(text.iter().map(|line| div().child(t(line)))))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(nav::button("confirm-channel-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("confirm-channel-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm_channel = None;
                         cx.notify();
                     })))
-                    .child(nav::button("confirm-channel-ok").primary().label(confirm).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("confirm-channel-ok").primary().label(t(confirm)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.confirm_channel = None;
                         this.set_update_channel(channel, cx);
                     }))),
@@ -323,7 +324,7 @@ impl MainView {
 
     fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
         if let Err(e) = self.engine.update_settings(|s| s.update_channel = channel) {
-            self.engine.notify(Level::Error, format!("Could not save the settings: {e:#}"));
+            self.engine.notify(Level::Error, tr("Could not save the settings: {{error}}", &[("error", format!("{e:#}"))]));
         }
         // "None" withdraws what is on offer (a running download finishes).
         if channel == UpdateChannel::Off {
@@ -351,13 +352,13 @@ impl MainView {
                 .border_color(color)
                 .text_size(px(12.))
                 .text_color(p.text_moderate)
-                .child(text.to_string())
+                .child(t(text))
         };
         let section = section(
             "Updates",
             "You can choose to either receive automatic updates only after they went through some community testing (Stable) or to always get the newest features (Beta). Manual checking for updates is restricted to once per minute.",
         )
-        .child(crate::widgets::label_value("Version", CURRENT_VERSION));
+        .child(crate::widgets::label_value(t("Version"), CURRENT_VERSION));
         if !status.active {
             return section.child(callout(
                 "Updates are off: this copy of Vortex RS was not installed with its installer (a build from source, for example). Set VORTEX_RS_DEV_UPDATER=1 before starting Vortex RS to turn them on.",
@@ -371,7 +372,7 @@ impl MainView {
             ))
         });
         let choice = |id: &'static str, value: UpdateChannel| {
-            nav::button(id).small().map(|b| if channel == value { b.primary() } else { b.outline() }).label(value.label()).on_click(cx.listener(
+            nav::button(id).small().map(|b| if channel == value { b.primary() } else { b.outline() }).label(t(value.label())).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     if this.engine.snapshot().settings.update_channel == value {
                         return;
@@ -390,17 +391,17 @@ impl MainView {
         let can_check = status.can_check_now();
         let state_text = match &status.state {
             UpdateState::Idle => match status.last_check {
-                Some(t) => format!("Up to date. Last checked {}.", crate::fmt::ago(t)),
-                None => "Not checked yet.".into(),
+                Some(at) => tr("Up to date. Last checked {{ago}}.", &[("ago", crate::fmt::ago(at))]),
+                None => t("Not checked yet."),
             },
-            UpdateState::Checking { .. } => "Checking for updates...".into(),
-            UpdateState::Available(o) => format!("Vortex RS {} is available to download.", o.version),
+            UpdateState::Checking { .. } => t("Checking for updates..."),
+            UpdateState::Available(o) => tr("Vortex RS {{version}} is available to download", &[("version", o.version.to_string())]),
             UpdateState::Downloading { offer, progress, .. } => {
                 let (got, total) = (progress.received.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
-                format!("Downloading Vortex RS {} ({} of {}).", offer.version, crate::fmt::bytes(got), crate::fmt::bytes(total))
+                tr("Downloading Vortex RS {{version}} ({{received}} of {{total}}).", &[("version", offer.version.to_string()), ("received", crate::fmt::bytes(got)), ("total", crate::fmt::bytes(total))])
             }
-            UpdateState::Ready { offer, .. } => format!("Vortex RS {} is ready to install.", offer.version),
-            UpdateState::Failed { error, .. } => format!("The last update attempt failed: {error}"),
+            UpdateState::Ready { offer, .. } => tr("Vortex RS {{version}} is ready to install", &[("version", offer.version.to_string())]),
+            UpdateState::Failed { error, .. } => tr("The last update attempt failed: {{error}}", &[("error", error.to_string())]),
         };
         let offer_buttons = match &status.state {
             UpdateState::Available(o) | UpdateState::Failed { retry: Some(o), .. } => Some((o.clone(), "Download")),
@@ -414,7 +415,7 @@ impl MainView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(120.)).text_size(px(12.)).text_color(p.text_subdued).child("Update channel"))
+                    .child(div().w(px(120.)).text_size(px(12.)).text_color(p.text_subdued).child(t("Update Channel")))
                     .child(choice("channel-stable", UpdateChannel::Stable))
                     .child(choice("channel-beta", UpdateChannel::Beta))
                     .child(choice("channel-none", UpdateChannel::Off))
@@ -424,7 +425,7 @@ impl MainView {
                             .small()
                             .outline()
                             .icon(IconName::RefreshCw)
-                            .label(busy.unwrap_or("Check now"))
+                            .label(t(busy.unwrap_or("Check now")))
                             .loading(busy.is_some())
                             .disabled(!can_check)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -439,16 +440,16 @@ impl MainView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(120.)).text_size(px(12.)).text_color(p.text_subdued).child("Status"))
+                    .child(div().w(px(120.)).text_size(px(12.)).text_color(p.text_subdued).child(t("Status")))
                     .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(p.text_strong).child(state_text))
                     .when_some(offer_buttons, |d, (offer, label)| {
-                        d.child(nav::button("settings-whats-new").xsmall().ghost().label("What's New").on_click(cx.listener(
+                        d.child(nav::button("settings-whats-new").xsmall().ghost().label(t("What's New")).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.whats_new = Some(offer.clone());
                                 cx.notify();
                             },
                         )))
-                        .child(nav::button("settings-update-action").xsmall().primary().label(label).on_click(cx.listener(
+                        .child(nav::button("settings-update-action").xsmall().primary().label(t(label)).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 if label == "Restart Now" {
                                     this.restart_and_install(cx);

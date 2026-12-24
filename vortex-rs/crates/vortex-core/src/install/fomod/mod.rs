@@ -33,7 +33,7 @@ mod tests;
 mod validate;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -126,6 +126,43 @@ impl Installer for FomodInstaller {
         });
         Ok(instructions)
     }
+}
+
+/// One option of [`pick_dialog`].
+pub(super) struct PickOption {
+    pub name: String,
+    pub description: String,
+    /// A file of the archive.
+    pub image: Option<String>,
+}
+
+/// The installer dialog with one list, for an installer without a
+/// ModuleConfig.xml (a C# script's `Select`): any number of `options`, or one.
+/// Its choices have one step with one group.
+pub(super) fn pick_dialog(mod_name: &str, title: &str, options: Vec<PickOption>, many: bool, extracted: &Path) -> FomodDialog {
+    let plugins = options.into_iter().map(|o| script::Plugin {
+        name: o.name,
+        description: o.description,
+        image: o.image,
+        files: Vec::new(),
+        flags: Vec::new(),
+        type_descriptor: script::TypeDescriptor::Fixed(script::PluginType::Optional),
+    });
+    let group = script::Group {
+        name: if title.trim().is_empty() { mod_name } else { title }.to_string(),
+        kind: if many { script::GroupType::Any } else { script::GroupType::ExactlyOne },
+        plugins: plugins.collect(),
+    };
+    let step = script::Step { name: String::new(), visible: script::Condition::default(), groups: vec![group] };
+    let config = ModuleConfig {
+        module_name: mod_name.to_string(),
+        module_image: None,
+        module_dependencies: script::Condition::default(),
+        required_files: Vec::new(),
+        steps: vec![step],
+        conditional_files: Vec::new(),
+    };
+    FomodDialog::new(Arc::new(config), extracted.to_path_buf(), PathBuf::new(), None).expect("its step always shows")
 }
 
 /// Upstream's "Invalid fomod" dialog (`installer_fomod_native/installer.ts`):

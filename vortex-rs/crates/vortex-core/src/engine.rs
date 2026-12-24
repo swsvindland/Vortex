@@ -223,6 +223,8 @@ pub struct CollectionInstall {
     /// The drive that is full, while the install waits for space on it
     /// ([`Engine::continue_collection_install`]).
     pub paused: Option<String>,
+    /// How often the user went on after such a pause.
+    pub resumes: u32,
 }
 
 impl CollectionInstall {
@@ -248,6 +250,7 @@ impl CollectionInstall {
             profile: None,
             skip_plugin_rules: false,
             paused: None,
+            resumes: 0,
         }
     }
 
@@ -403,6 +406,10 @@ pub struct Snapshot {
     pub health: crate::health_check::HealthView,
     /// The Saves page (Bethesda games).
     pub saves: crate::saves::SavesState,
+    /// The collections the user makes (`collections/workshop`).
+    pub workshop: crate::collections::workshop::WorkshopView,
+    /// The Browse page (`browse`).
+    pub browse: crate::browse::BrowseView,
 }
 
 impl Snapshot {
@@ -497,6 +504,8 @@ pub struct Engine {
     pub(crate) history: crate::history::HistoryState,
     /// Mod reports waiting to be saved or shared (`mod_report`).
     pub(crate) mod_reports: crate::mod_report::Reports,
+    /// The Browse page's pictures (`browse/pictures.rs`).
+    pub(crate) pictures: crate::browse::pictures::Pictures,
 }
 
 /// Where a game is installed, and how that was found.
@@ -514,6 +523,7 @@ impl Engine {
     pub fn with_paths(paths: AppPaths) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&paths.root).with_context(|| format!("creating {}", paths.root.display()))?;
         let data_lock = crate::storage::lock_data_folder(&paths.root, &crate::storage_ops::holder_name())?;
+        paths.protect_secrets();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .max_blocking_threads(64)
@@ -571,6 +581,7 @@ impl Engine {
             extender: Default::default(),
             history: Default::default(),
             mod_reports: Default::default(),
+            pictures: Default::default(),
         });
         if let Some(e) = settings_problem {
             engine.note_state_problem(crate::storage_ops::StateProblem::Settings(e));
@@ -885,7 +896,9 @@ impl Engine {
         let GameLocation { dir, store } = self.locate_game(id);
         let state = self.load_game_state(id, dir.as_deref());
         let downloads = DownloadIndex::load(&self.paths, id);
+        let workshop = crate::collections::workshop::WorkshopView::load(&self.paths, id);
         self.mutate(|s| {
+            s.workshop = workshop;
             s.game = Some(GameInfo { id: id.to_string(), name: game.name().to_string(), dir, store });
             s.game_state = state;
             s.downloads = downloads;

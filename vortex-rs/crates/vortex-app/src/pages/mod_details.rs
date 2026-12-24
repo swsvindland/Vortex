@@ -23,6 +23,7 @@ use vortex_core::nexus::updates::{UpdateState, update_state};
 use vortex_core::state::ModEntry;
 
 use crate::app::MainView;
+use crate::i18n::t;
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, scrim};
 use crate::pages::mods::{content_icon, highlight_color, highlight_icon};
@@ -161,12 +162,12 @@ impl MainView {
         let p = palette();
         let editing = self.mods_ui.editing.as_ref().is_some_and(|(id, f)| *id == m.id && *f == field);
         if editing {
-            return label_value(label, nav::text_field(Input::new(&self.mods_ui.edit_input).xsmall()));
+            return label_value(t(label), nav::text_field(Input::new(&self.mods_ui.edit_input).xsmall()));
         }
         let value = field.current(m);
         let id = m.id.clone();
         label_value(
-            label,
+            t(label),
             div()
                 .id(SharedString::from(format!("edit-{label}")))
                 .flex()
@@ -213,7 +214,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(nav::field(Select::new(&select.state).xsmall().placeholder(if no_cats { "No categories" } else { "" }).search_placeholder("Filter categories...").menu_width(px(360.))))
+            .child(nav::field(Select::new(&select.state).xsmall().placeholder(if no_cats { t("No categories") } else { String::new() }).search_placeholder(t("modsTable::filters::category::search")).menu_width(px(360.))))
             // A collection's category that doesn't exist here.
             .when(current.is_none() && m.category.is_some(), |d| {
                 d.child(div().text_size(px(11.)).text_color(palette().text_subdued).child(m.category.clone().unwrap_or_default()))
@@ -307,7 +308,7 @@ impl MainView {
                     }));
                 }
                 let (view, mod_id) = (view.clone(), mod_id.clone());
-                menu.item(PopupMenuItem::new("None").checked(current.is_none()).on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(t("None")).checked(current.is_none()).on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.engine.set_mod_attribute(std::slice::from_ref(&mod_id), "source", None);
                         cx.notify();
@@ -350,16 +351,16 @@ impl MainView {
                         cx.notify();
                     }))
             }));
-            div().flex().flex_col().gap_1().child(div().text_size(px(11.)).text_color(p.text_subdued).child("Select theme")).child(colors).child(
-                div().text_size(px(11.)).text_color(p.text_subdued).child("Select mod icon"),
+            div().flex().flex_col().gap_1().child(div().text_size(px(11.)).text_color(p.text_subdued).child(t("Select theme"))).child(colors).child(
+                div().text_size(px(11.)).text_color(p.text_subdued).child(t("Select mod icon")),
             ).child(icons)
         };
 
         let nexus_ids = m.nexus.as_ref().map(|n| {
             format!(
                 "M: {}, F: {}",
-                if n.mod_id > 0 { n.mod_id.to_string() } else { "No mod id".into() },
-                if n.file_id > 0 { n.file_id.to_string() } else { "No file id".into() }
+                if n.mod_id > 0 { n.mod_id.to_string() } else { t("No mod id") },
+                if n.file_id > 0 { n.file_id.to_string() } else { t("No file id") }
             )
         });
 
@@ -379,7 +380,7 @@ impl MainView {
                     .flex_col()
                     .gap_1()
                     .pb_2()
-                    .child(div().text_size(px(12.)).text_color(if short.is_some() { p.text_moderate } else { p.text_weak }).child(short.clone().unwrap_or_else(|| "<No description>".into())))
+                    .child(div().text_size(px(12.)).text_color(if short.is_some() { p.text_moderate } else { p.text_weak }).child(short.clone().unwrap_or_else(|| t("<No description>"))))
                     .when_some(long_description.map(|d| plain_description(&d)).filter(|d| !d.is_empty() && Some(d) != short.as_ref()), |d, text| {
                         let text: String = text.chars().take(3000).collect();
                         d.child(
@@ -399,7 +400,7 @@ impl MainView {
                             .text_size(px(11.))
                             .text_color(p.info)
                             .cursor_pointer()
-                            .child("Edit Description")
+                            .child(t("Edit Description"))
                             .nav().on_click(cx.listener({
                                 let id = id_owned.clone();
                                 move |this, _: &ClickEvent, window, cx| {
@@ -419,39 +420,39 @@ impl MainView {
                     ),
             )
             .child(self.editable_field("Name", Field::Name, &m, cx))
-            .child(label_value("Status", if m.enabled { "Enabled" } else { "Disabled" }))
-            .child(self.editable_field("Version", Field::Version, &m, cx))
+            .child(label_value(t("modsTable::columns::status"), if m.enabled { t("Enabled") } else { t("Disabled") }))
+            .child(self.editable_field("modsTable::columns::version", Field::Version, &m, cx))
             .when(update != UpdateState::Current, |d| {
                 let newest = m.attributes.get("newestVersion").and_then(Value::as_str).unwrap_or("").to_string();
-                d.child(label_value("Newest version", div().text_color(p.success).child(newest)))
+                d.child(label_value(t("Newest Version"), div().text_color(p.success).child(newest)))
             })
-            .child(self.editable_field("Author", Field::Author, &m, cx))
+            .child(self.editable_field("modsTable::columns::author", Field::Author, &m, cx))
             .child(self.editable_field("Uploader", Field::Uploader, &m, cx))
             .child(self.editable_field("Uploader URL", Field::UploaderUrl, &m, cx))
-            .child(label_value("Source", div().flex().flex_row().child(source_menu)))
+            .child(label_value(t("modsTable::columns::source"), div().flex().flex_row().child(source_menu)))
             .when(source.as_deref() == Some("website") || m.attributes.contains_key("url"), |d| {
                 let url = m.attributes.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                 d.child(self.editable_field("Source website", Field::SourceUrl, &m, cx)).when(!url.is_empty(), |d| {
                     d.child(label_value(
                         "",
-                        nav::button("open-source-url").xsmall().ghost().icon(IconName::ExternalLink).label("Open website in your browser").on_click(move |_, _, cx| cx.open_url(&url)),
+                        nav::button("open-source-url").xsmall().ghost().icon(IconName::ExternalLink).label(t("Open website in your browser")).on_click(move |_, _, cx| cx.open_url(&url)),
                     ))
                 })
             })
-            .child(label_value("Category", category))
+            .child(label_value(t("modsTable::columns::category"), category))
             .when(!category_path.is_empty(), |d| d.child(label_value("", div().text_size(px(11.)).text_color(p.text_subdued).child(category_path))))
-            .child(label_value("Mod Type", mods_table::mod_type_name(&m).to_string()))
+            .child(label_value(t("modsTable::columns::modType"), mods_table::mod_type_name(&m).to_string()))
             .child(label_value(
-                "Installer",
+                t("Installer"),
                 if installer.is_empty() {
-                    div().child(if m.installer.is_empty() { "<None>".to_string() } else { m.installer.clone() })
+                    div().child(if m.installer.is_empty() { t("<None>") } else { m.installer.clone() })
                 } else {
                     div().flex().flex_col().children(installer.into_iter().map(|l| div().text_size(px(11.)).child(l)))
                 },
             ))
-            .when_some(m.archive_name.clone(), |d, a| d.child(label_value("Archive Name", a)))
+            .when_some(m.archive_name.clone(), |d, a| d.child(label_value(t("modsTable::columns::archiveName"), a)))
             .child(label_value(
-                "Mod Size",
+                t("modsTable::columns::modSize"),
                 match m.attributes.get("modSize").and_then(Value::as_u64) {
                     Some(size) => div().child(crate::fmt::bytes(size)),
                     None => {
@@ -461,14 +462,14 @@ impl MainView {
                                 .id("details-calc-size")
                                 .text_color(p.info)
                                 .cursor_pointer()
-                                .child("Calculate")
+                                .child(t("Calculate"))
                                 .nav().on_click(cx.listener(move |this, _: &ClickEvent, _, _| this.engine.calculate_mod_size(&mid))),
                         )
                     }
                 },
             ))
             .child(label_value(
-                "Content",
+                t("Content"),
                 div()
                     .flex()
                     .flex_row()
@@ -483,21 +484,21 @@ impl MainView {
                             .child(icon(content_icon(&t)).with_size(px(14.)))
                             .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     }))
-                    .child(icon_button("details-refresh-content", "refresh-cw", 18.).tooltip(|window, cx| Tooltip::new("Refresh Content").build(window, cx)).nav().on_click(
+                    .child(icon_button("details-refresh-content", "refresh-cw", 18.).tooltip(|window, cx| Tooltip::new(t("modsTable::actions::refreshContent")).build(window, cx)).nav().on_click(
                         cx.listener({
                             let id = id_owned.clone();
                             move |this, _: &ClickEvent, _, _| this.engine.refresh_mod_content(vec![id.clone()])
                         }),
                     )),
             ))
-            .when(!collection.is_empty(), |d| d.child(label_value("Collection", collection)))
+            .when(!collection.is_empty(), |d| d.child(label_value(t("modsTable::columns::collection"), collection)))
             .when_some(nexus_ids, |d, ids| {
                 d.child(label_value(
-                    "Nexus Mods IDs",
+                    t("Nexus Mods IDs"),
                     div().flex().flex_row().items_center().gap_1().child(ids).when_some(nexus_url.clone(), |d, url| {
                         d.child(
                             icon_button("details-open-nexus", "external-link", 18.)
-                                .tooltip(|window, cx| Tooltip::new("Open on Nexus Mods").build(window, cx))
+                                .tooltip(|window, cx| Tooltip::new(t("modsTable::actions::openOnNexusMods")).build(window, cx))
                                 .nav().on_click(move |_, _, cx| cx.open_url(&url)),
                         )
                     }),
@@ -506,9 +507,9 @@ impl MainView {
             .when_some(endorsed, |d, status| {
                 let id = id_owned.clone();
                 d.child(label_value(
-                    "Endorsed",
+                    t("Endorsed"),
                     div().flex().flex_row().items_center().gap_2().child(status.clone()).when(logged_in && status != "pending", |d| {
-                        d.child(nav::button("details-endorse").xsmall().outline().label(if status == "Endorsed" { "Abstain" } else { "Endorse" }).on_click(
+                        d.child(nav::button("details-endorse").xsmall().outline().label(if status == t("Endorsed") { t("Abstain") } else { t("Endorse") }).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.engine.endorse_mod(&id);
                                 cx.notify();
@@ -520,20 +521,20 @@ impl MainView {
             .when_some(tracked, |d, tracked| {
                 let id = id_owned.clone();
                 d.child(label_value(
-                    "Tracking",
-                    div().flex().flex_row().items_center().gap_2().child(if tracked { "Tracked" } else { "Not tracked" }).child(
-                        nav::button("details-track").xsmall().outline().label(if tracked { "Untrack" } else { "Track" }).on_click(cx.listener(
+                    t("Tracking"),
+                    div().flex().flex_row().items_center().gap_2().child(if tracked { t("Tracked") } else { t("Not tracked") }).child(
+                        nav::button("details-track").xsmall().outline().label(if tracked { t("modsTable::actions::untrack") } else { t("modsTable::actions::track") }).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, _| this.engine.set_tracked(std::slice::from_ref(&id), !tracked),
                         )),
                     ),
                 ))
             })
-            .child(label_value("Installation Time", local_time(m.installed_at)))
-            .child(label_value("Enabled Time", enabled_time.map(local_time).unwrap_or_else(|| "Never enabled".into())))
-            .child(label_value("Downloaded Time", downloaded.map(local_time).unwrap_or_else(|| "Unknown".into())))
+            .child(label_value(t("modsTable::columns::installTime"), local_time(m.installed_at)))
+            .child(label_value(t("modsTable::columns::enabledTime"), enabled_time.map(local_time).unwrap_or_else(|| t("Never enabled"))))
+            .child(label_value(t("modsTable::columns::downloadTime"), downloaded.map(local_time).unwrap_or_else(|| t("modsTable::values::unknown"))))
             .when(!tweaks.is_empty(), |d| {
                 let mod_id = m.id.clone();
-                d.child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child("Ini Tweaks")).children(tweaks.into_iter().enumerate().map(
+                d.child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child(t("Ini Tweaks"))).children(tweaks.into_iter().enumerate().map(
                     |(i, (file, name, on))| {
                         let mod_id = mod_id.clone();
                         div().py(px(3.)).child(nav::control(gpui_kit::component::switch::Switch::new(("ini-tweak", i)).label(name).checked(on).on_click(
@@ -546,12 +547,12 @@ impl MainView {
                 ))
             })
             .when(!warnings.is_empty(), |d| {
-                d.child(div().mt_3().text_size(px(12.)).text_color(p.warning).child("Install notes"))
+                d.child(div().mt_3().text_size(px(12.)).text_color(p.warning).child(t("Install notes")))
                     .children(warnings.into_iter().map(|w| div().text_size(px(11.)).text_color(p.text_subdued).child(w)))
             })
-            .child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child("Highlight"))
+            .child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child(t("Highlight")))
             .child(highlight)
-            .child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child("Notes"))
+            .child(div().mt_3().text_size(px(12.)).text_color(p.text_subdued).child(t("modsTable::properties::notes")))
             .child(nav::text_field(Textarea::new(&self.mods_ui.notes).h(px(96.))))
             .child(rules);
 
@@ -601,7 +602,7 @@ impl MainView {
                                     nav::button("details-toggle")
                                         .small()
                                         .map(|b| if m.enabled { b.outline() } else { b.primary() })
-                                        .label(if m.enabled { "Disable" } else { "Enable" })
+                                        .label(if m.enabled { t("Disable") } else { t("Enable") })
                                         .on_click(cx.listener({
                                             let id = id_owned.clone();
                                             let enabled = m.enabled;
@@ -624,7 +625,7 @@ impl MainView {
                                             .small()
                                             .ghost()
                                             .icon(IconName::ExternalLink)
-                                            .tooltip("Open on Nexus Mods")
+                                            .tooltip(t("modsTable::actions::openOnNexusMods"))
                                             .on_click(move |_, _, cx| cx.open_url(&url)),
                                     )
                                 }),
@@ -639,9 +640,9 @@ impl MainView {
                                     nav::button("details-reinstall")
                                         .small()
                                         .outline()
-                                        .label("Reinstall")
+                                        .label(t("modsTable::actions::reinstall"))
                                         .disabled(!can_reinstall)
-                                        .tooltip(if can_reinstall { "Run the installer again on this mod's archive" } else { "No associated archive." })
+                                        .tooltip(if can_reinstall { t("Run the installer again on this mod's archive") } else { t("No associated archive.") })
                                         .on_click(cx.listener({
                                             let id = id_owned.clone();
                                             move |this, _: &ClickEvent, _, cx| {
@@ -652,7 +653,7 @@ impl MainView {
                                         })),
                                 )
                                 .when(update != UpdateState::Current, |d| {
-                                    d.child(nav::button("details-update").small().primary().label("Update").on_click(cx.listener({
+                                    d.child(nav::button("details-update").small().primary().label(t("Update")).on_click(cx.listener({
                                         let id = id_owned.clone();
                                         move |this, _: &ClickEvent, _, cx| {
                                             this.engine.update_mods(vec![id.clone()]);
@@ -665,7 +666,7 @@ impl MainView {
                                         nav::button("details-check-update")
                                             .small()
                                             .ghost()
-                                            .label("Check for Update")
+                                            .label(t("modsTable::actions::checkForUpdates"))
                                             .loading(checking)
                                             .on_click(cx.listener({
                                                 let id = id_owned.clone();
@@ -682,7 +683,7 @@ impl MainView {
                                 .small()
                                 .danger()
                                 .w_full()
-                                .label("Remove")
+                                .label(t("Remove"))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     // Upstream "Confirm removal", with "Delete Archive".
                                     this.engine.confirm_remove_mods(vec![id_owned.clone()]);
@@ -711,16 +712,16 @@ impl MainView {
             .border_color(p.stroke_weak)
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Description"))
-            .child(div().text_size(px(13.)).text_color(p.text_moderate).child("Enter new description"))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child(t("Description")))
+            .child(div().text_size(px(13.)).text_color(p.text_moderate).child(t("Enter new description")))
             .child(nav::text_field(Textarea::new(&self.mods_ui.description).h(px(220.))))
             .child(
                 footer()
-                    .child(nav::button("description-cancel").ghost().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("description-cancel").ghost().label(t("Cancel")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.mods_ui.description_for = None;
                         cx.notify();
                     })))
-                    .child(nav::button("description-save").primary().label("Save").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(nav::button("description-save").primary().label(t("Save")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(id) = this.mods_ui.description_for.take() {
                             let text = this.mods_ui.description.read(cx).value().to_string();
                             this.engine.set_mod_description(&id, &text);

@@ -14,6 +14,7 @@ use gpui_kit::*;
 use vortex_core::import::{ImportStep, ImportTool, ImportView, size_text};
 
 use crate::app::MainView;
+use crate::i18n::{t, tr};
 use crate::nav::{self, Nav as _};
 use crate::pages::collection_dialogs::{footer, modal, scrim, text};
 use crate::pages::settings::section;
@@ -91,7 +92,7 @@ impl MainView {
                         f.child(
                             nav::button("import-cancel")
                                 .ghost()
-                                .label(if working { "Stop" } else { "Cancel" })
+                                .label(if working { t("Stop") } else { t("Cancel") })
                                 .disabled(working && v.cancelling)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.engine.import_cancel();
@@ -99,7 +100,7 @@ impl MainView {
                                 })),
                         )
                     })
-                    .child(nav::button("import-next").primary().label(v.next_label()).disabled(!v.can_next()).on_click(cx.listener(
+                    .child(nav::button("import-next").primary().label(t(v.next_label())).disabled(!v.can_next()).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.engine.import_next();
                             cx.notify();
@@ -187,7 +188,7 @@ impl MainView {
             .children(v.columns.iter().enumerate().map(|(i, c)| {
                 if i == 0 { div().flex_1().min_w_0().child(c.clone()) } else { div().w(px(COL_W)).flex_none().child(c.clone()) }
             }))
-            .when(notes, |d| d.child(div().w(px(220.)).flex_none().child("Note")));
+            .when(notes, |d| d.child(div().w(px(220.)).flex_none().child(t("Note"))));
         let n = v.rows.len();
         let table = div()
             .flex()
@@ -199,7 +200,7 @@ impl MainView {
                         .size_full()),
                 ),
             )
-            .child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("{} of {} selected", v.selected(), n)));
+            .child(div().text_size(px(12.)).text_color(p.text_subdued).child(tr("{{selected}} of {{total}} selected", &[("selected", v.selected().to_string()), ("total", n.to_string())])));
         let options: Vec<Div> = v.options.iter().filter(|o| !o.on_review).map(|o| self.import_option(p, o, cx)).collect();
         div()
             .flex()
@@ -229,7 +230,7 @@ impl MainView {
                         .border_1()
                         .border_color(p.warning)
                         .children(v.blockers.iter().map(|b| note(p.warning, b.clone())))
-                        .child(div().child(nav::button("import-recheck").small().outline().label("Check again").on_click(cx.listener(
+                        .child(div().child(nav::button("import-recheck").small().outline().label(t("Check again")).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.engine.import_recheck();
                                 cx.notify();
@@ -241,9 +242,9 @@ impl MainView {
             .children(options)
             .when_some(v.space.clone(), |d, s| {
                 let color = if s.enough() { p.text_subdued } else { p.danger };
-                let mut line = format!("Needed: {}. Free on {}: {}.", size_text(s.needed), s.drive, size_text(s.free));
+                let mut line = tr("Needed: {{needed}}. Free on {{drive}}: {{free}}.", &[("needed", size_text(s.needed)), ("drive", s.drive.to_string()), ("free", size_text(s.free))]);
                 if !s.enough() {
-                    line.push_str(" Not enough space: select fewer archives or free up space.");
+                    line = format!("{line} {}", t("Not enough space: select fewer archives or free up space."));
                 }
                 d.child(note(color, line))
             })
@@ -316,12 +317,12 @@ impl MainView {
             .flex_col()
             .gap_3()
             .pt_6()
-            .child(text(p, if progress.text.is_empty() { "Starting…".to_string() } else { progress.text.clone() }))
+            .child(text(p, if progress.text.is_empty() { t("Starting…") } else { progress.text.clone() }))
             .child(progress_bar(progress.fraction(), p.primary))
             .when(progress.total > 0, |d| {
-                d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(format!("{} of {}", progress.done, progress.total)))
+                d.child(div().text_size(px(12.)).text_color(p.text_subdued).child(tr("{{ pos }} of {{ total }}", &[("pos", progress.done.to_string()), ("total", progress.total.to_string())])))
             })
-            .when(v.cancelling, |d| d.child(note(p.warning, "Stopping after the current item…")))
+            .when(v.cancelling, |d| d.child(note(p.warning, t("Stopping after the current item…"))))
     }
 
     fn import_review(&mut self, p: &Palette, v: &ImportView, cx: &mut Context<Self>) -> Div {
@@ -332,7 +333,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(note(if ok { p.success } else { p.danger }, if ok { "Import successful" } else { "There were errors" }))
+            .child(note(if ok { p.success } else { p.danger }, if ok { t("Import successful") } else { t("There were errors") }))
             .children(v.summary.iter().map(|s| text(p, s.clone())))
             .when(!ok, |d| d.child(div().flex().flex_col().gap_1().children(v.failed.iter().map(|f| note(p.danger, f.clone())))))
             .children(options)
@@ -344,7 +345,7 @@ impl MainView {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(div().text_size(px(12.)).text_color(p.text_subdued).child("You can review the log at"))
+                        .child(div().text_size(px(12.)).text_color(p.text_subdued).child(t("You can review the log at")))
                         .child(
                             div()
                                 .id("import-log")
@@ -361,7 +362,7 @@ impl MainView {
 
     /// "Browse…" for an MO install that isn't listed.
     fn pick_import_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Import from here".into()) }, cx);
+        let rx = self.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Import from here").into()) }, cx);
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut picked))) = rx.await
@@ -418,12 +419,12 @@ impl MainView {
                 .ghost()
                 .small()
                 .icon(crate::widgets::icon("import"))
-                .label("Import")
+                .label(t("Import"))
                 .dropdown_menu(move |mut menu, _, _| {
                     for (shown, label, tool) in [(mo, "Import From MO", ImportTool::ModOrganizer), (nmm, "Import From NMM", ImportTool::Nmm)] {
                         if shown {
                             let view = view.clone();
-                            menu = menu.item(PopupMenuItem::new(label).icon(crate::widgets::icon("import")).on_click(move |_, _, cx| {
+                            menu = menu.item(PopupMenuItem::new(t(label)).icon(crate::widgets::icon("import")).on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |this, cx| {
                                     this.engine.open_import(tool);
                                     cx.notify();
@@ -438,7 +439,7 @@ impl MainView {
     }
 
     fn import_button(&mut self, id: &'static str, label: &'static str, tool: ImportTool, enabled: bool, cx: &mut Context<Self>) -> Button {
-        nav::button(id).outline().label(label).disabled(!enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        nav::button(id).outline().label(t(label)).disabled(!enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.engine.open_import(tool);
             cx.notify();
         }))

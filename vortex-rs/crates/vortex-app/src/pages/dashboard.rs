@@ -255,7 +255,7 @@ impl MainView {
         }
 
         let installing = (!running.is_empty()).then(|| {
-            panel().p_4().flex().flex_col().gap_2().child(crate::widgets::section_title("Installing now")).children(running.into_iter().map(|(slug, name, done, total)| {
+            panel().p_4().flex().flex_col().gap_2().child(crate::widgets::section_title(t("Installing now"))).children(running.into_iter().map(|(slug, name, done, total)| {
                 div()
                     .id(SharedString::from(format!("dash-run-{slug}")))
                     .flex()
