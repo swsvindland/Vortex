@@ -4,7 +4,7 @@
 //! upstream shows about a mod (Nexus Mods ids, installer choices, content,
 //! size, times, endorsement, tracking).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui_kit::component::IndexPath;
@@ -17,6 +17,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use regex::Regex;
 use serde_json::{Value, json};
 use vortex_core::mod_meta::{self, CONTENT_TYPES, HIGHLIGHT_COLORS, HIGHLIGHT_DEFAULT, HIGHLIGHT_ICONS, MOD_SOURCES};
 use vortex_core::nexus::updates::{UpdateState, update_state};
@@ -93,7 +94,12 @@ pub struct CategorySelect {
 }
 
 /// BBCode and HTML tags out, line breaks kept: the description as text.
+/// Pictures and videos go entirely, what stands in their tags is an address.
 pub fn plain_description(text: &str) -> String {
+    static MEDIA: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)\[img\b[^\]]*\][^\[]*\[/img\]|\[youtube\b[^\]]*\][^\[]*\[/youtube\]").expect("valid regex"));
+    static GAPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").expect("valid regex"));
+    let text = MEDIA.replace_all(text, "");
     let text = text.replace("<br />", "\n").replace("<br/>", "\n").replace("<br>", "\n");
     let mut out = String::with_capacity(text.len());
     let mut depth = 0usize;
@@ -107,7 +113,8 @@ pub fn plain_description(text: &str) -> String {
         }
     }
     let out = out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">");
-    out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string()
+    let out = out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+    GAPS.replace_all(out.trim(), "\n\n").into_owned()
 }
 
 /// "{group} = {choices}" per installer group (upstream's "Installer" field).
@@ -742,6 +749,9 @@ mod tests {
         assert_eq!(plain_description("[b]Bold[/b] and [url=https://x]link[/url]<br />next &amp; last"), "Bold and link\nnext & last");
         assert_eq!(plain_description("a [1] b"), "a [1] b", "not a tag");
         assert_eq!(plain_description("<p>Hi</p>"), "Hi");
+        let pictures = "Before[IMG width=300]https://x/a.png[/img] after\n[center][img]https://x/b.png[/img][/center]\n[youtube]dQw4w9WgXcQ[/youtube]\nend";
+        assert_eq!(plain_description(pictures), "Before after\n\nend", "a picture's address is no text");
+        assert_eq!(plain_description("an [img]unclosed tag"), "an unclosed tag");
     }
 
     #[test]
